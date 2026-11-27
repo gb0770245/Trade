@@ -86,6 +86,23 @@ import {
   buildRechargeGuardKeys,
   purgeAllTransactionsFromSql,
 } from './src/db/sqliteTransactions.ts';
+import {
+  initSqliteJaduPeTable,
+  createJaduPeOrderInSql,
+  getJaduPeOrderByIdFromSql,
+  getJaduPeOrderByGatewayPaymentIdFromSql,
+  updateJaduPeOrderGatewayDataInSql,
+  claimJaduPeOrderSettlementAtomicInSql,
+  listRecentJaduPeOrdersFromSql,
+  listPendingJaduPeOrdersFromSql,
+} from './src/db/sqliteJaduPe.ts';
+import {
+  getJaduPeEnvConfig,
+  createJaduPeGatewayOrder,
+  checkJaduPeGatewayOrderStatus,
+  verifyJaduPeWebhookSignature,
+  normalizeJaduPeStatus,
+} from './src/services/jadupeGateway.ts';
 
 dotenv.config();
 
@@ -1686,7 +1703,11 @@ function mergeTwoUsers(existing: any, incoming: any): any {
     merged.updatedAt = incoming.updatedAt || existing.updatedAt || new Date().toISOString();
   }
 
-  if (!merged.createdAt) {
+  const existingCreatedTs = parseTimestampMs(existing.createdAt);
+  const incomingCreatedTs = parseTimestampMs(incoming.createdAt);
+  if (existingCreatedTs > 0 && incomingCreatedTs > 0) {
+    merged.createdAt = existingCreatedTs <= incomingCreatedTs ? existing.createdAt : incoming.createdAt;
+  } else {
     merged.createdAt = existing.createdAt || incoming.createdAt || new Date().toISOString();
   }
   delete merged.isAuthoritativeServer;
@@ -1760,12 +1781,19 @@ async function getCombinedServerUsers(): Promise<any[]> {
   const merged1 = deduplicateAndMergeUsers(diskUsers, taggedCloudUsers);
   const mergedAll = deduplicateAndMergeUsers(merged1, taggedSqlUsers);
 
-  // Filter one more time through deletedSet to be 1000% certain
-  const finalCleanUsers = mergedAll.filter((u) => {
-    const uId = String(u.id || u.uid || '').trim();
-    const uPhone = String(u.phone || '').replace(/\D/g, '').slice(-10);
-    return !deletedSet.has(uId) && (!uPhone || !deletedSet.has(uPhone));
-  });
+  // Filter one more time through deletedSet and ALWAYS sort newest registration first (series order)
+  const finalCleanUsers = mergedAll
+    .filter((u) => {
+      const uId = String(u.id || u.uid || '').trim();
+      const uPhone = String(u.phone || '').replace(/\D/g, '').slice(-10);
+      return !deletedSet.has(uId) && (!uPhone || !deletedSet.has(uPhone));
+    })
+    .sort((a, b) => {
+      const ta = parseTimestampMs(a.createdAt);
+      const tb = parseTimestampMs(b.createdAt);
+      if (tb !== ta) return tb - ta;
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    });
 
   // Sync SQLite with any missing users OR live Cloud SQL users that differ from unmutated bundled SQLite
   const sqlById = new Map<string, any>();
@@ -2534,6 +2562,300 @@ app.post('/api/user/claim-dividend', async (req, res) => {
     return res.status(500).json({ success: false, error: err.message });
   } finally {
     claimDividendLocks.delete(cleanUserId);
+  }
+});
+
+// ==========================================
+// API Route: Atomic Product Purchase (Single-Pass SQLite Lock, Zero Collisions, Exact Once Deduction)
+// ==========================================
+const purchaseProductLocks = new Set<string>();
+
+app.post('/api/user/purchase-product', async (req, res) => {
+  const { userId, product, clientUser } = req.body || {};
+  const cleanUserId = String(userId || clientUser?.id || '').trim();
+  if (!cleanUserId || !product) {
+    return res.status(400).json({ success: false, error: 'User ID and product details are required.' });
+  }
+
+  if (purchaseProductLocks.has(cleanUserId)) {
+    return res.status(409).json({
+      success: false,
+      error: 'A purchase is already processing. Please wait a moment.',
+    });
+  }
+  purchaseProductLocks.add(cleanUserId);
+
+  try {
+    await waitForBootCloudSync();
+    initSqliteUsersTable();
+    initSqliteTransactionsTable();
+
+    const liveSettings = loadServerPlatformSettings();
+    if (liveSettings?.isInvestmentEnabled === false) {
+      return res.status(403).json({
+        success: false,
+        error: liveSettings.investmentDisabledNotice || 'Product purchases are currently paused by the administrator.',
+      });
+    }
+
+    const price = Number(product.price);
+    if (!Number.isFinite(price) || price < 0) {
+      return res.status(400).json({ success: false, error: 'Invalid product price.' });
+    }
+
+    // 1. Resolve authoritative user across SQLite, Cloud SQL/backup, and clientUser
+    let user = getUserByIdOrPhoneFromSql(cleanUserId);
+    if (!user && clientUser?.phone) {
+      user = getUserByIdOrPhoneFromSql(String(clientUser.phone));
+    }
+    if (!user) {
+      const combined = await getCombinedServerUsers();
+      const found = combined.find(
+        (u) =>
+          String(u.id).trim() === cleanUserId ||
+          (clientUser?.phone && u.phone && String(u.phone).replace(/\D/g, '').slice(-10) === String(clientUser.phone).replace(/\D/g, '').slice(-10))
+      );
+      if (found) {
+        user = upsertUserInSql(found);
+      } else if (clientUser && (clientUser.id || clientUser.phone)) {
+        user = upsertUserInSql({ ...clientUser, id: cleanUserId });
+      }
+    }
+
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User account not found. Please re-login and try again.' });
+    }
+
+    if (user.status === 'frozen' || user.status === 'suspended') {
+      return res.status(403).json({ success: false, error: 'Your account is currently frozen. Please contact support.' });
+    }
+
+    // Reconcile fresher client/Firestore balance ONLY if server user wasn't mutated in this runtime
+    if (clientUser && !isUserRuntimeMutated(user)) {
+      const clientBal = Number(clientUser.rechargeBalance) || 0;
+      const serverBal = Number(user.rechargeBalance) || 0;
+      const clientBalTs = parseTimestampMs(clientUser.balanceUpdatedAt || clientUser.updatedAt);
+      const serverBalTs = parseTimestampMs(user.balanceUpdatedAt || user.updatedAt);
+      if (clientBal > serverBal && (clientBalTs >= serverBalTs || serverBal === 0)) {
+        user = upsertUserInSql({
+          ...user,
+          rechargeBalance: clientBal,
+          vipLevel: Math.max(Number(user.vipLevel) || 0, Number(clientUser.vipLevel) || 0),
+          balanceUpdatedAt: clientUser.balanceUpdatedAt || new Date().toISOString(),
+        });
+      }
+    }
+
+    const vipRequirement = Math.max(0, Number(product.vipRequirement) || 0);
+    const currentVip = Number(user.vipLevel) || 0;
+    if (currentVip < vipRequirement) {
+      return res.status(400).json({
+        success: false,
+        error: `Requires VIP Level ${vipRequirement} (Your current level: VIP ${currentVip}). Please upgrade VIP first.`,
+        code: 'VIP_REQUIRED',
+        requiredVip: vipRequirement,
+        currentVip,
+        user,
+      });
+    }
+
+    const currentBalance = Number(user.rechargeBalance) || 0;
+    const currentBalanceCents = Math.round(currentBalance * 100);
+    const priceCents = Math.round(price * 100);
+    if (currentBalanceCents < priceCents) {
+      const shortfall = Number(((priceCents - currentBalanceCents) / 100).toFixed(2));
+      return res.status(400).json({
+        success: false,
+        error: `Insufficient Added Balance ($${currentBalance.toFixed(2)}). Need $${shortfall.toFixed(2)} more.`,
+        code: 'INSUFFICIENT_BALANCE',
+        user,
+      });
+    }
+
+    // 2. Compute new balance, VIP tier, unique non-colliding Order ID & Transaction
+    const nextBalance = Math.max(0, Number(((currentBalanceCents - priceCents) / 100).toFixed(2)));
+    const newTotalInvested = Number(((Number(user.totalInvested) || 0) + price).toFixed(2));
+    let newVip = currentVip;
+    if (newTotalInvested >= 15000) newVip = Math.max(newVip, 4);
+    else if (newTotalInvested >= 5000) newVip = Math.max(newVip, 3);
+    else if (newTotalInvested >= 1500) newVip = Math.max(newVip, 2);
+    else if (newTotalInvested >= 280) newVip = Math.max(newVip, 1);
+
+    const purchaseNow = Date.now();
+    const balNowIso = new Date(purchaseNow).toISOString();
+    const nextClaimTime = purchaseNow + 24 * 60 * 60 * 1000;
+    const requiresApproval = Boolean(liveSettings?.requireAdminOrderApproval);
+
+    // Guaranteed unique order ID that can NEVER collide with deleted_orders.json or older 4-digit IDs
+    const deletedOrdersSet = loadDeletedOrders();
+    let orderId = `ord-${purchaseNow.toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    while (deletedOrdersSet.has(orderId.toLowerCase())) {
+      orderId = `ord-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    }
+
+    const dailyEarnings = Number(product.dailyEarnings) || 0;
+    const cycleDays = Math.max(1, Number(product.cycleDays) || 30);
+    const totalRevenue = Number(product.totalRevenue) || Number((dailyEarnings * cycleDays).toFixed(2));
+
+    const newOrder = {
+      id: orderId,
+      productId: String(product.id || 'prod-custom'),
+      productName: String(product.name || product.retailName || 'Investment Plan'),
+      price,
+      dailyEarnings,
+      totalRevenue,
+      cycleDays,
+      daysElapsed: 0,
+      totalAccrued: 0,
+      purchaseDate: new Date(purchaseNow).toISOString().split('T')[0],
+      lastClaimDate: new Date(purchaseNow).toISOString().split('T')[0],
+      purchaseTimestamp: purchaseNow,
+      lastClaimTimestamp: purchaseNow,
+      nextClaimTimestamp: nextClaimTime,
+      status: requiresApproval ? 'pending_approval' : 'active',
+      userId: user.id,
+      userPhone: user.phone || '',
+      userNickname: user.nickname || 'Investor',
+      adminNote: requiresApproval ? 'Submitted for Admin Approval' : 'Direct Auto-Activation',
+      updatedAt: balNowIso,
+    };
+
+    const zeroSet = new Set<string>(
+      Array.isArray(user.explicitZeroWallets) ? user.explicitZeroWallets : []
+    );
+    if (nextBalance === 0) {
+      zeroSet.add('rechargeBalance');
+    } else {
+      zeroSet.delete('rechargeBalance');
+    }
+    if (newTotalInvested > 0) {
+      zeroSet.delete('totalInvested');
+    }
+    const nextZeroWallets = Array.from(zeroSet);
+
+    const updatedUserPayload = {
+      ...user,
+      rechargeBalance: nextBalance,
+      totalInvested: newTotalInvested,
+      vipLevel: newVip,
+      spinChances: (Number(user.spinChances) || 0) + 1,
+      explicitZeroWallets: nextZeroWallets,
+      isExplicitZeroReset: false,
+      balanceUpdatedAt: balNowIso,
+      updatedAt: balNowIso,
+    };
+
+    const investTx = {
+      id: `tx-inv-${purchaseNow}-${Math.floor(100 + Math.random() * 900)}`,
+      userId: user.id,
+      phone: user.phone || '',
+      type: 'recharge' as const,
+      amount: -price,
+      title: `Contract Purchased: ${newOrder.productName}${requiresApproval ? ' (Pending Admin Approval)' : ''}`,
+      timestamp: formatISTTimestamp(purchaseNow),
+      createdAt: purchaseNow,
+      status: 'completed' as const,
+      referenceNo: `INV${purchaseNow.toString().slice(-6)}${Math.floor(1000 + Math.random() * 9000)}`,
+      paymentMethod: 'Wallet Balance',
+      ...buildUserBalanceSnapshot(updatedUserPayload),
+    };
+
+    // 3. Atomic SQLite Commit: Deduct balance + Insert Order + Insert Purchase Transaction together
+    const db = getSqliteDb();
+    let freshUser: any = null;
+    let savedOrder: any = null;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      freshUser = upsertUserInSql(updatedUserPayload);
+      savedOrder = upsertOrderInSql(newOrder);
+      if (!savedOrder) {
+        throw new Error('Order could not be persisted in SQLite database');
+      }
+      upsertTransactionInSql(investTx);
+      db.exec('COMMIT');
+    } catch (txErr) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw txErr;
+    }
+
+    markUserRuntimeMutated(freshUser.id, freshUser.phone);
+
+    // 4. Sync disk backups & Cloud SQL (non-fatal if Cloud SQL has a temporary hiccup)
+    try {
+      const diskUsers = getCachedUsersBackup();
+      const mergedDiskUsers = deduplicateAndMergeUsers(diskUsers, [{ ...freshUser, isAuthoritativeServer: true }]);
+      saveUsersBackup(mergedDiskUsers);
+    } catch {}
+
+    try {
+      const diskOrders = loadServerOrders();
+      const idx = diskOrders.findIndex((o) => String(o.id) === String(savedOrder.id));
+      if (idx >= 0) diskOrders[idx] = savedOrder;
+      else diskOrders.unshift(savedOrder);
+      saveServerOrders(diskOrders);
+    } catch {}
+
+    try {
+      const allTxs = loadServerTransactions();
+      allTxs.unshift(investTx);
+      saveServerTransactions(allTxs);
+    } catch {}
+
+    upsertUser({
+      uid: freshUser.id,
+      phone: freshUser.phone,
+      rechargeBalance: freshUser.rechargeBalance,
+      totalInvested: freshUser.totalInvested,
+      vipLevel: freshUser.vipLevel,
+      spinChances: freshUser.spinChances,
+      explicitZeroWallets: freshUser.explicitZeroWallets,
+      isExplicitZeroReset: false,
+      balanceUpdatedAt: freshUser.balanceUpdatedAt,
+      updatedAt: freshUser.updatedAt,
+    }).catch(() => {});
+    upsertDbOrder(savedOrder).catch(() => {});
+    createTransaction(investTx).catch(() => {});
+
+    // 5. Distribute multi-tier referral commissions to upliners (non-blocking if error)
+    let commissionResult: any = { success: true, credited: [] };
+    if (price > 0) {
+      try {
+        commissionResult = await distributeReferralCommissionServer(
+          freshUser.id,
+          price,
+          'investment',
+          savedOrder.id
+        );
+      } catch (commErr) {
+        console.warn('[Product Purchase] Referral commission notice:', commErr);
+      }
+    }
+
+    console.log(
+      `[Product Purchase] ✅ User ${freshUser.id} (${freshUser.phone}) purchased ${savedOrder.productName} ($${price}) -> Order ${savedOrder.id}, New Bal: $${freshUser.rechargeBalance}`
+    );
+
+    return res.json({
+      success: true,
+      message: requiresApproval
+        ? 'Product purchase submitted! Awaiting Admin Approval before dividend activation.'
+        : `Invested in ${savedOrder.productName} successfully! First daily dividend unlocks in 24 hours.`,
+      user: freshUser,
+      order: savedOrder,
+      transaction: investTx,
+      commissionResult,
+    });
+  } catch (err: any) {
+    console.error('[Product Purchase Error]:', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Could not complete product purchase. Please try again.',
+    });
+  } finally {
+    purchaseProductLocks.delete(cleanUserId);
   }
 });
 
@@ -4954,6 +5276,11 @@ app.post(['/api/orders', '/api/admin/orders'], async (req, res) => {
     const allUsers = getCachedUsersBackup();
     const enriched = enrichOrderWithUserData(orderData, allUsers);
 
+    // Check existence BEFORE saving to SQLite so new-purchase detection is accurate
+    const existingOrdersBefore = loadServerOrders();
+    const existingIndexBefore = existingOrdersBefore.findIndex((o) => String(o.id) === String(enriched.id));
+    const isNewPurchase = existingIndexBefore === -1;
+
     // 1. Permanently save to SQLite SQL database
     try {
       upsertOrderInSql(enriched);
@@ -4978,11 +5305,10 @@ app.post(['/api/orders', '/api/admin/orders'], async (req, res) => {
       console.warn('Error syncing order to Cloud SQL:', e?.message || e);
     }
 
-    // 4. Atomically deduct product price from the buyer's recharge_balance on server ONLY on brand new purchase
-    const isNewPurchase = existingIndex === -1;
+    // 4. Atomically deduct product price from the buyer's recharge_balance on server ONLY on brand new purchase when not already deducted
     const orderPrice = Number(enriched.price) || 0;
     const buyerIdentifier = enriched.userId || enriched.userPhone;
-    if (isNewPurchase && orderPrice > 0 && buyerIdentifier) {
+    if (isNewPurchase && !payload.skipBalanceDeduct && orderPrice > 0 && buyerIdentifier) {
       try {
         const cleanBuyer = String(buyerIdentifier).trim();
         const buyerSql = getUserByIdOrPhoneFromSql(cleanBuyer);
@@ -7216,6 +7542,935 @@ app.post('/api/admin/test-otp-sms', async (req, res) => {
   }
 });
 
+// =========================================================================
+// JADUPE PAYMENT GATEWAY ROUTES (Server-Side Proxy, Atomic Credit, Webhook)
+// =========================================================================
+const activeJaduPeOrderLocks = new Set<string>();
+
+function resolvePublicAppBaseUrl(req: express.Request): string {
+  const configured = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+  if (host && !host.includes('localhost') && !host.includes('127.0.0.1')) {
+    return `${proto}://${host}`;
+  }
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  return host ? `${proto}://${host}` : 'https://nexatrad.site';
+}
+
+async function settleVerifiedJaduPeOrder(
+  orderId: string,
+  verification: {
+    gatewayPaymentId?: string;
+    utrNumber?: string;
+    paidAmountInr?: number;
+    rawResponse?: any;
+  }
+): Promise<{
+  settled: boolean;
+  alreadyProcessed: boolean;
+  credited: boolean;
+  pendingAdminApproval: boolean;
+  order: any;
+  user?: any;
+  transaction?: any;
+  error?: string;
+}> {
+  const cleanOrderId = String(orderId || '').trim();
+  if (!cleanOrderId) {
+    return {
+      settled: false,
+      alreadyProcessed: false,
+      credited: false,
+      pendingAdminApproval: false,
+      order: null,
+      error: 'Missing JaduPe orderId',
+    };
+  }
+
+  if (activeJaduPeOrderLocks.has(cleanOrderId)) {
+    const existing = getJaduPeOrderByIdFromSql(cleanOrderId);
+    return {
+      settled: Boolean(existing?.status === 'COMPLETED'),
+      alreadyProcessed: true,
+      credited: Boolean(existing?.credited),
+      pendingAdminApproval: false,
+      order: existing,
+    };
+  }
+
+  activeJaduPeOrderLocks.add(cleanOrderId);
+  try {
+    initSqliteJaduPeTable();
+    initSqliteTransactionsTable();
+
+    const existingOrder = getJaduPeOrderByIdFromSql(cleanOrderId);
+    if (!existingOrder) {
+      return {
+        settled: false,
+        alreadyProcessed: false,
+        credited: false,
+        pendingAdminApproval: false,
+        order: null,
+        error: 'JaduPe order not found on server',
+      };
+    }
+
+    if (existingOrder.status === 'COMPLETED' && existingOrder.credited) {
+      const latestUser = getUserByIdOrPhoneFromSql(existingOrder.userId);
+      return {
+        settled: true,
+        alreadyProcessed: true,
+        credited: true,
+        pendingAdminApproval: false,
+        order: existingOrder,
+        user: latestUser || undefined,
+      };
+    }
+
+    // Reject underpayment or extreme mismatch, while allowing JaduPe's +0.01..+0.99 unique-paisa auto-matching
+    const reportedInr = Number(verification.paidAmountInr || 0);
+    if (
+      reportedInr > 0 &&
+      (reportedInr < existingOrder.amountInr - 0.01 || reportedInr > existingOrder.amountInr + 2)
+    ) {
+      return {
+        settled: false,
+        alreadyProcessed: false,
+        credited: false,
+        pendingAdminApproval: false,
+        order: existingOrder,
+        error: `Amount mismatch detected (Expected ₹${existingOrder.amountInr}, Gateway reported ₹${reportedInr}).`,
+      };
+    }
+
+    const settledNowMs = Date.now();
+    const settledNowIso = new Date(settledNowMs).toISOString();
+    const txId = existingOrder.txId || `tx-jp-${settledNowMs}-${crypto.randomBytes(3).toString('hex')}`;
+    const shouldAutoCredit = existingOrder.autoCredit !== false;
+
+    const claim = claimJaduPeOrderSettlementAtomicInSql(cleanOrderId, {
+      gatewayPaymentId: verification.gatewayPaymentId,
+      utrNumber: verification.utrNumber,
+      txId,
+      creditWallet: shouldAutoCredit,
+      rawResponse: verification.rawResponse,
+    });
+
+    if (!claim.newlySettled || !claim.order) {
+      const latestUser = getUserByIdOrPhoneFromSql(existingOrder.userId);
+      return {
+        settled: true,
+        alreadyProcessed: true,
+        credited: Boolean(claim.order?.credited),
+        pendingAdminApproval: false,
+        order: claim.order || existingOrder,
+        user: latestUser || undefined,
+      };
+    }
+
+    const order = claim.order;
+    const targetUserId = order.userId;
+    const numAmountUsd = Number(order.amountUsd) || 0;
+    const amountInr = Number(order.amountInr) || Math.round(numAmountUsd * 100);
+    const refUtr = String(verification.utrNumber || verification.gatewayPaymentId || order.orderId).trim();
+
+    let updatedUser: any = null;
+    if (shouldAutoCredit && targetUserId && numAmountUsd > 0) {
+      // Lock recharge guard so manual approval endpoints can never double-credit this JaduPe order
+      const guardKeys = buildRechargeGuardKeys({
+        id: txId,
+        txId,
+        referenceNo: order.orderId,
+        originalReferenceNo: order.orderId,
+        utrNumber: refUtr,
+        userId: targetUserId,
+      });
+
+      let sqlUpdated: any = null;
+      try {
+        sqlUpdated = creditUserWalletDeltaInSql(targetUserId, 'rechargeBalance', numAmountUsd);
+      } catch {}
+      markUserRuntimeMutated(targetUserId, sqlUpdated?.phone);
+
+      // Award Extra Lucky Spin on recharge if enabled in platform settings
+      try {
+        const settings = await getEffectivePlatformSettingsServer();
+        if (settings?.extraSpinOnRecharge !== false) {
+          const threshold = Math.max(1, Number(settings?.rechargeThresholdForSpin || 5));
+          const earnedSpins = Math.floor(numAmountUsd / threshold);
+          if (earnedSpins > 0 && sqlUpdated) {
+            const nextSpins = (Number(sqlUpdated.spinChances) || 0) + earnedSpins;
+            sqlUpdated = upsertUserInSql({ ...sqlUpdated, spinChances: nextSpins }) || sqlUpdated;
+          }
+        }
+      } catch {}
+
+      const balNow = new Date().toISOString();
+      const currentUsers = getCachedUsersBackup();
+      const userIdx = currentUsers.findIndex(
+        (u) => u.id === targetUserId || u.uid === targetUserId || u.phone === targetUserId
+      );
+      if (userIdx >= 0) {
+        const currentBal = Number(currentUsers[userIdx].rechargeBalance) || 0;
+        const newBal = sqlUpdated ? Number(sqlUpdated.rechargeBalance) : Number((currentBal + numAmountUsd).toFixed(2));
+        const zeroSet = new Set<string>(
+          Array.isArray(currentUsers[userIdx].explicitZeroWallets) ? currentUsers[userIdx].explicitZeroWallets : []
+        );
+        zeroSet.delete('rechargeBalance');
+        currentUsers[userIdx].rechargeBalance = newBal;
+        if (sqlUpdated?.spinChances !== undefined) {
+          currentUsers[userIdx].spinChances = Number(sqlUpdated.spinChances);
+        }
+        currentUsers[userIdx].explicitZeroWallets = Array.from(zeroSet);
+        currentUsers[userIdx].isExplicitZeroReset = false;
+        currentUsers[userIdx].balanceUpdatedAt = balNow;
+        currentUsers[userIdx].updatedAt = balNow;
+        saveUsersBackup(currentUsers);
+        updatedUser = currentUsers[userIdx];
+        markUserRuntimeMutated(updatedUser.id, updatedUser.phone);
+
+        try {
+          await upsertUser({
+            uid: currentUsers[userIdx].id,
+            phone: currentUsers[userIdx].phone,
+            rechargeBalance: newBal,
+            spinChances: currentUsers[userIdx].spinChances,
+            explicitZeroWallets: currentUsers[userIdx].explicitZeroWallets,
+            isExplicitZeroReset: false,
+            balanceUpdatedAt: balNow,
+            updatedAt: balNow,
+          });
+        } catch {}
+      } else if (sqlUpdated) {
+        updatedUser = sqlUpdated;
+        saveUsersBackup(deduplicateAndMergeUsers(currentUsers, [{ ...sqlUpdated, isAuthoritativeServer: true }]));
+        try {
+          await upsertUser({
+            uid: sqlUpdated.id,
+            phone: sqlUpdated.phone,
+            rechargeBalance: Number(sqlUpdated.rechargeBalance) || 0,
+            spinChances: sqlUpdated.spinChances,
+            explicitZeroWallets: sqlUpdated.explicitZeroWallets || [],
+            isExplicitZeroReset: false,
+            balanceUpdatedAt: balNow,
+            updatedAt: balNow,
+          });
+        } catch {}
+      }
+
+      const balSnapshot = updatedUser
+        ? buildUserBalanceSnapshot(updatedUser)
+        : buildUserBalanceSnapshot(targetUserId);
+
+      const completedTx: any = {
+        id: txId,
+        userId: targetUserId,
+        type: 'recharge',
+        amount: numAmountUsd,
+        amountInr,
+        title: `JaduPe Instant Deposit ($${numAmountUsd.toFixed(2)} / ₹${amountInr.toLocaleString()})`,
+        timestamp: formatISTTimestamp(settledNowMs),
+        createdAt: settledNowMs,
+        status: 'completed',
+        referenceNo: order.orderId,
+        utrNumber: refUtr,
+        paymentMethod: 'JaduPe Instant UPI',
+        ...balSnapshot,
+        updatedAt: settledNowIso,
+      };
+
+      markRechargeSettledInSql(guardKeys, {
+        txId,
+        userId: targetUserId,
+        utrNumber: refUtr,
+        status: 'completed',
+        amount: numAmountUsd,
+        txRecord: completedTx,
+      });
+
+      upsertTransactionInSql(completedTx);
+      try {
+        const txs = loadServerTransactions();
+        const filtered = txs.filter((t) => String(t?.id || '') !== txId && String(t?.referenceNo || '') !== order.orderId);
+        filtered.unshift(completedTx);
+        saveServerTransactions(filtered);
+      } catch {}
+      try {
+        await createTransaction(completedTx);
+      } catch {}
+
+      return {
+        settled: true,
+        alreadyProcessed: false,
+        credited: true,
+        pendingAdminApproval: false,
+        order,
+        user: updatedUser,
+        transaction: completedTx,
+      };
+    }
+
+    // Non-auto-credit mode: save verified JaduPe payment as processing for Admin final approval
+    const pendingTx: any = {
+      id: txId,
+      userId: targetUserId,
+      type: 'recharge',
+      amount: numAmountUsd,
+      amountInr,
+      title: `JaduPe Verified Deposit ($${numAmountUsd.toFixed(2)} / ₹${amountInr.toLocaleString()})`,
+      timestamp: formatISTTimestamp(settledNowMs),
+      createdAt: settledNowMs,
+      status: 'processing',
+      referenceNo: order.orderId,
+      utrNumber: refUtr,
+      paymentMethod: 'JaduPe UPI (Admin Review)',
+      updatedAt: settledNowIso,
+    };
+    upsertTransactionInSql(pendingTx);
+    try {
+      const txs = loadServerTransactions();
+      txs.unshift(pendingTx);
+      saveServerTransactions(txs);
+    } catch {}
+    try {
+      await createTransaction(pendingTx);
+    } catch {}
+
+    return {
+      settled: true,
+      alreadyProcessed: false,
+      credited: false,
+      pendingAdminApproval: true,
+      order,
+      transaction: pendingTx,
+    };
+  } finally {
+    activeJaduPeOrderLocks.delete(cleanOrderId);
+  }
+}
+
+function extractJaduPeOverrides(settings?: any) {
+  return {
+    baseUrl: settings?.jadupeBaseUrl,
+    createOrderPath: settings?.jadupeCreateOrderPath,
+    statusPath: settings?.jadupeStatusPath,
+    apiMode: settings?.jadupeApiMode,
+  };
+}
+
+// 1. Safe Public JaduPe Gateway Configuration (NEVER returns API keys or secrets)
+app.get('/api/jadupe/config', async (req, res) => {
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const envCfg = getJaduPeEnvConfig(extractJaduPeOverrides(settings));
+    const publicBase = resolvePublicAppBaseUrl(req);
+    return res.json({
+      success: true,
+      config: {
+        isJaduPeEnabled: settings?.isJaduPeEnabled !== false,
+        isConfigured: envCfg.isConfigured,
+        hasWebhookSecret: envCfg.hasWebhookSecret,
+        jadupeDisplayName: String(settings?.jadupeDisplayName || 'JaduPe Instant UPI').trim(),
+        jadupeAutoCredit: settings?.jadupeAutoCredit !== false,
+        jadupeDefaultMethod: settings?.jadupeDefaultMethod === 'manual_upi' ? 'manual_upi' : 'jadupe',
+        baseUrl: envCfg.baseUrl,
+        createOrderPath: envCfg.createOrderPath || '/api/transactions/create',
+        statusPath: envCfg.statusPath || '/api/check-payment-status',
+        hostLabel: envCfg.hostLabel,
+        apiMode: envCfg.apiMode,
+        webhookUrl: `${publicBase}/api/jadupe/webhook`,
+        redirectUrlTemplate: `${publicBase}/?jadupe_order_id={order_id}`,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read JaduPe config' });
+  }
+});
+
+// 2. Create Live JaduPe Payment Order (Server-to-Server Proxy)
+app.post('/api/jadupe/create-order', async (req, res) => {
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    if (settings?.isRechargeEnabled === false) {
+      return res.status(403).json({
+        success: false,
+        code: 'RECHARGE_PAUSED',
+        error: settings?.rechargeNotice || 'Add Money is currently paused by platform administrator.',
+      });
+    }
+    if (settings?.isJaduPeEnabled === false) {
+      return res.status(403).json({
+        success: false,
+        code: 'JADUPE_DISABLED',
+        error: 'JaduPe payment gateway is currently disabled by administrator.',
+      });
+    }
+
+    const jadupeOverrides = extractJaduPeOverrides(settings);
+    const envCfg = getJaduPeEnvConfig(jadupeOverrides);
+    if (!envCfg.isConfigured) {
+      return res.status(503).json({
+        success: false,
+        code: 'JADUPE_NOT_CONFIGURED',
+        error:
+          'JaduPe server credentials (JADUPE_API_KEY) are not configured yet. Please add JADUPE_API_KEY in Settings → Secrets.',
+      });
+    }
+
+    const rawUserId = String(req.body?.userId || '').trim();
+    const rawAmountUsd = Number(req.body?.amountUsd ?? req.body?.amount);
+    const minRecharge = Math.max(0.01, Number(settings?.minRecharge || 0.01));
+
+    if (!rawUserId) {
+      return res.status(400).json({ success: false, error: 'User session is required to create a payment order.' });
+    }
+    if (!Number.isFinite(rawAmountUsd) || rawAmountUsd < minRecharge) {
+      return res.status(400).json({
+        success: false,
+        error: `Minimum deposit amount is $${minRecharge.toFixed(2)} (₹${Math.max(1, Math.round(minRecharge * 100))}).`,
+      });
+    }
+    if (rawAmountUsd > 10000) {
+      return res.status(400).json({
+        success: false,
+        error: 'Maximum single UPI transaction limit is $10,000.',
+      });
+    }
+
+    const userRecord =
+      getUserByIdOrPhoneFromSql(rawUserId) ||
+      getCachedUsersBackup().find((u) => u.id === rawUserId || u.uid === rawUserId || u.phone === rawUserId);
+
+    if (!userRecord) {
+      return res.status(404).json({ success: false, error: 'User account not found. Please log in again.' });
+    }
+
+    const cleanAmountUsd = Number(rawAmountUsd.toFixed(2));
+    const amountInr = Math.max(1, Math.round(cleanAmountUsd * 100));
+    const orderId = `JP${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const customerPhone = String(userRecord.phone || req.body?.customerPhone || '9999999999')
+      .replace(/\D/g, '')
+      .slice(-10) || '9999999999';
+    const customerName = String(userRecord.nickname || req.body?.customerName || 'Nexa Member')
+      .replace(/[^\w\s.-]/g, '')
+      .trim()
+      .slice(0, 40) || 'Nexa Member';
+
+    const publicBase = resolvePublicAppBaseUrl(req);
+    const redirectUrl = `${publicBase}/?jadupe_order_id=${encodeURIComponent(orderId)}`;
+    const webhookUrl = `${publicBase}/api/jadupe/webhook`;
+
+    createJaduPeOrderInSql({
+      orderId,
+      userId: String(userRecord.id),
+      userPhone: customerPhone,
+      userNickname: customerName,
+      amountUsd: cleanAmountUsd,
+      amountInr,
+      autoCredit: settings?.jadupeAutoCredit !== false,
+    });
+
+    const gatewayRes = await createJaduPeGatewayOrder({
+      orderId,
+      amountInr,
+      customerName,
+      customerPhone,
+      redirectUrl,
+      webhookUrl,
+      remark1: `NexaAI-${userRecord.id}`,
+      remark2: orderId,
+    }, jadupeOverrides);
+
+    if (!gatewayRes.success) {
+      updateJaduPeOrderGatewayDataInSql(orderId, {
+        status: 'FAILED',
+        rawResponse: gatewayRes.raw || { error: gatewayRes.message },
+      });
+      return res.status(502).json({
+        success: false,
+        code: 'JADUPE_UPSTREAM_ERROR',
+        error: gatewayRes.message || 'JaduPe gateway could not create order. Please retry or use UPI QR.',
+        orderId,
+      });
+    }
+
+    const updatedOrder = updateJaduPeOrderGatewayDataInSql(orderId, {
+      status: 'PENDING',
+      gatewayPaymentId: gatewayRes.gatewayPaymentId,
+      paymentUrl: gatewayRes.paymentUrl,
+      intentUrl: gatewayRes.intentUrl,
+      qrString: gatewayRes.qrString,
+      qrImageUrl: gatewayRes.qrImageUrl,
+      rawResponse: gatewayRes.raw,
+    });
+
+    return res.json({
+      success: true,
+      order: {
+        orderId,
+        amountUsd: cleanAmountUsd,
+        amountInr,
+        status: updatedOrder?.status || 'PENDING',
+        paymentUrl: gatewayRes.paymentUrl,
+        intentUrl: gatewayRes.intentUrl,
+        qrString: gatewayRes.qrString,
+        qrImageUrl: gatewayRes.qrImageUrl,
+        gatewayPaymentId: gatewayRes.gatewayPaymentId,
+      },
+      message: gatewayRes.message || 'JaduPe payment order created.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to initiate JaduPe payment order.',
+    });
+  }
+});
+
+// 3. Server-Verified JaduPe Status Check & Atomic Wallet Credit
+app.post('/api/jadupe/check-status', async (req, res) => {
+  try {
+    const orderId = String(req.body?.orderId || req.body?.order_id || '').trim();
+    const callerUserId = String(req.body?.userId || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ success: false, error: 'orderId is required' });
+    }
+
+    const localOrder = getJaduPeOrderByIdFromSql(orderId);
+    if (!localOrder) {
+      return res.status(404).json({ success: false, error: 'JaduPe order not found' });
+    }
+
+    const sanitizeOrderUser = (u: any) => {
+      if (!u) return undefined;
+      if (callerUserId && String(u.id || '') !== callerUserId && String(u.phone || '') !== callerUserId) {
+        return undefined;
+      }
+      const { password: _pwd, ...safeUser } = u;
+      return safeUser;
+    };
+
+    if (localOrder.status === 'COMPLETED') {
+      const latestUser = getUserByIdOrPhoneFromSql(localOrder.userId);
+      const userTxs = getTransactionsForUserFromSql(localOrder.userId) || [];
+      const matchedTx =
+        userTxs.find(
+          (t: any) =>
+            (localOrder.txId && String(t?.id || '') === localOrder.txId) ||
+            String(t?.referenceNo || '') === localOrder.orderId
+        ) || undefined;
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        credited: localOrder.credited,
+        alreadyProcessed: true,
+        order: localOrder,
+        user: sanitizeOrderUser(latestUser),
+        transaction: matchedTx,
+      });
+    }
+
+    const settings = await getEffectivePlatformSettingsServer();
+    const lookupGatewayId = localOrder.gatewayPaymentId || orderId;
+    const statusRes = await checkJaduPeGatewayOrderStatus(lookupGatewayId, extractJaduPeOverrides(settings));
+    if (!statusRes.success) {
+      return res.json({
+        success: true,
+        status: localOrder.status,
+        credited: false,
+        order: localOrder,
+        message: statusRes.message || 'Waiting for JaduPe confirmation...',
+      });
+    }
+
+    if (statusRes.status === 'COMPLETED') {
+      const settlement = await settleVerifiedJaduPeOrder(orderId, {
+        gatewayPaymentId: statusRes.gatewayPaymentId,
+        utrNumber: statusRes.utrNumber,
+        paidAmountInr: statusRes.paidAmountInr,
+        rawResponse: statusRes.raw,
+      });
+      if (settlement.error) {
+        return res.status(400).json({
+          success: false,
+          status: 'FAILED',
+          error: settlement.error,
+          order: settlement.order,
+        });
+      }
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        credited: settlement.credited,
+        pendingAdminApproval: settlement.pendingAdminApproval,
+        alreadyProcessed: settlement.alreadyProcessed,
+        order: settlement.order,
+        user: sanitizeOrderUser(settlement.user),
+        transaction: settlement.transaction,
+        message: settlement.credited
+          ? 'Payment verified via JaduPe! Wallet credited instantly.'
+          : 'Payment verified via JaduPe and queued for Admin approval.',
+      });
+    }
+
+    if (statusRes.status === 'FAILED' || statusRes.status === 'EXPIRED') {
+      const failedOrder = updateJaduPeOrderGatewayDataInSql(orderId, {
+        status: statusRes.status,
+        gatewayPaymentId: statusRes.gatewayPaymentId,
+        utrNumber: statusRes.utrNumber,
+        rawResponse: statusRes.raw,
+      });
+      return res.json({
+        success: true,
+        status: statusRes.status,
+        credited: false,
+        order: failedOrder || localOrder,
+        message: statusRes.message || `Payment ${statusRes.status.toLowerCase()}.`,
+      });
+    }
+
+    return res.json({
+      success: true,
+      status: 'PENDING',
+      credited: false,
+      order: localOrder,
+      message: statusRes.message || 'Payment is still pending in JaduPe.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Status verification failed' });
+  }
+});
+
+app.get('/api/jadupe/status/:orderId', async (req, res) => {
+  req.body = { orderId: req.params.orderId };
+  const orderId = String(req.params.orderId || '').trim();
+  if (!orderId) return res.status(400).json({ success: false, error: 'orderId is required' });
+  const localOrder = getJaduPeOrderByIdFromSql(orderId);
+  if (!localOrder) return res.status(404).json({ success: false, error: 'Order not found' });
+  return res.json({
+    success: true,
+    status: localOrder.status,
+    credited: localOrder.credited,
+    order: {
+      orderId: localOrder.orderId,
+      amountUsd: localOrder.amountUsd,
+      amountInr: localOrder.amountInr,
+      status: localOrder.status,
+      credited: localOrder.credited,
+      utrNumber: localOrder.utrNumber,
+      gatewayPaymentId: localOrder.gatewayPaymentId,
+      updatedAt: localOrder.updatedAt,
+    },
+  });
+});
+
+// 4. JaduPe Asynchronous Webhook Callback (Signature Verified + Server-to-Server Cross-Checked)
+app.post('/api/jadupe/webhook', async (req, res) => {
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const jadupeOverrides = extractJaduPeOverrides(settings);
+    const envCfg = getJaduPeEnvConfig(jadupeOverrides);
+    const body = req.body || {};
+    const inner = body.payload || body.data || body.result || body;
+    const orderId = String(
+      inner.order_id ||
+        inner.orderId ||
+        inner.client_txn_id ||
+        inner.txn_id ||
+        inner.txnId ||
+        body.order_id ||
+        body.orderId ||
+        body.client_txn_id ||
+        body.txn_id ||
+        body.txnId ||
+        ''
+    ).trim();
+
+    if (!orderId) {
+      return res.status(400).json({ success: false, error: 'order_id or txn_id missing in webhook payload' });
+    }
+
+    const sigHeader = String(
+      req.headers['x-jadupe-signature'] ||
+        req.headers['x-webhook-signature'] ||
+        req.headers['x-signature'] ||
+        ''
+    ).trim();
+
+    const hasValidSignature = envCfg.hasWebhookSecret
+      ? verifyJaduPeWebhookSignature(
+          (req as any).rawBody || JSON.stringify(body),
+          sigHeader,
+          envCfg.webhookSecret
+        )
+      : false;
+
+    if (envCfg.hasWebhookSecret && !hasValidSignature) {
+      return res.status(401).json({ success: false, error: 'Missing or invalid JaduPe webhook signature' });
+    }
+
+    const localOrder =
+      getJaduPeOrderByIdFromSql(orderId) || getJaduPeOrderByGatewayPaymentIdFromSql(orderId);
+    if (!localOrder) {
+      return res.status(200).json({ success: true, ignored: true, message: 'Unknown order acknowledged' });
+    }
+
+    // Always cross-verify with JaduPe server API to prevent spoofed webhooks
+    const verifiedUpstream = await checkJaduPeGatewayOrderStatus(
+      localOrder.gatewayPaymentId || localOrder.orderId,
+      jadupeOverrides
+    );
+    const webhookDeclaredStatus = normalizeJaduPeStatus(
+      inner.status || inner.txnStatus || inner.transaction_status || body.status || body.event
+    );
+
+    const isConfirmedPaid =
+      (verifiedUpstream.success && verifiedUpstream.status === 'COMPLETED') ||
+      (hasValidSignature && webhookDeclaredStatus === 'COMPLETED');
+
+    if (isConfirmedPaid) {
+      const settlement = await settleVerifiedJaduPeOrder(localOrder.orderId, {
+        gatewayPaymentId:
+          verifiedUpstream.gatewayPaymentId ||
+          localOrder.gatewayPaymentId ||
+          String(inner.payment_id || inner.paymentId || inner.txn_id || ''),
+        utrNumber:
+          verifiedUpstream.utrNumber ||
+          String(inner.upi_transaction_id || inner.upi_txn_id || inner.utr || ''),
+        paidAmountInr:
+          verifiedUpstream.paidAmountInr || Number(inner.amount || body.amount || 0) || 0,
+        rawResponse: verifiedUpstream.raw || body,
+      });
+      return res.status(200).json({
+        success: true,
+        settled: settlement.settled,
+        alreadyProcessed: settlement.alreadyProcessed,
+      });
+    }
+
+    if (verifiedUpstream.success && (verifiedUpstream.status === 'FAILED' || verifiedUpstream.status === 'EXPIRED')) {
+      updateJaduPeOrderGatewayDataInSql(localOrder.orderId, {
+        status: verifiedUpstream.status,
+        rawResponse: verifiedUpstream.raw || body,
+      });
+    }
+
+    return res.status(200).json({ success: true, received: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Webhook processing error' });
+  }
+});
+
+// 5. Admin JaduPe Orders List & Server Connection Test
+app.get('/api/admin/jadupe/orders', async (req, res) => {
+  try {
+    const limit = Math.max(1, Math.min(200, Number(req.query?.limit || 50)));
+    const orders = listRecentJaduPeOrdersFromSql(limit).map((o) => ({
+      orderId: o.orderId,
+      userId: o.userId,
+      userPhone: o.userPhone,
+      userNickname: o.userNickname,
+      amountUsd: o.amountUsd,
+      amountInr: o.amountInr,
+      status: o.status,
+      credited: o.credited,
+      gatewayPaymentId: o.gatewayPaymentId,
+      utrNumber: o.utrNumber,
+      txId: o.txId,
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+    }));
+    return res.json({ success: true, orders });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load JaduPe orders' });
+  }
+});
+
+app.post('/api/admin/jadupe/test-connection', async (_req, res) => {
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const envCfg = getJaduPeEnvConfig(extractJaduPeOverrides(settings));
+    if (!envCfg.isConfigured) {
+      return res.json({
+        success: false,
+        configured: false,
+        hostLabel: envCfg.hostLabel,
+        apiMode: envCfg.apiMode,
+        message: 'JADUPE_API_KEY is not set in Server Environment Secrets yet.',
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const ping = await fetch(envCfg.baseUrl, { method: 'HEAD', signal: controller.signal });
+      return res.json({
+        success: true,
+        configured: true,
+        reachable: true,
+        httpStatus: ping.status,
+        hostLabel: envCfg.hostLabel,
+        apiMode: envCfg.apiMode,
+        hasWebhookSecret: envCfg.hasWebhookSecret,
+        message: `JaduPe server credentials loaded & ${envCfg.hostLabel} is reachable (HTTP ${ping.status}).`,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err: any) {
+    return res.json({
+      success: false,
+      configured: getJaduPeEnvConfig().isConfigured,
+      reachable: false,
+      message: err?.message || 'Could not reach JaduPe gateway endpoint.',
+    });
+  }
+});
+
+// 6. Reconcile All Recent Pending JaduPe Orders for a Logged-In User (Prevents missed credits if user closes JaduPe tab)
+app.post('/api/jadupe/reconcile-user', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'userId is required' });
+    }
+    const settings = await getEffectivePlatformSettingsServer();
+    const jadupeOverrides = extractJaduPeOverrides(settings);
+    const envCfg = getJaduPeEnvConfig(jadupeOverrides);
+    if (!envCfg.isConfigured) {
+      return res.json({ success: true, checked: 0, creditedCount: 0, transactions: [] });
+    }
+
+    const pendingOrders = listPendingJaduPeOrdersFromSql({
+      userId,
+      maxAgeMs: 48 * 60 * 60 * 1000,
+      limit: 10,
+    });
+
+    let creditedCount = 0;
+    let totalCreditedUsd = 0;
+    let latestSafeUser: any = undefined;
+    const settledTransactions: any[] = [];
+
+    for (const ord of pendingOrders) {
+      const lookupId = ord.gatewayPaymentId || ord.orderId;
+      const statusRes = await checkJaduPeGatewayOrderStatus(lookupId, jadupeOverrides);
+      if (statusRes.success && statusRes.status === 'COMPLETED') {
+        const settlement = await settleVerifiedJaduPeOrder(ord.orderId, {
+          gatewayPaymentId: statusRes.gatewayPaymentId || ord.gatewayPaymentId,
+          utrNumber: statusRes.utrNumber,
+          paidAmountInr: statusRes.paidAmountInr,
+          rawResponse: statusRes.raw,
+        });
+        if (settlement.settled && !settlement.error) {
+          if (settlement.credited && !settlement.alreadyProcessed) {
+            creditedCount += 1;
+            totalCreditedUsd += Number(ord.amountUsd) || 0;
+          }
+          if (settlement.transaction) {
+            settledTransactions.push(settlement.transaction);
+          }
+          if (settlement.user) {
+            const { password: _pwd, ...safeU } = settlement.user;
+            latestSafeUser = safeU;
+          }
+        }
+      } else if (statusRes.success && (statusRes.status === 'FAILED' || statusRes.status === 'EXPIRED')) {
+        updateJaduPeOrderGatewayDataInSql(ord.orderId, {
+          status: statusRes.status,
+          gatewayPaymentId: statusRes.gatewayPaymentId,
+          utrNumber: statusRes.utrNumber,
+          rawResponse: statusRes.raw,
+        });
+      }
+    }
+
+    const recentJaduPeTxs = getTransactionsForUserFromSql(userId)
+      .filter((t) => {
+        const meta = `${t.gateway || ''} ${t.method || ''} ${t.id || ''}`.toUpperCase();
+        return t.status === 'COMPLETED' && meta.includes('JADUPE');
+      })
+      .slice(0, 5);
+
+    for (const tx of recentJaduPeTxs) {
+      if (!settledTransactions.some((existing) => existing.id === tx.id)) {
+        settledTransactions.push(tx);
+      }
+    }
+
+    if (!latestSafeUser && (creditedCount > 0 || recentJaduPeTxs.length > 0)) {
+      const fresh = getUserByIdOrPhoneFromSql(userId);
+      if (fresh) {
+        const { password: _pwd, ...safeU } = fresh;
+        latestSafeUser = safeU;
+      }
+    }
+
+    return res.json({
+      success: true,
+      checked: pendingOrders.length,
+      creditedCount,
+      totalCreditedUsd: Number(totalCreditedUsd.toFixed(2)),
+      user: latestSafeUser,
+      transactions: settledTransactions,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Reconciliation failed' });
+  }
+});
+
+// 7. Automatic Server-Side Background Reconciler for Recent Pending JaduPe Orders (Every 20s)
+let jadupeBgReconciling = false;
+setInterval(async () => {
+  if (jadupeBgReconciling) return;
+  jadupeBgReconciling = true;
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const jadupeOverrides = extractJaduPeOverrides(settings);
+    const envCfg = getJaduPeEnvConfig(jadupeOverrides);
+    if (!envCfg.isConfigured) return;
+
+    const pendingOrders = listPendingJaduPeOrdersFromSql({
+      maxAgeMs: 2 * 60 * 60 * 1000,
+      limit: 10,
+    });
+    if (pendingOrders.length === 0) return;
+
+    for (const ord of pendingOrders) {
+      try {
+        const lookupId = ord.gatewayPaymentId || ord.orderId;
+        const statusRes = await checkJaduPeGatewayOrderStatus(lookupId, jadupeOverrides);
+        if (statusRes.success && statusRes.status === 'COMPLETED') {
+          await settleVerifiedJaduPeOrder(ord.orderId, {
+            gatewayPaymentId: statusRes.gatewayPaymentId || ord.gatewayPaymentId,
+            utrNumber: statusRes.utrNumber,
+            paidAmountInr: statusRes.paidAmountInr,
+            rawResponse: statusRes.raw,
+          });
+        } else if (statusRes.success && (statusRes.status === 'FAILED' || statusRes.status === 'EXPIRED')) {
+          updateJaduPeOrderGatewayDataInSql(ord.orderId, {
+            status: statusRes.status,
+            gatewayPaymentId: statusRes.gatewayPaymentId,
+            utrNumber: statusRes.utrNumber,
+            rawResponse: statusRes.raw,
+          });
+        }
+      } catch {}
+    }
+  } catch {
+    // non-fatal background sweep
+  } finally {
+    jadupeBgReconciling = false;
+  }
+}, 20000);
+
 // Live PostgreSQL Database Inspector Endpoint: Check tables, record counts, and saved data
 app.get(['/api/admin/sql-inspector', '/api/sql-status', '/api/db-status'], async (req, res) => {
   try {
@@ -7352,6 +8607,15 @@ const port = resolveServerPort();
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, port, uptime: process.uptime() });
+});
+
+// Strict JSON 404 Guard for unmatched /api/* routes so SPA HTML (<!doctype html>) is NEVER returned for API calls
+app.use('/api', (req, res) => {
+  return res.status(404).json({
+    success: false,
+    code: 'API_ROUTE_NOT_FOUND',
+    error: `API route not found: ${req.method} ${req.originalUrl}`,
+  });
 });
 
 async function startServer() {

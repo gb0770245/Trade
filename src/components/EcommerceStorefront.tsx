@@ -131,9 +131,11 @@ export const EcommerceStorefront: React.FC<{ onOpenLogin?: () => void }> = ({ on
       return;
     }
 
-    if ((user.rechargeBalance || 0) < activeCheckoutProduct.price) {
+    const prodPrice = Number(activeCheckoutProduct.price) || 0;
+    const userBal = Number(user.rechargeBalance) || 0;
+    if (Math.round(userBal * 100) < Math.round(prodPrice * 100)) {
       showToast(
-        `Insufficient wallet balance ($${(user.rechargeBalance || 0).toFixed(2)}). Opening Add Money via UPI QR.`,
+        `Insufficient wallet balance ($${userBal.toFixed(2)}). Opening Add Money via UPI QR.`,
         'info'
       );
       setActiveCheckoutProduct(null);
@@ -142,7 +144,7 @@ export const EcommerceStorefront: React.FC<{ onOpenLogin?: () => void }> = ({ on
     }
 
     setIsProcessingPayment(true);
-    const inrAmount = Math.round(activeCheckoutProduct.price * 100);
+    const inrAmount = Math.round(prodPrice * 100);
     const orderNumber = `NX-ORD-${Math.floor(100000 + Math.random() * 900000)}`;
 
     try {

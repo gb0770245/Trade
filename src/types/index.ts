@@ -114,6 +114,16 @@ export interface PlatformSettings {
   razorpayLogoUrl?: string;
   razorpayThemeColor?: string;
 
+  // JaduPe Payment Gateway Settings (Non-Secret UI & Behavior Controls; Secrets live in server process.env)
+  isJaduPeEnabled?: boolean;
+  jadupeDisplayName?: string;
+  jadupeAutoCredit?: boolean;
+  jadupeDefaultMethod?: 'jadupe' | 'manual_upi';
+  jadupeBaseUrl?: string;
+  jadupeCreateOrderPath?: string;
+  jadupeStatusPath?: string;
+  jadupeApiMode?: 'auto' | 'v1' | 'token';
+
   // E-Commerce Shopping & Compliance Settings
   isShoppingModeActive: boolean;
   storeName: string;

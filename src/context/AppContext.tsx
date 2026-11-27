@@ -46,6 +46,7 @@ interface AppContextType {
   // Financial actions
   recharge: (amount: number, method: string, referenceNo?: string) => Promise<{ success: boolean; message: string }>;
   submitManualRecharge: (amount: number, utrNumber: string, screenshotUrl?: string) => Promise<{ success: boolean; message: string }>;
+  applyJaduPePaymentSuccess: (payload: { user?: Partial<User>; transaction?: Transaction }) => void;
   withdraw: (amount: number, details: NonNullable<User['bankDetails']>, otp?: string) => Promise<{ success: boolean; message: string }>;
   lookupP2PRecipient: (query: string) => Promise<{ success: boolean; recipient?: P2PRecipientPreview; error?: string }>;
   transferP2PFunds: (payload: {
@@ -463,7 +464,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     merchantUpiId: 'nexaai.pay@icici',
     merchantPayeeName: 'Nexa AI Technologies',
     merchantQrUrl: '',
-    isManualUpiEnabled: true,
+    isManualUpiEnabled: false,
     autoDynamicQrEnabled: true,
     manualDepositInstructions: '1. Scan this Dynamic QR using PhonePe, Google Pay, Paytm or any UPI App.\n2. Pay the EXACT amount shown on screen.\n3. Enter the 12-digit UPI UTR / Reference number below and tap Submit.\n4. Admin will verify and credit your wallet within 1-5 minutes.',
     requireAdminRechargeApproval: true, // strict admin verification before fund is added to wallet
@@ -522,6 +523,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     razorpayMerchantName: 'Nexa AI',
     razorpayLogoUrl: '/logo.png',
     razorpayThemeColor: '#0f766e',
+
+    // JaduPe Payment Gateway Settings (Non-Secret UI Controls)
+    isJaduPeEnabled: true,
+    jadupeDisplayName: 'JaduPe Instant UPI',
+    jadupeAutoCredit: true,
+    jadupeDefaultMethod: 'jadupe',
+    jadupeBaseUrl: 'https://jadupe.com',
+    jadupeCreateOrderPath: '/api/transactions/create',
+    jadupeStatusPath: '/api/check-payment-status',
+    jadupeApiMode: 'v1',
 
     // E-Commerce Shopping & Compliance Settings
     isShoppingModeActive: true,
@@ -626,6 +637,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isWithdrawalLockRef = useRef<boolean>(false);
   const isP2PTransferLockRef = useRef<boolean>(false);
   const isClaimingDividendRef = useRef<boolean>(false);
+  const isPurchasingRef = useRef<boolean>(false);
   const isCheckInLockRef = useRef<boolean>(false);
   const isSpinLockRef = useRef<boolean>(false);
   const isRedeemLockRef = useRef<boolean>(false);
@@ -2352,194 +2364,365 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Invest in Product
+  // Invest in Product (Atomic Server Purchase + Live Balance Refresh + Zero Silent Failures)
   const investInProduct = async (product: InvestmentProduct): Promise<{ success: boolean; message: string }> => {
-    // Read the most up-to-date user instance synchronously so consecutive purchases within 5 seconds deduct accurately
-    const currentUser = userRef.current || user;
+    if (isPurchasingRef.current) {
+      return { success: false, message: 'Purchase is already processing, please wait...' };
+    }
+
+    // Read the most up-to-date user instance synchronously
+    let currentUser = userRef.current || user;
     if (!currentUser) {
       openModal('auth');
+      showToast('Please login first to buy a product.', 'info');
       return { success: false, message: 'Please login first' };
     }
 
     if (platformSettings.isInvestmentEnabled === false) {
-      return {
-        success: false,
-        message: platformSettings.investmentDisabledNotice || 'Product purchases are currently paused by the administrator.',
-      };
+      const msg =
+        platformSettings.investmentDisabledNotice || 'Product purchases are currently paused by the administrator.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
-    if (currentUser.vipLevel < product.vipRequirement) {
-      return { success: false, message: `Requires VIP Level ${product.vipRequirement}. Please upgrade VIP first.` };
-    }
+    const price = Number(product.price) || 0;
+    const vipReq = Math.max(0, Number(product.vipRequirement) || 0);
 
-    const currentBalance = Number(currentUser.rechargeBalance) || 0;
-    if (currentBalance < product.price) {
-      openModal('recharge');
-      return { success: false, message: `Insufficient Added Balance. Need $${(product.price - currentBalance).toFixed(2)} more.` };
-    }
-
-    // Deduct price from recharge balance immediately
-    const nextBalance = Number((currentBalance - product.price).toFixed(2));
-    const newTotalInvested = Number(((currentUser.totalInvested || 0) + product.price).toFixed(2));
-
-    // Calculate new VIP tier based on total investment
-    let newVip = currentUser.vipLevel || 0;
-    if (newTotalInvested >= 15000) newVip = Math.max(newVip, 4);
-    else if (newTotalInvested >= 5000) newVip = Math.max(newVip, 3);
-    else if (newTotalInvested >= 1500) newVip = Math.max(newVip, 2);
-    else if (newTotalInvested >= 280) newVip = Math.max(newVip, 1);
-
-    const balNow = new Date().toISOString();
-    const nextZeroWallets = buildZeroWalletFlags(currentUser.explicitZeroWallets, {
-      rechargeBalance: nextBalance,
-      totalInvested: newTotalInvested,
-    });
-    const updatedUser: User = {
-      ...currentUser,
-      rechargeBalance: nextBalance,
-      totalInvested: newTotalInvested,
-      vipLevel: newVip,
-      spinChances: (currentUser.spinChances || 0) + 1, // Bonus spin per investment
-      explicitZeroWallets: nextZeroWallets,
-      isExplicitZeroReset: false,
-      balanceUpdatedAt: balNow,
-      updatedAt: balNow,
-    };
-
-    // Synchronously update the ref, timestamp shield (30s), state, and localStorage BEFORE any async work
-    userRef.current = updatedUser;
-    lastUserActionTimestampRef.current = Date.now() + 30000;
-    setUser(updatedUser);
-    const updatedCleanPhone = updatedUser.phone ? String(updatedUser.phone).replace(/\D/g, '').slice(-10) : '';
-    setAdminUsers((prev) =>
-      prev.map((u) => {
-        const uCleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
-        if (u.id === updatedUser.id || (updatedCleanPhone && uCleanPhone === updatedCleanPhone)) {
-          return { ...u, ...updatedUser };
-        }
-        return u;
-      })
-    );
+    isPurchasingRef.current = true;
     try {
-      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updatedUser));
-      const rawBackup = localStorage.getItem('nexa_users_backup_v2');
-      if (rawBackup) {
-        const parsed = JSON.parse(rawBackup);
-        if (Array.isArray(parsed)) {
-          const updatedBackup = parsed.map((u: any) => {
-            const uPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
-            if (u.id === updatedUser.id || (updatedCleanPhone && uPhone === updatedCleanPhone)) {
-              return { ...u, ...updatedUser, rechargeBalance: nextBalance, totalInvested: newTotalInvested };
-            }
-            return u;
-          });
-          localStorage.setItem('nexa_users_backup_v2', JSON.stringify(updatedBackup));
-        }
+      // If local balance or VIP looks insufficient, fetch live server user FIRST (e.g. Admin just approved Add Money!)
+      let currentBalance = Number(currentUser.rechargeBalance) || 0;
+      let currentVip = Number(currentUser.vipLevel) || 0;
+      if (Math.round(currentBalance * 100) < Math.round(price * 100) || currentVip < vipReq) {
+        try {
+          const liveUser = await dbService.getUser(currentUser.id);
+          if (liveUser) {
+            const refreshed = mergeIncomingCloudUser(currentUser, liveUser);
+            currentUser = refreshed;
+            userRef.current = refreshed;
+            setUser(refreshed);
+            try {
+              localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(refreshed));
+            } catch {}
+            currentBalance = Number(refreshed.rechargeBalance) || 0;
+            currentVip = Number(refreshed.vipLevel) || 0;
+          }
+        } catch {}
       }
-    } catch {}
 
-    // Direct synchronous server-side balance update to SQLite WAL and disk backup
-    try {
-      fetch(`/api/admin/user/${currentUser.id}/update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rechargeBalance: nextBalance,
-          totalInvested: newTotalInvested,
-          vipLevel: newVip,
-          spinChances: (currentUser.spinChances || 0) + 1,
-          explicitZeroWallets: nextZeroWallets,
-          isExplicitZeroReset: false,
-          balanceUpdatedAt: balNow,
-        }),
-      }).catch(() => {});
-    } catch {}
+      if (currentVip < vipReq) {
+        const msg = `Requires VIP Level ${vipReq} (Your current level: VIP ${currentVip}). Please upgrade VIP first.`;
+        showToast(msg, 'error');
+        return { success: false, message: msg };
+      }
 
-    // Persist to database
-    await dbService.saveUser(updatedUser);
+      if (Math.round(currentBalance * 100) < Math.round(price * 100)) {
+        const shortfall = Math.max(0, Number(((Math.round(price * 100) - Math.round(currentBalance * 100)) / 100).toFixed(2)));
+        const msg = `Insufficient Added Balance ($${currentBalance.toFixed(2)}). Need $${shortfall.toFixed(2)} more.`;
+        showToast(msg, 'error');
+        setSelectedProductForInvest(null);
+        openModal('recharge');
+        return { success: false, message: msg };
+      }
 
-    // Create Order - Check if admin approval is required
-    const requiresApproval = Boolean(platformSettings.requireAdminOrderApproval);
-    const purchaseNow = Date.now();
-    const nextClaimTime = purchaseNow + 24 * 60 * 60 * 1000;
+      // 1. Primary Authoritative Path: Single atomic server purchase (SQLite BEGIN IMMEDIATE + Cloud SQL + Commission)
+      let serverResponded = false;
+      try {
+        const res = await fetch('/api/user/purchase-product', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userId: currentUser.id,
+            product: {
+              ...product,
+              price,
+              dailyEarnings: Number(product.dailyEarnings) || 0,
+              totalRevenue: Number(product.totalRevenue) || 0,
+              cycleDays: Number(product.cycleDays) || 30,
+              vipRequirement: vipReq,
+            },
+            clientUser: currentUser,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (data && typeof data === 'object') {
+          serverResponded = true;
+          if (!res.ok || !data.success) {
+            // Sync fresh server user if returned (e.g., accurate balance/VIP)
+            if (data.user) {
+              const syncedUser: User = { ...currentUser, ...data.user };
+              userRef.current = syncedUser;
+              setUser(syncedUser);
+              try {
+                localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(syncedUser));
+              } catch {}
+            }
+            const errMsg = data.error || data.message || 'Could not complete purchase. Please try again.';
+            showToast(errMsg, 'error');
+            if (data.code === 'INSUFFICIENT_BALANCE') {
+              setSelectedProductForInvest(null);
+              openModal('recharge');
+            }
+            return { success: false, message: errMsg };
+          }
 
-    const newOrder: InvestmentOrder = {
-      id: `ord-${Math.floor(1000 + Math.random() * 9000)}`,
-      productId: product.id,
-      productName: product.name,
-      price: product.price,
-      dailyEarnings: product.dailyEarnings,
-      totalRevenue: product.totalRevenue,
-      cycleDays: product.cycleDays,
-      daysElapsed: 0,
-      totalAccrued: 0,
-      purchaseDate: new Date(purchaseNow).toISOString().split('T')[0],
-      lastClaimDate: new Date(purchaseNow).toISOString().split('T')[0],
-      purchaseTimestamp: purchaseNow,
-      lastClaimTimestamp: purchaseNow,
-      nextClaimTimestamp: nextClaimTime,
-      status: requiresApproval ? 'pending_approval' : 'active',
-      userId: currentUser.id,
-      userPhone: currentUser.phone,
-      userNickname: currentUser.nickname,
-      adminNote: requiresApproval ? 'Submitted for Admin Approval' : 'Direct Auto-Activation',
-    };
-    const saveOrderRes = await dbService.saveOrder(newOrder, currentUser.id);
-    setOrders((prev) => [newOrder, ...prev]);
-    setAdminOrders((prev) => [newOrder, ...prev]);
+          if (data.success && data.order && data.user) {
+            const freshUser: User = { ...currentUser, ...data.user };
+            const savedOrder: InvestmentOrder = data.order;
+            const savedTx: Transaction | undefined = data.transaction;
 
-    const invTxNow = Date.now();
-    const investTx: Transaction = {
-      id: `tx-${invTxNow}`,
-      userId: currentUser.id,
-      type: 'recharge',
-      amount: -product.price,
-      title: `Contract Purchased: ${product.name}${requiresApproval ? ' (Pending Admin Approval)' : ''}`,
-      timestamp: formatISTDateTime(invTxNow),
-      createdAt: invTxNow,
-      status: 'completed',
-      referenceNo: `INV${Math.floor(10000000 + Math.random() * 90000000)}`,
-      ...buildUserBalanceSnapshot(updatedUser),
-    };
-    await dbService.saveTransaction(investTx, currentUser.id);
-    setTransactions((prev) => prependTxUnique(prev, investTx));
-    setAdminTransactions((prev) => prependTxUnique(prev, investTx));
+            userRef.current = freshUser;
+            lastUserActionTimestampRef.current = Date.now() + 30000;
+            setUser(freshUser);
 
-    // Distribute or sync multi-tier referral commissions to uplines
-    if (Array.isArray(saveOrderRes?.commissionResult?.credited) && saveOrderRes.commissionResult.credited.length > 0) {
-      applyCreditedCommissionsToState(saveOrderRes.commissionResult.credited);
-    } else {
-      distributeMultiTierCommissions(updatedUser, product.price, 'investment', newOrder.id);
+            const updatedCleanPhone = freshUser.phone ? String(freshUser.phone).replace(/\D/g, '').slice(-10) : '';
+            setAdminUsers((prev) =>
+              prev.map((u) => {
+                const uCleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+                if (u.id === freshUser.id || (updatedCleanPhone && uCleanPhone === updatedCleanPhone)) {
+                  return { ...u, ...freshUser };
+                }
+                return u;
+              })
+            );
+
+            setOrders((prev) => {
+              const next = [savedOrder, ...prev.filter((o) => o.id !== savedOrder.id)];
+              ordersRef.current = next;
+              try {
+                localStorage.setItem(STORAGE_KEY_ORDERS, JSON.stringify(next));
+              } catch {}
+              return next;
+            });
+            setAdminOrders((prev) => [savedOrder, ...prev.filter((o) => o.id !== savedOrder.id)]);
+
+            if (savedTx) {
+              setTransactions((prev) => prependTxUnique(prev, savedTx));
+              setAdminTransactions((prev) => prependTxUnique(prev, savedTx));
+            }
+
+            try {
+              localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(freshUser));
+              const rawBackup = localStorage.getItem('nexa_users_backup_v2');
+              if (rawBackup) {
+                const parsed = JSON.parse(rawBackup);
+                if (Array.isArray(parsed)) {
+                  const updatedBackup = parsed.map((u: any) => {
+                    const uPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+                    if (u.id === freshUser.id || (updatedCleanPhone && uPhone === updatedCleanPhone)) {
+                      return { ...u, ...freshUser };
+                    }
+                    return u;
+                  });
+                  localStorage.setItem('nexa_users_backup_v2', JSON.stringify(updatedBackup));
+                }
+              }
+            } catch {}
+
+            if (Array.isArray(data.commissionResult?.credited) && data.commissionResult.credited.length > 0) {
+              applyCreditedCommissionsToState(data.commissionResult.credited);
+            }
+
+            // Non-blocking background sync to Firestore (never blocks or breaks purchase!)
+            dbService
+              .syncDividendClaimToFirestore({
+                user: freshUser,
+                orders: [savedOrder],
+                transaction: savedTx,
+                credited: Array.isArray(data.commissionResult?.credited) ? data.commissionResult.credited : undefined,
+              })
+              .catch(() => {});
+
+            try {
+              confetti({
+                particleCount: 120,
+                spread: 80,
+                origin: { y: 0.5 },
+              });
+            } catch {}
+
+            setSelectedProductForInvest(null);
+
+            showOrderSuccessModal({
+              orderId: savedOrder.id,
+              userName: freshUser.nickname || freshUser.phone || 'Valued Member',
+              userPhone: freshUser.phone,
+              productName: savedOrder.productName,
+              amount: price,
+              dailyEarnings: Number(savedOrder.dailyEarnings) || Number(product.dailyEarnings) || 0,
+              cycleDays: Number(savedOrder.cycleDays) || Number(product.cycleDays) || 30,
+              totalRevenue: Number(savedOrder.totalRevenue) || Number(product.totalRevenue) || 0,
+              category: product.category,
+              status: savedOrder.status,
+              timestamp: savedTx?.timestamp || formatISTDateTime(Date.now()),
+            });
+
+            if (savedOrder.status === 'pending_approval') {
+              showToast(`Product purchase submitted! Awaiting Admin Approval before dividend activation.`, 'info');
+            } else {
+              showToast(`Invested in ${savedOrder.productName} successfully! First daily dividend unlocks in 24 hours.`, 'success');
+            }
+            return { success: true, message: 'Investment successful' };
+          }
+        }
+      } catch (serverErr) {
+        console.warn('Atomic purchase endpoint unreachable, falling back cleanly:', serverErr);
+      }
+
+      if (serverResponded) {
+        const msg = 'Could not complete purchase. Please try again.';
+        showToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+
+      // 2. Resilient Offline / Fallback Path (Wrapped in try/catch + Unique non-colliding Order ID)
+      const nextBalance = Math.max(0, Number(((Math.round(currentBalance * 100) - Math.round(price * 100)) / 100).toFixed(2)));
+      const newTotalInvested = Number(((currentUser.totalInvested || 0) + price).toFixed(2));
+
+      let newVip = currentVip;
+      if (newTotalInvested >= 15000) newVip = Math.max(newVip, 4);
+      else if (newTotalInvested >= 5000) newVip = Math.max(newVip, 3);
+      else if (newTotalInvested >= 1500) newVip = Math.max(newVip, 2);
+      else if (newTotalInvested >= 280) newVip = Math.max(newVip, 1);
+
+      const balNow = new Date().toISOString();
+      const nextZeroWallets = buildZeroWalletFlags(currentUser.explicitZeroWallets, {
+        rechargeBalance: nextBalance,
+        totalInvested: newTotalInvested,
+      });
+      const updatedUser: User = {
+        ...currentUser,
+        rechargeBalance: nextBalance,
+        totalInvested: newTotalInvested,
+        vipLevel: newVip,
+        spinChances: (currentUser.spinChances || 0) + 1,
+        explicitZeroWallets: nextZeroWallets,
+        isExplicitZeroReset: false,
+        balanceUpdatedAt: balNow,
+        updatedAt: balNow,
+      };
+
+      userRef.current = updatedUser;
+      lastUserActionTimestampRef.current = Date.now() + 30000;
+      setUser(updatedUser);
+      const updatedCleanPhone = updatedUser.phone ? String(updatedUser.phone).replace(/\D/g, '').slice(-10) : '';
+      setAdminUsers((prev) =>
+        prev.map((u) => {
+          const uCleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+          if (u.id === updatedUser.id || (updatedCleanPhone && uCleanPhone === updatedCleanPhone)) {
+            return { ...u, ...updatedUser };
+          }
+          return u;
+        })
+      );
+      try {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updatedUser));
+      } catch {}
+
+      try {
+        await dbService.saveUser(updatedUser);
+      } catch (e) {
+        console.warn('Fallback saveUser warning:', e);
+      }
+
+      const requiresApproval = Boolean(platformSettings.requireAdminOrderApproval);
+      const purchaseNow = Date.now();
+      const nextClaimTime = purchaseNow + 24 * 60 * 60 * 1000;
+
+      const newOrder: InvestmentOrder = {
+        id: `ord-${purchaseNow.toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
+        productId: product.id,
+        productName: product.name,
+        price,
+        dailyEarnings: Number(product.dailyEarnings) || 0,
+        totalRevenue: Number(product.totalRevenue) || 0,
+        cycleDays: Number(product.cycleDays) || 30,
+        daysElapsed: 0,
+        totalAccrued: 0,
+        purchaseDate: new Date(purchaseNow).toISOString().split('T')[0],
+        lastClaimDate: new Date(purchaseNow).toISOString().split('T')[0],
+        purchaseTimestamp: purchaseNow,
+        lastClaimTimestamp: purchaseNow,
+        nextClaimTimestamp: nextClaimTime,
+        status: requiresApproval ? 'pending_approval' : 'active',
+        userId: currentUser.id,
+        userPhone: currentUser.phone,
+        userNickname: currentUser.nickname,
+        adminNote: requiresApproval ? 'Submitted for Admin Approval' : 'Direct Auto-Activation',
+      };
+      let saveOrderRes: any = null;
+      try {
+        saveOrderRes = await dbService.saveOrder(newOrder, currentUser.id);
+      } catch (e) {
+        console.warn('Fallback saveOrder warning:', e);
+      }
+      setOrders((prev) => {
+        const next = [newOrder, ...prev.filter((o) => o.id !== newOrder.id)];
+        ordersRef.current = next;
+        return next;
+      });
+      setAdminOrders((prev) => [newOrder, ...prev.filter((o) => o.id !== newOrder.id)]);
+
+      const invTxNow = Date.now();
+      const investTx: Transaction = {
+        id: `tx-inv-${invTxNow}-${Math.floor(100 + Math.random() * 900)}`,
+        userId: currentUser.id,
+        type: 'recharge',
+        amount: -price,
+        title: `Contract Purchased: ${product.name}${requiresApproval ? ' (Pending Admin Approval)' : ''}`,
+        timestamp: formatISTDateTime(invTxNow),
+        createdAt: invTxNow,
+        status: 'completed',
+        referenceNo: `INV${Math.floor(10000000 + Math.random() * 90000000)}`,
+        ...buildUserBalanceSnapshot(updatedUser),
+      };
+      try {
+        await dbService.saveTransaction(investTx, currentUser.id);
+      } catch (e) {
+        console.warn('Fallback saveTransaction warning:', e);
+      }
+      setTransactions((prev) => prependTxUnique(prev, investTx));
+      setAdminTransactions((prev) => prependTxUnique(prev, investTx));
+
+      if (Array.isArray(saveOrderRes?.commissionResult?.credited) && saveOrderRes.commissionResult.credited.length > 0) {
+        applyCreditedCommissionsToState(saveOrderRes.commissionResult.credited);
+      } else {
+        distributeMultiTierCommissions(updatedUser, price, 'investment', newOrder.id);
+      }
+
+      try {
+        confetti({
+          particleCount: 120,
+          spread: 80,
+          origin: { y: 0.5 },
+        });
+      } catch {}
+
+      setSelectedProductForInvest(null);
+
+      showOrderSuccessModal({
+        orderId: newOrder.id,
+        userName: currentUser.nickname || currentUser.phone || 'Valued Member',
+        userPhone: currentUser.phone,
+        productName: product.name,
+        amount: price,
+        dailyEarnings: Number(product.dailyEarnings) || 0,
+        cycleDays: Number(product.cycleDays) || 30,
+        totalRevenue: Number(product.totalRevenue) || 0,
+        category: product.category,
+        status: newOrder.status,
+        timestamp: formatISTDateTime(invTxNow),
+      });
+
+      if (requiresApproval) {
+        showToast(`Product purchase submitted! Awaiting Admin Approval before dividend activation.`, 'info');
+      } else {
+        showToast(`Invested in ${product.name} successfully! First daily dividend unlocks in 24 hours.`, 'success');
+      }
+      return { success: true, message: 'Investment successful' };
+    } finally {
+      isPurchasingRef.current = false;
     }
-
-    confetti({
-      particleCount: 120,
-      spread: 80,
-      origin: { y: 0.5 },
-    });
-
-    // Celebratory Order Success Popup (User requested: Congratulations + User Name + Order ID)
-    showOrderSuccessModal({
-      orderId: newOrder.id,
-      userName: currentUser.nickname || currentUser.phone || 'Valued Member',
-      userPhone: currentUser.phone,
-      productName: product.name,
-      amount: product.price,
-      dailyEarnings: product.dailyEarnings,
-      cycleDays: product.cycleDays,
-      totalRevenue: product.totalRevenue,
-      category: product.category,
-      status: newOrder.status,
-      timestamp: formatISTDateTime(invTxNow),
-    });
-
-    if (requiresApproval) {
-      showToast(`Product purchase submitted! Awaiting Admin Approval before dividend activation.`, 'info');
-    } else {
-      showToast(`Invested in ${product.name} successfully! First daily dividend unlocks in 24 hours.`, 'success');
-    }
-    setSelectedProductForInvest(null);
-    return { success: true, message: 'Investment successful' };
   };
 
   // E-Commerce Shopping Order Creation (Razorpay Shopping Category Compliant)
@@ -2582,7 +2765,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const nextClaimTime = purchaseNow + 24 * 60 * 60 * 1000;
 
       const newInvOrder: InvestmentOrder = {
-        id: `ord-${Math.floor(1000 + Math.random() * 9000)}`,
+        id: `ord-${purchaseNow.toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`,
         productId: product.id,
         productName: product.retailName || product.name,
         price: product.price,
@@ -2597,6 +2780,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         lastClaimTimestamp: purchaseNow,
         nextClaimTimestamp: nextClaimTime,
         status: 'active',
+        userId: user.id,
+        userPhone: user.phone,
+        userNickname: user.nickname,
       };
       const saveEcomOrdRes = await dbService.saveOrder(newInvOrder, user.id);
       setOrders((prev) => [newInvOrder, ...prev]);
@@ -4403,6 +4589,253 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast(`Gift code "${code || promoId}" permanently deleted (स्थायी रूप से हटा दिया गया)`, 'info');
   };
 
+  // Sync verified JaduPe gateway credit into live client state + Firestore non-blockingly
+  const applyJaduPePaymentSuccess = useCallback(
+    (payload: { user?: Partial<User>; transaction?: Transaction }) => {
+      if (payload.user) {
+        const incomingUser = payload.user;
+        setUser((prev) => {
+          if (!prev) return prev;
+          const nextUser: User = {
+            ...prev,
+            ...incomingUser,
+            rechargeBalance:
+              incomingUser.rechargeBalance !== undefined
+                ? Number(incomingUser.rechargeBalance)
+                : prev.rechargeBalance,
+            spinChances:
+              incomingUser.spinChances !== undefined
+                ? Number(incomingUser.spinChances)
+                : prev.spinChances,
+          };
+          dbService.saveUser(nextUser).catch(() => {});
+          return nextUser;
+        });
+      }
+
+      if (payload.transaction) {
+        const tx = payload.transaction;
+        setTransactions((prev) => mergeTxListsSafe([prev, [tx]]));
+        const targetUid = String(payload.user?.id || tx.userId || '').trim();
+        if (targetUid) {
+          dbService.saveTransaction(tx, targetUid).catch(() => {});
+        }
+      }
+    },
+    []
+  );
+
+  // Auto-verify returning JaduPe redirect (?jadupe_order_id=JP..., localStorage/sessionStorage)
+  // AND automatically reconcile any pending JaduPe orders on login & tab focus
+  const verifiedReturnJaduPeRef = useRef<string>('');
+  const lastJaduPeReconcileRef = useRef<number>(0);
+
+  const seenJaduPeTxIdsRef = useRef<Set<string>>(new Set());
+
+  const runUserJaduPeReconcile = useCallback(
+    async (uid: string, force = false) => {
+      if (!uid) return;
+      const now = Date.now();
+      if (!force && now - lastJaduPeReconcileRef.current < 8000) return;
+      lastJaduPeReconcileRef.current = now;
+      try {
+        const res = await fetch('/api/jadupe/reconcile-user', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ userId: uid }),
+        });
+        const rawText = await res.text();
+        if (!rawText.trim() || /^<!doctype\s+html|^<html/i.test(rawText.trim())) return;
+        const data = JSON.parse(rawText);
+        if (!data?.success) return;
+
+        const txs: Transaction[] = Array.isArray(data.transactions) ? data.transactions : [];
+        const hasFreshCredit = Number(data.creditedCount || 0) > 0;
+
+        // Check if server has a newer balance or unseen completed JaduPe transaction (e.g. settled by webhook/bg sweeper)
+        if (hasFreshCredit) {
+          if (txs.length > 0) {
+            txs.forEach((tx, idx) => {
+              seenJaduPeTxIdsRef.current.add(tx.id);
+              applyJaduPePaymentSuccess({
+                user: idx === 0 ? data.user : undefined,
+                transaction: tx,
+              });
+            });
+          } else if (data.user) {
+            applyJaduPePaymentSuccess({ user: data.user });
+          }
+          try {
+            sessionStorage.removeItem('nexa_pending_jadupe_order_id');
+            localStorage.removeItem('nexa_pending_jadupe_order_id');
+          } catch {}
+          showToast(
+            `JaduPe Payment Verified! $${Number(data.totalCreditedUsd || 0).toFixed(2)} credited to your wallet.`,
+            'success'
+          );
+          try {
+            confetti({ particleCount: 70, spread: 60, origin: { y: 0.65 } });
+          } catch {}
+        } else if (data.user || txs.length > 0) {
+          if (data.user) {
+            const incomingUser = data.user as Partial<User>;
+            setUser((prev) => {
+              if (!prev) return prev;
+              const serverTs = Number(incomingUser.balanceUpdatedAt || 0);
+              const localTs = Number(prev.balanceUpdatedAt || 0);
+              const serverBal = Number(incomingUser.rechargeBalance ?? prev.rechargeBalance);
+              const localBal = Number(prev.rechargeBalance || 0);
+              if (serverTs > localTs || serverBal > localBal + 0.0001) {
+                const nextUser: User = {
+                  ...prev,
+                  ...incomingUser,
+                  rechargeBalance: serverBal,
+                  spinChances:
+                    incomingUser.spinChances !== undefined
+                      ? Number(incomingUser.spinChances)
+                      : prev.spinChances,
+                };
+                dbService.saveUser(nextUser).catch(() => {});
+                return nextUser;
+              }
+              return prev;
+            });
+          }
+          if (txs.length > 0) {
+            setTransactions((prev) => mergeTxListsSafe([prev, txs]));
+            txs.forEach((tx) => {
+              if (!seenJaduPeTxIdsRef.current.has(tx.id)) {
+                seenJaduPeTxIdsRef.current.add(tx.id);
+                dbService.saveTransaction(tx, uid).catch(() => {});
+              }
+            });
+          }
+        }
+      } catch {}
+    },
+    [applyJaduPePaymentSuccess, showToast]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !user?.id) return;
+    const uid = user.id;
+
+    // 1. Always reconcile any recent pending JaduPe orders for this user on load & on tab return
+    runUserJaduPeReconcile(uid, true);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        runUserJaduPeReconcile(uid, false);
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    // 2. Also explicitly poll any direct return order ID (?jadupe_order_id=... or local/session storage)
+    const params = new URLSearchParams(window.location.search);
+    let storedOrderId = '';
+    try {
+      storedOrderId = String(
+        sessionStorage.getItem('nexa_pending_jadupe_order_id') ||
+          localStorage.getItem('nexa_pending_jadupe_order_id') ||
+          ''
+      ).trim();
+    } catch {}
+    const returnOrderId = (
+      params.get('jadupe_order_id') ||
+      (params.get('gateway') === 'jadupe' ? params.get('order_id') : '') ||
+      storedOrderId
+    ).trim();
+
+    let cancelled = false;
+    const clearPending = () => {
+      try {
+        sessionStorage.removeItem('nexa_pending_jadupe_order_id');
+        localStorage.removeItem('nexa_pending_jadupe_order_id');
+      } catch {}
+      try {
+        if (params.has('jadupe_order_id') || params.has('gateway')) {
+          params.delete('jadupe_order_id');
+          params.delete('gateway');
+          const nextSearch = params.toString();
+          const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+          window.history.replaceState({}, '', cleanUrl);
+        }
+      } catch {}
+    };
+
+    if (returnOrderId && verifiedReturnJaduPeRef.current !== returnOrderId) {
+      verifiedReturnJaduPeRef.current = returnOrderId;
+      (async () => {
+        const maxAttempts = 6;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (cancelled) return;
+          try {
+            const res = await fetch('/api/jadupe/check-status', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ orderId: returnOrderId, userId: uid }),
+            });
+            const rawText = await res.text();
+            if (!rawText.trim() || /^<!doctype\s+html|^<html/i.test(rawText.trim())) {
+              if (attempt === maxAttempts) {
+                clearPending();
+              }
+            } else {
+              const data = JSON.parse(rawText);
+              if (data?.success && data?.status === 'COMPLETED') {
+                clearPending();
+                applyJaduPePaymentSuccess({
+                  user: data.user,
+                  transaction: data.transaction,
+                });
+                if (!data.alreadyProcessed) {
+                  showToast(
+                    data.credited
+                      ? `JaduPe Payment Verified! $${Number(data.order?.amountUsd || 0).toFixed(2)} credited to your wallet.`
+                      : 'JaduPe Payment Verified! Sent for Admin approval.',
+                    'success'
+                  );
+                  try {
+                    confetti({ particleCount: 70, spread: 60, origin: { y: 0.65 } });
+                  } catch {}
+                }
+                return;
+              }
+              if (data?.status === 'FAILED' || data?.status === 'EXPIRED') {
+                clearPending();
+                showToast(data?.message || 'JaduPe payment was not completed.', 'error');
+                return;
+              }
+              if (attempt === maxAttempts) {
+                clearPending();
+                if (params.has('jadupe_order_id')) {
+                  showToast(
+                    'JaduPe payment confirm ho raha hai. Verify hote hi wallet balance automatic update ho jayega.',
+                    'info'
+                  );
+                }
+                return;
+              }
+            }
+          } catch {
+            if (attempt === maxAttempts) {
+              clearPending();
+              return;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+      })();
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [user?.id, applyJaduPePaymentSuccess, showToast, runUserJaduPeReconcile]);
+
   return (
     <AppContext.Provider
       value={{
@@ -4425,6 +4858,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeReferrer,
         recharge,
         submitManualRecharge,
+        applyJaduPePaymentSuccess,
         withdraw,
         lookupP2PRecipient,
         transferP2PFunds,

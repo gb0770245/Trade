@@ -532,7 +532,11 @@ export const mergeUserSafe = (existing: Partial<User> | undefined | null, incomi
   } else if (!base.password) {
     base.password = 'password123';
   }
-  if (!base.createdAt) {
+  const existingCreatedTs = parseTimestampMs(existing?.createdAt);
+  const incomingCreatedTs = parseTimestampMs(incoming?.createdAt);
+  if (existingCreatedTs > 0 && incomingCreatedTs > 0) {
+    base.createdAt = existingCreatedTs <= incomingCreatedTs ? existing!.createdAt : incoming!.createdAt;
+  } else {
     base.createdAt = existing?.createdAt || incoming?.createdAt || new Date().toISOString();
   }
   if (existingBalTs > incomingBalTs && !isAuthIncoming) {
@@ -549,6 +553,14 @@ export const mergeUserSafe = (existing: Partial<User> | undefined | null, incomi
   delete base.isRuntimeMutated;
   return base as User;
 };
+
+const sortUsersByJoinDesc = (list: User[]): User[] =>
+  [...list].sort((a, b) => {
+    const ta = parseTimestampMs((a as any)?.createdAt);
+    const tb = parseTimestampMs((b as any)?.createdAt);
+    if (tb !== ta) return tb - ta;
+    return String(b?.id || '').localeCompare(String(a?.id || ''));
+  });
 
 export const dbService = {
   // Backup & Permanent SQLite SQL Synchronization
@@ -1036,14 +1048,16 @@ export const dbService = {
     }
 
     if (combined.length > 0) {
-      return combined;
+      return sortUsersByJoinDesc(combined);
     }
 
-    return backupUsers.filter((u) => {
-      const cleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
-      const rawId = String(u.id || cleanPhone).trim();
-      return !deletedBlacklist.has(rawId) && (!cleanPhone || !deletedBlacklist.has(cleanPhone));
-    });
+    return sortUsersByJoinDesc(
+      backupUsers.filter((u) => {
+        const cleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+        const rawId = String(u.id || cleanPhone).trim();
+        return !deletedBlacklist.has(rawId) && (!cleanPhone || !deletedBlacklist.has(cleanPhone));
+      })
+    );
   },
 
   // User Deletion Blacklist: Ensure deleted accounts can NEVER be restored
@@ -1232,11 +1246,13 @@ export const dbService = {
               addOrMerge(u);
             }
           });
-          const merged = Array.from(byId.values()).filter((u) => {
-            const cleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
-            const rawId = String(u.id || cleanPhone).trim();
-            return !deletedBlacklist.has(rawId) && (!cleanPhone || !deletedBlacklist.has(cleanPhone));
-          });
+          const merged = sortUsersByJoinDesc(
+            Array.from(byId.values()).filter((u) => {
+              const cleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+              const rawId = String(u.id || cleanPhone).trim();
+              return !deletedBlacklist.has(rawId) && (!cleanPhone || !deletedBlacklist.has(cleanPhone));
+            })
+          );
           onUpdate(merged);
 
           const backupById = new Map<string, User>();

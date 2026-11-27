@@ -69,11 +69,12 @@ import {
   MonitorSmartphone,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl, deduplicateTransactions } from '../context/AppContext';
-import { dbService, formatTransactionTimeIST } from '../services/dbService';
+import { dbService, formatTransactionTimeIST, formatISTDateTime } from '../services/dbService';
 import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem } from '../types';
 import { getOrderClaimStatus, formatCountdown, formatCountdownHuman } from '../utils/dividendUtils';
 import { AdminBannerManager } from './AdminBannerManager';
 import { AdminAdMobManager } from './AdminAdMobManager';
+import { AdminJaduPeManager } from './AdminJaduPeManager';
 
 export const AdminPanel: React.FC = () => {
   const {
@@ -882,8 +883,28 @@ export const AdminPanel: React.FC = () => {
     .filter((tx) => tx.status === 'completed')
     .reduce((sum, tx) => sum + tx.amount, 0);
 
-  // Filtered users
-  const filteredUsers = adminUsers.filter((u) => {
+  // Sort all users strictly newest-registration-first (series order: latest joining at top)
+  const getUserJoinTimestampMs = (u: User): number => {
+    if (!u?.createdAt) return 0;
+    const ms = Date.parse(String(u.createdAt));
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+
+  const sortedAdminUsers = [...adminUsers].sort((a, b) => {
+    const tb = getUserJoinTimestampMs(b);
+    const ta = getUserJoinTimestampMs(a);
+    if (tb !== ta) return tb - ta;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+
+  // Map each user to their chronological joining series number (#1 = first user ever, #N = newest registration at top)
+  const userJoinSerialMap = new Map<string, number>();
+  sortedAdminUsers.forEach((u, idx) => {
+    userJoinSerialMap.set(u.id, sortedAdminUsers.length - idx);
+  });
+
+  // Filtered users (strictly preserving newest-first joining series order)
+  const filteredUsers = sortedAdminUsers.filter((u) => {
     const matchesSearch =
       (u.phone && u.phone.includes(userSearchQuery)) ||
       (u.nickname && u.nickname.toLowerCase().includes(userSearchQuery.toLowerCase())) ||
@@ -2277,6 +2298,7 @@ export const AdminPanel: React.FC = () => {
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-slate-800 bg-slate-900/80 text-slate-400 text-[11px] uppercase tracking-wider font-semibold">
+                      <th className="py-3 px-3 text-center w-14">Series #</th>
                       <th className="py-3 px-4">User Full Profile</th>
                       <th className="py-3 px-3">Password (पासवर्ड)</th>
                       <th className="py-3 px-3">VIP</th>
@@ -2290,16 +2312,31 @@ export const AdminPanel: React.FC = () => {
                   <tbody className="divide-y divide-slate-800/60">
                     {filteredUsers.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                        <td colSpan={9} className="py-12 text-center text-slate-500">
                           No users found matching query
                         </td>
                       </tr>
                     ) : (
-                      filteredUsers.map((u) => {
+                      filteredUsers.map((u, idx) => {
                         const isFrozen = u.status === 'frozen';
                         const displayPassword = u.password || 'password123';
+                        const joinSerialNo = userJoinSerialMap.get(u.id) ?? (filteredUsers.length - idx);
+                        const joinMs = getUserJoinTimestampMs(u);
+                        const isNewJoin = joinMs > 0 && Date.now() - joinMs <= 24 * 60 * 60 * 1000;
                         return (
                           <tr key={u.id} className="hover:bg-slate-800/40 transition-colors">
+                            <td className="py-3 px-3 text-center align-top">
+                              <div className="inline-flex flex-col items-center gap-0.5 mt-0.5">
+                                <span className={`font-mono font-extrabold text-xs tabular-nums ${idx === 0 ? 'text-emerald-400' : 'text-slate-300'}`}>
+                                  #{joinSerialNo}
+                                </span>
+                                {isNewJoin && (
+                                  <span className="text-[9px] font-black uppercase tracking-wider text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.2 rounded">
+                                    NEW
+                                  </span>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-3 px-4">
                               <div className="flex items-start gap-3">
                                 <div className="w-8 h-8 rounded-xl bg-teal-800/40 border border-teal-600/40 text-teal-300 font-bold flex items-center justify-center text-xs shrink-0 mt-0.5">
@@ -2337,6 +2374,12 @@ export const AdminPanel: React.FC = () => {
                                       Ref: {u.invitationCode || '—'}
                                     </span>
                                   </div>
+                                  {joinMs > 0 && (
+                                    <div className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                                      <Clock className="w-2.5 h-2.5 text-teal-400 shrink-0" />
+                                      <span>Joined: {formatISTDateTime(joinMs)}</span>
+                                    </div>
+                                  )}
                                   <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono mt-0.5">
                                     {u.invitedBy ? (
                                       <div className="text-teal-400 flex items-center gap-1">
@@ -4433,368 +4476,29 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               )}
             </div>
 
-            {/* Manual Dynamic UPI Payment Gateway Configuration */}
-            <div className="p-5 rounded-2xl bg-slate-900/90 border border-emerald-500/30 space-y-5 shadow-xl">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
-                    <QrCode className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-bold text-sm text-white">Manual UPI Payment Gateway (मैनुअल यूपीआई गेटवे)</h3>
-                      <span className="text-[10px] bg-emerald-500/20 text-emerald-400 font-extrabold px-2 py-0.5 rounded-full border border-emerald-500/30">
-                        {localSettings.isManualUpiEnabled !== false ? '● ACTIVE' : '○ DISABLED'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-400">
-                      Admin यहाँ जो भी UPI ID डालेगा, Users को Add Money स्क्रीन पर automatically उसी का Dynamic QR Code बनकर दिखेगा!
-                    </p>
-                  </div>
+            {/* JaduPe Instant UPI Payment Gateway Configuration */}
+            <AdminJaduPeManager
+              localSettings={localSettings}
+              setLocalSettings={setLocalSettings}
+              updatePlatformSettings={updatePlatformSettings}
+              showToast={showToast}
+            />
+
+            {/* Admin Access PIN & Financial Limits */}
+            <div className="p-5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-5 shadow-xl">
+              <div className="flex items-center gap-2.5 pb-3 border-b border-slate-800">
+                <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
+                  <ShieldCheck className="w-5 h-5" />
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setLocalSettings({
-                      ...localSettings,
-                      isManualUpiEnabled: localSettings.isManualUpiEnabled === false ? true : false,
-                    })
-                  }
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                    localSettings.isManualUpiEnabled !== false
-                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/30'
-                      : 'bg-slate-800 text-slate-400 border border-slate-700'
-                  }`}
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>Manual Gateway: {localSettings.isManualUpiEnabled !== false ? 'ON' : 'OFF'}</span>
-                </button>
-              </div>
-
-              {/* Main Fields Grid */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                {/* Left 2 Cols: Form Inputs */}
-                <div className="lg:col-span-2 space-y-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Merchant Primary UPI ID (VPA) *</span>
-                      </span>
-                      <span className="text-[10px] text-emerald-400 font-mono">
-                        {localSettings.merchantUpiId ? '✓ Valid Format' : 'Enter VPA'}
-                      </span>
-                    </label>
-                    <input
-                      type="text"
-                      value={localSettings.merchantUpiId || ''}
-                      onChange={(e) => setLocalSettings({ ...localSettings, merchantUpiId: e.target.value.trim() })}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-sm font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
-                      placeholder="e.g. 9876543210@paytm or yourbusiness@okaxis"
-                    />
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      <span className="text-[10px] text-slate-400">Quick Suffix:</span>
-                      {['@fbpe', '@yesbankltd', '@paytm', '@okaxis', '@okhdfcbank', '@icici', '@ybl', '@upi'].map((suf) => (
-                        <button
-                          key={suf}
-                          type="button"
-                          onClick={() => {
-                            const current = localSettings.merchantUpiId || '';
-                            const prefix = current.includes('@') ? current.split('@')[0] : current;
-                            setLocalSettings({ ...localSettings, merchantUpiId: `${prefix || 'bharatpe'}${suf}` });
-                          }}
-                          className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer"
-                        >
-                          {suf}
-                        </button>
-                      ))}
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-1">
-                      💡 Users copy this UPI ID to pay via PhonePe / GPay / Paytm. Whatever you type here updates the user's Dynamic QR code immediately.
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1">
-                        Payee / Business Display Name
-                      </label>
-                      <input
-                        type="text"
-                        value={localSettings.merchantPayeeName || ''}
-                        onChange={(e) => setLocalSettings({ ...localSettings, merchantPayeeName: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
-                        placeholder="e.g. Nexa AI Technologies"
-                      />
-                      <p className="text-[10px] text-slate-500 mt-1">Shown in PhonePe/GPay recipient name</p>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1">
-                        Dynamic QR Amount Generator
-                      </label>
-                      <select
-                        value={localSettings.autoDynamicQrEnabled !== false ? 'auto' : 'static'}
-                        onChange={(e) =>
-                          setLocalSettings({
-                            ...localSettings,
-                            autoDynamicQrEnabled: e.target.value === 'auto',
-                          })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200"
-                      >
-                        <option value="auto">Auto-Embed Exact Recharge Amount</option>
-                        <option value="static">UPI ID Only (User enters amount)</option>
-                      </select>
-                      <p className="text-[10px] text-slate-500 mt-1">Embeds exact ₹ amount into the QR</p>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <label className="block text-xs font-semibold text-slate-300 flex items-center justify-between gap-2">
-                      <span>Official BharatPe / Business QR Image (Upload Photo ya URL daalein)</span>
-                      {localSettings.merchantQrUrl && (
-                        <button
-                          type="button"
-                          onClick={() => setLocalSettings({ ...localSettings, merchantQrUrl: '' })}
-                          className="text-[10px] text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Clear QR Image</span>
-                        </button>
-                      )}
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={localSettings.merchantQrUrl || ''}
-                        onChange={(e) => setLocalSettings({ ...localSettings, merchantQrUrl: e.target.value })}
-                        className="flex-1 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-500"
-                        placeholder="Optional: Paste URL OR upload BharatPe QR screenshot →"
-                      />
-                      <label className="px-3 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-sm">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Upload BharatPe QR</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              const rawDataUrl = String(reader.result || '');
-                              if (!rawDataUrl) return;
-                              // Keep small crisp QR photos untouched; resize large photos keeping crisp QR edges
-                              if (file.size <= 350 * 1024) {
-                                setLocalSettings({ ...localSettings, merchantQrUrl: rawDataUrl });
-                                showToast('BharatPe QR photo uploaded! Ab "Save UPI Gateway Settings" par click karein.', 'success');
-                                return;
-                              }
-                              const img = new Image();
-                              img.onload = () => {
-                                const maxDim = 720;
-                                const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-                                const canvas = document.createElement('canvas');
-                                canvas.width = Math.max(1, Math.round(img.width * scale));
-                                canvas.height = Math.max(1, Math.round(img.height * scale));
-                                const ctx = canvas.getContext('2d');
-                                if (ctx) {
-                                  ctx.imageSmoothingEnabled = false;
-                                  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                                  const optimizedUrl = canvas.toDataURL('image/png');
-                                  setLocalSettings({ ...localSettings, merchantQrUrl: optimizedUrl });
-                                  showToast('BharatPe QR photo uploaded! Ab "Save UPI Gateway Settings" par click karein.', 'success');
-                                }
-                              };
-                              img.src = rawDataUrl;
-                            };
-                            reader.readAsDataURL(file);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
-                    </div>
-                    <p className="text-[10px] text-slate-400">
-                      💡 Apna <strong>BharatPe Business QR photo</strong> upload karne se users ko aapka asli verified BharatPe QR dikhega (aur BharatPe UPI ID copy karke ₹1,00,000 tak pay kar sakenge).
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">
-                      Deposit Notice & Instructions for Users
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={localSettings.manualDepositInstructions || ''}
-                      onChange={(e) => setLocalSettings({ ...localSettings, manualDepositInstructions: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
-                      placeholder="Instructions shown on User Recharge screen"
-                    />
-                  </div>
-
-                  {/* Strict Admin Verification & Clean Display Controls */}
-                  <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                          <span>Strict Admin Verification (No Automatic Fund Add)</span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          यूजर के वॉलेट में ऑटोमैटिक पैसे कभी नहीं जुड़ेंगे। एडमिन जब UTR चेक करके "Approve & Credit" करेगा, तभी फंड ऐड होगा।
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setLocalSettings({
-                            ...localSettings,
-                            requireAdminRechargeApproval:
-                              localSettings.requireAdminRechargeApproval === false ? true : false,
-                          })
-                        }
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer ${
-                          localSettings.requireAdminRechargeApproval !== false
-                            ? 'bg-emerald-600 text-white shadow-sm'
-                            : 'bg-slate-800 text-slate-400 border border-slate-700'
-                        }`}
-                      >
-                        {localSettings.requireAdminRechargeApproval !== false ? '● ACTIVE (Manual Approval)' : 'Auto Credit'}
-                      </button>
-                    </div>
-
-                    <div className="pt-2.5 border-t border-slate-800/80 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <QrCode className="w-4 h-4 text-cyan-400" />
-                          <span>Direct UPI App & Copy VPA Buttons (For ₹2,000+ Payments)</span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          ऑन रखने पर यूजर को Direct Navi/PhonePe/GPay बटन और Copy UPI ID दिखेगा (₹2,000 से ऊपर ₹2,000 gallery screenshot error अपने आप बायपास रहेगा)।
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setLocalSettings({
-                            ...localSettings,
-                            showUpiVpaDetails: localSettings.showUpiVpaDetails === false,
-                          })
-                        }
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer ${
-                          localSettings.showUpiVpaDetails !== false
-                            ? 'bg-emerald-600 text-white shadow-sm'
-                            : 'bg-slate-800 text-slate-300 border border-slate-700'
-                        }`}
-                      >
-                        {localSettings.showUpiVpaDetails !== false ? 'VISIBLE (Recommended)' : 'HIDDEN (< ₹2k Only)'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="pt-2">
-                    <button
-                      type="button"
-                      disabled={isSavingSettings}
-                      onClick={async () => {
-                        setIsSavingSettings(true);
-                        try {
-                          await updatePlatformSettings(localSettings);
-                          showToast('Manual UPI Gateway & QR Settings Saved Successfully!', 'success');
-                        } finally {
-                          setIsSavingSettings(false);
-                        }
-                      }}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-colors flex items-center gap-1.5 shadow-md shadow-emerald-600/30 cursor-pointer"
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>Save UPI Gateway Settings (सेव करें)</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Right Col: Live Dynamic QR Scanner Preview */}
-                <div className="p-4 rounded-2xl bg-slate-950/90 border border-emerald-500/20 flex flex-col items-center justify-between text-center relative overflow-hidden">
-                  <div className="w-full pb-2 mb-2 border-b border-slate-800/80 flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-emerald-400 flex items-center gap-1">
-                      <Sparkles className="w-3 h-3" />{' '}
-                      {localSettings.merchantQrUrl ? 'Official BharatPe / Merchant QR' : 'Live Dynamic QR'}
-                    </span>
-                    <span className="text-[9px] bg-slate-800 px-2 py-0.5 rounded-full text-slate-400 font-mono">
-                      {localSettings.merchantQrUrl ? 'Uploaded QR Active' : 'Sample: ₹500'}
-                    </span>
-                  </div>
-
-                  {(() => {
-                    const upiId = (localSettings.merchantUpiId || 'nexaai.pay@icici').replace(/\s+/g, '').trim();
-                    const payee = localSettings.merchantPayeeName || 'Nexa AI Technologies';
-                    const cleanPayee = payee.replace(/[^a-zA-Z0-9]/g, '').slice(0, 25) || 'NexaAI';
-                    const testString = `upi://pay?pa=${upiId}&pn=${cleanPayee}&am=500&cu=INR&tn=NXSAMPLE`;
-                    const liveQrUrl = localSettings.merchantQrUrl
-                      ? localSettings.merchantQrUrl
-                      : `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(testString)}&margin=6`;
-
-                    return (
-                      <div className="space-y-3 flex flex-col items-center">
-                        <div className="p-2.5 bg-white rounded-2xl shadow-lg border-2 border-emerald-500/40 inline-block">
-                          <img
-                            src={liveQrUrl}
-                            alt="Admin UPI Dynamic QR"
-                            className="w-36 h-36 object-contain rounded-lg"
-                            onError={(e) => {
-                              (e.target as any).src = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(testString)}&margin=6`;
-                            }}
-                          />
-                        </div>
-
-                        <div>
-                          <div className="text-[11px] font-mono font-bold text-white tracking-wide">
-                            {upiId}
-                          </div>
-                          <div className="text-[10px] text-slate-400">
-                            Payee: {payee}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 w-full">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(upiId);
-                              showToast(`Copied UPI: ${upiId}`, 'success');
-                            }}
-                            className="flex-1 py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 flex items-center justify-center gap-1 cursor-pointer"
-                          >
-                            <Copy className="w-3 h-3 text-emerald-400" />
-                            <span>Copy UPI</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(testString);
-                              showToast('Copied NPCI UPI String', 'success');
-                            }}
-                            className="flex-1 py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-300 flex items-center justify-center gap-1 cursor-pointer"
-                          >
-                            <LinkIcon className="w-3 h-3 text-cyan-400" />
-                            <span>Copy Link</span>
-                          </button>
-                        </div>
-
-                        <p className="text-[9px] text-slate-500 leading-tight">
-                          📱 Scan directly with PhonePe or GPay to test instant verification!
-                        </p>
-                      </div>
-                    );
-                  })()}
+                <div>
+                  <h3 className="font-bold text-sm text-white">Admin Access PIN & Financial Limits</h3>
+                  <p className="text-xs text-slate-400">
+                    Configure Admin Console PIN, minimum deposit/withdrawal limits, and withdrawal charge.
+                  </p>
                 </div>
               </div>
 
-              {/* Admin Access PIN & Financial Limits */}
-              <div className="pt-3 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
                     Admin Access PIN
@@ -5078,7 +4782,43 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   </button>
                 </div>
 
-                {/* 3. Razorpay Payments */}
+                {/* 3. JaduPe Instant UPI Gateway */}
+                <div className="p-4 rounded-xl bg-slate-800/60 border border-indigo-500/30 flex items-center justify-between">
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-white">JaduPe Gateway</span>
+                      <span
+                        className={`text-[9px] font-bold px-1.5 py-0.2 rounded-full uppercase ${
+                          localSettings.isJaduPeEnabled !== false
+                            ? 'bg-indigo-500/20 text-indigo-300'
+                            : 'bg-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {localSettings.isJaduPeEnabled !== false ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400">Instant UPI & Auto Credit</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSetting('isJaduPeEnabled', 'JaduPe Instant UPI Gateway')}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      localSettings.isJaduPeEnabled !== false ? 'bg-indigo-600' : 'bg-slate-700'
+                    }`}
+                    role="switch"
+                    aria-checked={localSettings.isJaduPeEnabled !== false}
+                    title={localSettings.isJaduPeEnabled !== false ? 'Pause JaduPe' : 'Enable JaduPe'}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        localSettings.isJaduPeEnabled !== false ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* 4. Razorpay Payments */}
                 <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700/60 flex items-center justify-between">
                   <div>
                     <div className="flex items-center gap-1.5">

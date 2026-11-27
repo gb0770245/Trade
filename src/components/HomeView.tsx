@@ -26,6 +26,7 @@ import {
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 import { HomeBannerSlider } from './HomeBannerSlider';
 import { AdMobBanner } from './AdMobBanner';
+import { NexaTokenComingSoon } from './NexaTokenComingSoon';
 import { InvestmentProduct } from '../types';
 import { getOrderClaimStatus, formatCountdown } from '../utils/dividendUtils';
 
@@ -395,6 +396,9 @@ export const HomeView: React.FC = () => {
             <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">Get App</span>
           </button>
         </div>
+
+        {/* Nexa AI Crypto Token — Coming Soon Showcase */}
+        <NexaTokenComingSoon />
 
         {/* Google AdMob Adaptive Banner Slot */}
         <div className="mt-3">

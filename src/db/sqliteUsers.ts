@@ -411,7 +411,17 @@ export function upsertUserInSql(user: any): SqlUserRecord {
   const bankDetailsJson = finalBank ? JSON.stringify(finalBank) : null;
 
   const nowIso = new Date().toISOString();
-  const createdAt = user.createdAt || existingRow?.created_at || nowIso;
+  const parseJoinTs = (val?: string | null): number => {
+    if (!val) return 0;
+    const ms = Date.parse(String(val));
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  const existingCreatedTs = parseJoinTs(existingRow?.created_at);
+  const incomingCreatedTs = parseJoinTs(user.createdAt);
+  const createdAt =
+    existingCreatedTs > 0 && incomingCreatedTs > 0
+      ? (existingCreatedTs <= incomingCreatedTs ? existingRow.created_at : user.createdAt)
+      : (existingRow?.created_at || user.createdAt || nowIso);
   const updatedAt = user.updatedAt || nowIso;
 
   const financialChanged = !existingRow
@@ -609,15 +619,26 @@ export function getAllUsersFromSql(includeDeleted: boolean = false): SqlUserReco
   } catch {}
 
   const query = includeDeleted
-    ? `SELECT * FROM platform_users ORDER BY rowid DESC`
-    : `SELECT * FROM platform_users WHERE is_deleted = 0 ORDER BY rowid DESC`;
+    ? `SELECT rowid as _rowid, * FROM platform_users ORDER BY datetime(created_at) DESC, rowid DESC`
+    : `SELECT rowid as _rowid, * FROM platform_users WHERE is_deleted = 0 ORDER BY datetime(created_at) DESC, rowid DESC`;
 
   const rows = db.prepare(query).all() as any[];
-  const mapped = rows.map(mapSqlRowToUser);
-  return mapped.filter((u) => {
+  const rowIdByUserId = new Map<string, number>();
+  rows.forEach((r) => {
+    if (r?.id) rowIdByUserId.set(String(r.id), Number(r._rowid) || 0);
+  });
+  const mapped = rows.map(mapSqlRowToUser).filter((u) => {
     const uId = String(u.id || '').trim();
     const uPhone = String(u.phone || '').replace(/\D/g, '').slice(-10);
     return !deletedSet.has(uId) && (!uPhone || !deletedSet.has(uPhone));
+  });
+  return mapped.sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+    const safeA = Number.isNaN(ta) ? 0 : ta;
+    const safeB = Number.isNaN(tb) ? 0 : tb;
+    if (safeB !== safeA) return safeB - safeA;
+    return (rowIdByUserId.get(b.id) || 0) - (rowIdByUserId.get(a.id) || 0);
   });
 }
 
