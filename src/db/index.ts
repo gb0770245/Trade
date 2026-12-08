@@ -223,6 +223,66 @@ export async function initPostgresSchema() {
       ALTER TABLE notices ADD COLUMN IF NOT EXISTS tag TEXT DEFAULT 'Official';
       ALTER TABLE notices ADD COLUMN IF NOT EXISTS is_important BOOLEAN DEFAULT FALSE;
       ALTER TABLE notices ADD COLUMN IF NOT EXISTS attachments_json TEXT DEFAULT '[]';
+
+      CREATE TABLE IF NOT EXISTS user_security_events (
+        id SERIAL PRIMARY KEY,
+        event_uid TEXT UNIQUE,
+        user_id TEXT NOT NULL,
+        user_phone TEXT DEFAULT '',
+        user_nickname TEXT DEFAULT '',
+        event_type TEXT NOT NULL,
+        ip_address TEXT NOT NULL,
+        device_id TEXT DEFAULT '',
+        device_fingerprint TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '',
+        meta_json TEXT DEFAULT '{}',
+        created_at BIGINT NOT NULL
+      );
+      ALTER TABLE user_security_events ADD COLUMN IF NOT EXISTS event_uid TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_sec_events_uid ON user_security_events(event_uid);
+      CREATE INDEX IF NOT EXISTS idx_pg_sec_events_user ON user_security_events(user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_sec_events_ip ON user_security_events(ip_address);
+      CREATE INDEX IF NOT EXISTS idx_pg_sec_events_created ON user_security_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_live_presence (
+        user_id TEXT PRIMARY KEY,
+        user_phone TEXT DEFAULT '',
+        user_nickname TEXT DEFAULT '',
+        current_ip TEXT NOT NULL DEFAULT 'unknown',
+        ip_subnet TEXT DEFAULT '',
+        previous_ip TEXT DEFAULT '',
+        is_proxy_suspected BOOLEAN NOT NULL DEFAULT FALSE,
+        ip_source TEXT DEFAULT '',
+        device_id TEXT DEFAULT '',
+        device_fingerprint TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '',
+        active_screen TEXT DEFAULT 'home',
+        ip_changes_24h INTEGER NOT NULL DEFAULT 0,
+        last_seen_at BIGINT NOT NULL,
+        first_seen_at BIGINT NOT NULL,
+        latitude DOUBLE PRECISION DEFAULT NULL,
+        longitude DOUBLE PRECISION DEFAULT NULL,
+        location_accuracy DOUBLE PRECISION DEFAULT NULL,
+        location_address TEXT DEFAULT '',
+        location_permission TEXT DEFAULT 'unknown',
+        location_updated_at BIGINT NOT NULL DEFAULT 0
+      );
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION DEFAULT NULL;
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION DEFAULT NULL;
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS location_accuracy DOUBLE PRECISION DEFAULT NULL;
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS location_address TEXT DEFAULT '';
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS location_permission TEXT DEFAULT 'unknown';
+      ALTER TABLE user_live_presence ADD COLUMN IF NOT EXISTS location_updated_at BIGINT NOT NULL DEFAULT 0;
+      CREATE INDEX IF NOT EXISTS idx_pg_live_presence_seen ON user_live_presence(last_seen_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_live_presence_ip ON user_live_presence(current_ip);
+
+      CREATE TABLE IF NOT EXISTS blocked_ips (
+        ip_address TEXT PRIMARY KEY,
+        reason TEXT NOT NULL DEFAULT 'Blocked by Admin',
+        blocked_by TEXT NOT NULL DEFAULT 'Admin',
+        created_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pg_blocked_ips_created ON blocked_ips(created_at DESC);
     `);
     console.log('[PostgreSQL] Database schema tables verified and ready.');
   } catch (err) {

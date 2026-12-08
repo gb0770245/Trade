@@ -127,6 +127,7 @@ import {
   getEventsByIpOrSubnetFromSql,
   getPromoRedemptionEventsFromSql,
   sanitizeSecurityToken,
+  syncAntiFraudWithPostgres,
   type SecurityEventType,
 } from './src/db/sqliteAntiFraud.ts';
 import { isSqlConfigured, createPool } from './src/db/index.ts';
@@ -11924,6 +11925,7 @@ app.get('/api/admin/antifraud/report', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
     }
 
+    await waitForBootCloudSync();
     initSqliteAntiFraudTable();
     initSqliteKycTable();
 
@@ -12548,6 +12550,7 @@ app.get('/api/admin/antifraud/live-ips', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
     }
 
+    await waitForBootCloudSync();
     initSqliteAntiFraudTable();
     const adminIpInfo = extractHardenedClientIp(req);
     const nowMs = Date.now();
@@ -12652,6 +12655,7 @@ app.post('/api/admin/antifraud/reverse-geocode', async (req, res) => {
     if (!cleanUserId) {
       return res.status(400).json({ success: false, error: 'userId is required.' });
     }
+    await waitForBootCloudSync();
     const existing = getLiveUserPresenceByIdFromSql(cleanUserId);
     if (!existing || existing.latitude === null || existing.longitude === null) {
       return res.status(404).json({ success: false, error: 'No live GPS coordinates found for this user.' });
@@ -12695,6 +12699,7 @@ app.get('/api/admin/antifraud/ip-lookup', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
     }
 
+    await waitForBootCloudSync();
     initSqliteAntiFraudTable();
     const rawQuery = String(req.query.ip || '').trim().replace(/[^a-fA-F0-9.:/]/g, '').slice(0, 64);
     if (!rawQuery || rawQuery.length < 3) {
@@ -13180,6 +13185,16 @@ async function startServer() {
             const currentSettings = loadServerPlatformSettings();
             await setPlatformSettingInDb('general', currentSettings);
             console.log('[Cloud SQL] Initialized platform settings into database.');
+          }
+
+          // 7. Fake ID & IP Detector (Security Audit Events, Live IP/GPS Presence, Blocked IPs): Bidirectional PostgreSQL sync
+          try {
+            const afStats = await syncAntiFraudWithPostgres();
+            console.log(
+              `[Cloud SQL Anti-Fraud] Synced ${afStats.presenceCount} live IP/GPS sessions, ${afStats.eventsCount} security audit events, ${afStats.blockedIpsCount} blocked IPs permanently with PostgreSQL.`
+            );
+          } catch (afErr: any) {
+            console.warn('[Cloud SQL Anti-Fraud] Boot sync warning:', afErr?.message || afErr);
           }
 
           console.log('[Cloud SQL] Permanent connection verified. Real website and workspace remain unified.');

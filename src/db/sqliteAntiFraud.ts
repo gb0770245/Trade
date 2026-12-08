@@ -1,4 +1,5 @@
 import { getSqliteDb } from './sqliteOrders.ts';
+import { createPool, isSqlConfigured } from './index.ts';
 
 export type SecurityEventType =
   | 'register'
@@ -211,6 +212,392 @@ export function sanitizeSecurityToken(raw: unknown, maxLen = 80): string {
     .slice(0, maxLen);
 }
 
+function buildSecurityEventUid(ev: {
+  userId: string;
+  eventType: string;
+  ipAddress: string;
+  deviceId: string;
+  createdAt: number;
+}): string {
+  return `${ev.userId}|${ev.eventType}|${ev.ipAddress}|${ev.deviceId}|${ev.createdAt}`.slice(0, 240);
+}
+
+async function syncPresenceRowToPostgres(row: LiveUserPresenceRecord, overwriteLocation = false): Promise<void> {
+  if (!isSqlConfigured || !row.userId) return;
+  try {
+    const pool = createPool();
+    await pool.query(
+      `INSERT INTO user_live_presence (
+        user_id, user_phone, user_nickname, current_ip, ip_subnet, previous_ip,
+        is_proxy_suspected, ip_source, device_id, device_fingerprint, user_agent,
+        active_screen, ip_changes_24h, last_seen_at, first_seen_at,
+        latitude, longitude, location_accuracy, location_address, location_permission, location_updated_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6,
+        $7, $8, $9, $10, $11,
+        $12, $13, $14, $15,
+        $16, $17, $18, $19, $20, $21
+      )
+      ON CONFLICT (user_id) DO UPDATE SET
+        user_phone = CASE WHEN EXCLUDED.user_phone != '' THEN EXCLUDED.user_phone ELSE user_live_presence.user_phone END,
+        user_nickname = CASE WHEN EXCLUDED.user_nickname != '' THEN EXCLUDED.user_nickname ELSE user_live_presence.user_nickname END,
+        current_ip = CASE WHEN EXCLUDED.current_ip != '' AND EXCLUDED.current_ip != 'unknown' THEN EXCLUDED.current_ip ELSE user_live_presence.current_ip END,
+        ip_subnet = CASE WHEN EXCLUDED.ip_subnet != '' THEN EXCLUDED.ip_subnet ELSE user_live_presence.ip_subnet END,
+        previous_ip = CASE WHEN EXCLUDED.previous_ip != '' THEN EXCLUDED.previous_ip ELSE user_live_presence.previous_ip END,
+        is_proxy_suspected = EXCLUDED.is_proxy_suspected,
+        ip_source = CASE WHEN EXCLUDED.ip_source != '' THEN EXCLUDED.ip_source ELSE user_live_presence.ip_source END,
+        device_id = CASE WHEN EXCLUDED.device_id != '' THEN EXCLUDED.device_id ELSE user_live_presence.device_id END,
+        device_fingerprint = CASE WHEN EXCLUDED.device_fingerprint != '' THEN EXCLUDED.device_fingerprint ELSE user_live_presence.device_fingerprint END,
+        user_agent = CASE WHEN EXCLUDED.user_agent != '' THEN EXCLUDED.user_agent ELSE user_live_presence.user_agent END,
+        active_screen = EXCLUDED.active_screen,
+        ip_changes_24h = GREATEST(user_live_presence.ip_changes_24h, EXCLUDED.ip_changes_24h),
+        last_seen_at = GREATEST(user_live_presence.last_seen_at, EXCLUDED.last_seen_at),
+        first_seen_at = LEAST(
+          CASE WHEN user_live_presence.first_seen_at > 0 THEN user_live_presence.first_seen_at ELSE EXCLUDED.first_seen_at END,
+          CASE WHEN EXCLUDED.first_seen_at > 0 THEN EXCLUDED.first_seen_at ELSE user_live_presence.first_seen_at END
+        ),
+        latitude = CASE WHEN $22::boolean THEN EXCLUDED.latitude ELSE COALESCE(EXCLUDED.latitude, user_live_presence.latitude) END,
+        longitude = CASE WHEN $22::boolean THEN EXCLUDED.longitude ELSE COALESCE(EXCLUDED.longitude, user_live_presence.longitude) END,
+        location_accuracy = CASE WHEN $22::boolean THEN EXCLUDED.location_accuracy ELSE COALESCE(EXCLUDED.location_accuracy, user_live_presence.location_accuracy) END,
+        location_address = CASE WHEN $22::boolean AND (EXCLUDED.location_permission = 'revoked' OR EXCLUDED.location_address != '') THEN EXCLUDED.location_address
+                                WHEN EXCLUDED.location_address != '' THEN EXCLUDED.location_address
+                                ELSE user_live_presence.location_address END,
+        location_permission = CASE WHEN $22::boolean THEN EXCLUDED.location_permission
+                                   WHEN EXCLUDED.location_permission != 'unknown' THEN EXCLUDED.location_permission
+                                   ELSE user_live_presence.location_permission END,
+        location_updated_at = GREATEST(user_live_presence.location_updated_at, EXCLUDED.location_updated_at)`,
+      [
+        row.userId,
+        row.userPhone,
+        row.userNickname,
+        row.currentIp,
+        row.ipSubnet,
+        row.previousIp,
+        Boolean(row.isProxySuspected),
+        row.ipSource,
+        row.deviceId,
+        row.deviceFingerprint,
+        row.userAgent,
+        row.activeScreen,
+        Number(row.ipChanges24h) || 0,
+        Number(row.lastSeenAt) || Date.now(),
+        Number(row.firstSeenAt) || Date.now(),
+        row.latitude,
+        row.longitude,
+        row.locationAccuracy,
+        row.locationAddress || '',
+        row.locationPermission || 'unknown',
+        Number(row.locationUpdatedAt) || 0,
+        overwriteLocation,
+      ]
+    );
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Presence sync warning:', err?.message || err);
+  }
+}
+
+async function syncSecurityEventToPostgres(ev: {
+  userId: string;
+  userPhone: string;
+  userNickname: string;
+  eventType: SecurityEventType;
+  ipAddress: string;
+  deviceId: string;
+  deviceFingerprint: string;
+  userAgent: string;
+  metaJson: string;
+  createdAt: number;
+}): Promise<void> {
+  if (!isSqlConfigured || !ev.userId) return;
+  try {
+    const pool = createPool();
+    const uid = buildSecurityEventUid(ev);
+    await pool.query(
+      `INSERT INTO user_security_events (
+        event_uid, user_id, user_phone, user_nickname, event_type, ip_address,
+        device_id, device_fingerprint, user_agent, meta_json, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      ON CONFLICT (event_uid) DO NOTHING`,
+      [
+        uid,
+        ev.userId,
+        ev.userPhone,
+        ev.userNickname,
+        ev.eventType,
+        ev.ipAddress,
+        ev.deviceId,
+        ev.deviceFingerprint,
+        ev.userAgent,
+        ev.metaJson,
+        ev.createdAt,
+      ]
+    );
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Event sync warning:', err?.message || err);
+  }
+}
+
+async function syncBlockedIpToPostgres(rec: BlockedIpRecord): Promise<void> {
+  if (!isSqlConfigured || !rec.ipAddress) return;
+  try {
+    const pool = createPool();
+    await pool.query(
+      `INSERT INTO blocked_ips (ip_address, reason, blocked_by, created_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (ip_address) DO UPDATE SET
+         reason = EXCLUDED.reason,
+         blocked_by = EXCLUDED.blocked_by,
+         created_at = EXCLUDED.created_at`,
+      [rec.ipAddress, rec.reason, rec.blockedBy, rec.createdAt]
+    );
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Block IP sync warning:', err?.message || err);
+  }
+}
+
+async function deleteBlockedIpFromPostgres(ipAddress: string): Promise<void> {
+  if (!isSqlConfigured || !ipAddress) return;
+  try {
+    const pool = createPool();
+    await pool.query(`DELETE FROM blocked_ips WHERE ip_address = $1`, [ipAddress]);
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Unblock IP sync warning:', err?.message || err);
+  }
+}
+
+/**
+ * Bidirectional sync between permanent PostgreSQL (DATABASE_URL) and local SQLite
+ * on server startup so Fake ID / IP Detector logs, live IPs, GPS coordinates, and
+ * blocked IPs NEVER disappear across Render redeploys or container restarts.
+ */
+export async function syncAntiFraudWithPostgres(): Promise<{
+  presenceCount: number;
+  eventsCount: number;
+  blockedIpsCount: number;
+}> {
+  initSqliteAntiFraudTable();
+  const db = getSqliteDb();
+
+  if (!isSqlConfigured) {
+    return {
+      presenceCount: listLiveUserPresenceFromSql(1000).length,
+      eventsCount: getAllSecurityEventsForAnalysisFromSql(10000).length,
+      blockedIpsCount: listBlockedIpsFromSql().length,
+    };
+  }
+
+  const pool = createPool();
+
+  // 1. Sync blocked_ips (PostgreSQL <-> SQLite)
+  try {
+    const pgBlockedRes = await pool.query(
+      `SELECT ip_address, reason, blocked_by, created_at FROM blocked_ips ORDER BY created_at DESC`
+    );
+    const pgBlockedSet = new Set<string>();
+    const upsertBlockedStmt = db.prepare(
+      `INSERT INTO blocked_ips (ip_address, reason, blocked_by, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(ip_address) DO UPDATE SET
+         reason = excluded.reason,
+         blocked_by = excluded.blocked_by,
+         created_at = MAX(blocked_ips.created_at, excluded.created_at)`
+    );
+    for (const r of pgBlockedRes.rows) {
+      const ip = String(r.ip_address || '').trim();
+      if (!ip) continue;
+      pgBlockedSet.add(ip);
+      upsertBlockedStmt.run(
+        ip,
+        String(r.reason || 'Blocked by Admin'),
+        String(r.blocked_by || 'Admin'),
+        Number(r.created_at) || Date.now()
+      );
+    }
+    // Push any local-only blocked IPs up to PostgreSQL
+    for (const localB of listBlockedIpsFromSql()) {
+      if (!pgBlockedSet.has(localB.ipAddress)) {
+        await syncBlockedIpToPostgres(localB);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Blocked IPs boot sync note:', err?.message || err);
+  }
+
+  // 2. Sync user_live_presence including GPS locations (PostgreSQL <-> SQLite)
+  try {
+    const pgPresenceRes = await pool.query(
+      `SELECT * FROM user_live_presence ORDER BY last_seen_at DESC LIMIT 2000`
+    );
+    const pgPresenceIds = new Set<string>();
+    const upsertPresenceStmt = db.prepare(
+      `INSERT INTO user_live_presence (
+        user_id, user_phone, user_nickname, current_ip, ip_subnet, previous_ip,
+        is_proxy_suspected, ip_source, device_id, device_fingerprint, user_agent,
+        active_screen, ip_changes_24h, last_seen_at, first_seen_at,
+        latitude, longitude, location_accuracy, location_address, location_permission, location_updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        user_phone = CASE WHEN excluded.user_phone != '' THEN excluded.user_phone ELSE user_live_presence.user_phone END,
+        user_nickname = CASE WHEN excluded.user_nickname != '' THEN excluded.user_nickname ELSE user_live_presence.user_nickname END,
+        current_ip = CASE WHEN excluded.last_seen_at >= user_live_presence.last_seen_at AND excluded.current_ip != 'unknown' THEN excluded.current_ip ELSE user_live_presence.current_ip END,
+        ip_subnet = CASE WHEN excluded.last_seen_at >= user_live_presence.last_seen_at AND excluded.ip_subnet != '' THEN excluded.ip_subnet ELSE user_live_presence.ip_subnet END,
+        previous_ip = CASE WHEN excluded.previous_ip != '' THEN excluded.previous_ip ELSE user_live_presence.previous_ip END,
+        is_proxy_suspected = CASE WHEN excluded.last_seen_at >= user_live_presence.last_seen_at THEN excluded.is_proxy_suspected ELSE user_live_presence.is_proxy_suspected END,
+        ip_source = CASE WHEN excluded.ip_source != '' THEN excluded.ip_source ELSE user_live_presence.ip_source END,
+        device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE user_live_presence.device_id END,
+        device_fingerprint = CASE WHEN excluded.device_fingerprint != '' THEN excluded.device_fingerprint ELSE user_live_presence.device_fingerprint END,
+        user_agent = CASE WHEN excluded.user_agent != '' THEN excluded.user_agent ELSE user_live_presence.user_agent END,
+        active_screen = CASE WHEN excluded.last_seen_at >= user_live_presence.last_seen_at THEN excluded.active_screen ELSE user_live_presence.active_screen END,
+        ip_changes_24h = MAX(user_live_presence.ip_changes_24h, excluded.ip_changes_24h),
+        last_seen_at = MAX(user_live_presence.last_seen_at, excluded.last_seen_at),
+        first_seen_at = CASE WHEN user_live_presence.first_seen_at > 0 AND excluded.first_seen_at > 0
+                             THEN MIN(user_live_presence.first_seen_at, excluded.first_seen_at)
+                             ELSE MAX(user_live_presence.first_seen_at, excluded.first_seen_at) END,
+        latitude = CASE WHEN excluded.location_updated_at >= user_live_presence.location_updated_at AND excluded.latitude IS NOT NULL THEN excluded.latitude ELSE COALESCE(user_live_presence.latitude, excluded.latitude) END,
+        longitude = CASE WHEN excluded.location_updated_at >= user_live_presence.location_updated_at AND excluded.longitude IS NOT NULL THEN excluded.longitude ELSE COALESCE(user_live_presence.longitude, excluded.longitude) END,
+        location_accuracy = CASE WHEN excluded.location_updated_at >= user_live_presence.location_updated_at AND excluded.location_accuracy IS NOT NULL THEN excluded.location_accuracy ELSE COALESCE(user_live_presence.location_accuracy, excluded.location_accuracy) END,
+        location_address = CASE WHEN excluded.location_updated_at >= user_live_presence.location_updated_at AND excluded.location_address != '' THEN excluded.location_address
+                                WHEN user_live_presence.location_address != '' THEN user_live_presence.location_address
+                                ELSE excluded.location_address END,
+        location_permission = CASE WHEN excluded.location_updated_at >= user_live_presence.location_updated_at AND excluded.location_permission != 'unknown' THEN excluded.location_permission ELSE user_live_presence.location_permission END,
+        location_updated_at = MAX(user_live_presence.location_updated_at, excluded.location_updated_at)`
+    );
+    for (const r of pgPresenceRes.rows) {
+      const mapped = mapRowToLivePresence(r);
+      if (!mapped.userId) continue;
+      pgPresenceIds.add(mapped.userId);
+      upsertPresenceStmt.run(
+        mapped.userId,
+        mapped.userPhone,
+        mapped.userNickname,
+        mapped.currentIp,
+        mapped.ipSubnet,
+        mapped.previousIp,
+        mapped.isProxySuspected ? 1 : 0,
+        mapped.ipSource,
+        mapped.deviceId,
+        mapped.deviceFingerprint,
+        mapped.userAgent,
+        mapped.activeScreen,
+        mapped.ipChanges24h,
+        mapped.lastSeenAt,
+        mapped.firstSeenAt,
+        mapped.latitude,
+        mapped.longitude,
+        mapped.locationAccuracy,
+        mapped.locationAddress,
+        mapped.locationPermission,
+        mapped.locationUpdatedAt
+      );
+    }
+    // Push any local-only SQLite presence rows up to PostgreSQL
+    for (const localP of listLiveUserPresenceFromSql(1000)) {
+      if (!pgPresenceIds.has(localP.userId)) {
+        await syncPresenceRowToPostgres(localP, localP.latitude !== null && localP.longitude !== null);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Live presence boot sync note:', err?.message || err);
+  }
+
+  // 3. Sync user_security_events audit logs (PostgreSQL <-> SQLite)
+  try {
+    const existingLocalRows = db
+      .prepare(`SELECT user_id, event_type, ip_address, device_id, created_at FROM user_security_events ORDER BY created_at DESC LIMIT 12000`)
+      .all() as any[];
+    const localUidSet = new Set<string>();
+    for (const lr of existingLocalRows) {
+      localUidSet.add(
+        buildSecurityEventUid({
+          userId: String(lr.user_id || ''),
+          eventType: String(lr.event_type || 'session'),
+          ipAddress: String(lr.ip_address || 'unknown'),
+          deviceId: String(lr.device_id || ''),
+          createdAt: Number(lr.created_at) || 0,
+        })
+      );
+    }
+
+    const pgEventsRes = await pool.query(
+      `SELECT event_uid, user_id, user_phone, user_nickname, event_type, ip_address,
+              device_id, device_fingerprint, user_agent, meta_json, created_at
+       FROM user_security_events
+       ORDER BY created_at DESC
+       LIMIT 10000`
+    );
+    const pgUidSet = new Set<string>();
+    const insertLocalEvStmt = db.prepare(
+      `INSERT INTO user_security_events (
+        user_id, user_phone, user_nickname, event_type, ip_address,
+        device_id, device_fingerprint, user_agent, meta_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of pgEventsRes.rows) {
+      const evObj = {
+        userId: String(r.user_id || ''),
+        eventType: String(r.event_type || 'session'),
+        ipAddress: String(r.ip_address || 'unknown'),
+        deviceId: String(r.device_id || ''),
+        createdAt: Number(r.created_at) || 0,
+      };
+      const uid = String(r.event_uid || buildSecurityEventUid(evObj));
+      pgUidSet.add(uid);
+      if (!localUidSet.has(uid) && evObj.userId) {
+        insertLocalEvStmt.run(
+          evObj.userId,
+          String(r.user_phone || ''),
+          String(r.user_nickname || ''),
+          evObj.eventType,
+          evObj.ipAddress,
+          evObj.deviceId,
+          String(r.device_fingerprint || ''),
+          String(r.user_agent || ''),
+          String(r.meta_json || '{}'),
+          evObj.createdAt
+        );
+        localUidSet.add(uid);
+      }
+    }
+
+    // Push any local-only SQLite security events up to PostgreSQL
+    const localFullEvents = db
+      .prepare(`SELECT * FROM user_security_events ORDER BY created_at DESC LIMIT 5000`)
+      .all() as any[];
+    for (const lr of localFullEvents) {
+      const uid = buildSecurityEventUid({
+        userId: String(lr.user_id || ''),
+        eventType: String(lr.event_type || 'session'),
+        ipAddress: String(lr.ip_address || 'unknown'),
+        deviceId: String(lr.device_id || ''),
+        createdAt: Number(lr.created_at) || 0,
+      });
+      if (!pgUidSet.has(uid) && lr.user_id) {
+        const rawType = String(lr.event_type || 'session') as SecurityEventType;
+        await syncSecurityEventToPostgres({
+          userId: String(lr.user_id),
+          userPhone: String(lr.user_phone || ''),
+          userNickname: String(lr.user_nickname || ''),
+          eventType: VALID_EVENT_TYPES.has(rawType) ? rawType : 'session',
+          ipAddress: String(lr.ip_address || 'unknown'),
+          deviceId: String(lr.device_id || ''),
+          deviceFingerprint: String(lr.device_fingerprint || ''),
+          userAgent: String(lr.user_agent || ''),
+          metaJson: String(lr.meta_json || '{}'),
+          createdAt: Number(lr.created_at) || Date.now(),
+        });
+      }
+    }
+  } catch (err: any) {
+    console.warn('[PostgreSQL Anti-Fraud] Security events boot sync note:', err?.message || err);
+  }
+
+  return {
+    presenceCount: listLiveUserPresenceFromSql(1000).length,
+    eventsCount: getAllSecurityEventsForAnalysisFromSql(10000).length,
+    blockedIpsCount: listBlockedIpsFromSql().length,
+  };
+}
+
 export function upsertLiveUserPresenceInSql(input: {
   userId: string;
   userPhone?: string;
@@ -304,6 +691,12 @@ export function upsertLiveUserPresenceInSql(input: {
     existing ? Number(existing.first_seen_at || nowMs) : nowMs
   );
 
+  // Persist immediately to PostgreSQL so IP/device tracking survives redeploys
+  const savedRow = getLiveUserPresenceByIdFromSql(cleanUserId);
+  if (savedRow) {
+    void syncPresenceRowToPostgres(savedRow, false);
+  }
+
   return { ipChanged, previousIp, ipChanges24h };
 }
 
@@ -392,6 +785,8 @@ export function updateLiveUserLocationInSql(input: {
            location_address = '', location_permission = 'revoked', location_updated_at = ?
        WHERE user_id = ?`
     ).run(nowMs, cleanUserId);
+    const savedRow = getLiveUserPresenceByIdFromSql(cleanUserId);
+    if (savedRow) void syncPresenceRowToPostgres(savedRow, true);
     return { updated: true, locationUpdatedAt: nowMs };
   }
 
@@ -418,6 +813,8 @@ export function updateLiveUserLocationInSql(input: {
       nowMs,
       cleanUserId
     );
+    const savedRow = getLiveUserPresenceByIdFromSql(cleanUserId);
+    if (savedRow) void syncPresenceRowToPostgres(savedRow, true);
     return { updated: true, locationUpdatedAt: nowMs };
   }
 
@@ -427,6 +824,8 @@ export function updateLiveUserLocationInSql(input: {
      SET location_permission = ?, last_seen_at = ?
      WHERE user_id = ?`
   ).run(validPerm, nowMs, cleanUserId);
+  const savedRow = getLiveUserPresenceByIdFromSql(cleanUserId);
+  if (savedRow) void syncPresenceRowToPostgres(savedRow, true);
   return { updated: true, locationUpdatedAt: nowMs };
 }
 
@@ -523,6 +922,20 @@ export function recordSecurityEventInSql(input: {
     nowMs
   );
 
+  // Persist immediately to PostgreSQL so audit logs & IP/device fraud clusters never get deleted
+  void syncSecurityEventToPostgres({
+    userId: cleanUserId,
+    userPhone: cleanPhone,
+    userNickname: cleanNickname,
+    eventType: cleanType,
+    ipAddress: cleanIp,
+    deviceId: cleanDevId,
+    deviceFingerprint: cleanDevFp,
+    userAgent: cleanUa,
+    metaJson,
+    createdAt: nowMs,
+  });
+
   return { recorded: true, ipChanged: presenceRes.ipChanged };
 }
 
@@ -579,15 +992,19 @@ export function blockIpInSql(ipAddress: string, reason = 'Blocked by Admin', blo
        created_at = excluded.created_at`
   ).run(cleanIp, cleanReason, cleanBy, nowMs);
 
-  return { ipAddress: cleanIp, reason: cleanReason, blockedBy: cleanBy, createdAt: nowMs };
+  const record: BlockedIpRecord = { ipAddress: cleanIp, reason: cleanReason, blockedBy: cleanBy, createdAt: nowMs };
+  void syncBlockedIpToPostgres(record);
+  return record;
 }
 
 export function unblockIpInSql(ipAddress: string): boolean {
   initSqliteAntiFraudTable();
   const db = getSqliteDb();
+  const cleanIp = String(ipAddress || '').trim();
   const res = db
     .prepare(`DELETE FROM blocked_ips WHERE ip_address = ?`)
-    .run(String(ipAddress || '').trim());
+    .run(cleanIp);
+  void deleteBlockedIpFromPostgres(cleanIp);
   return res.changes > 0;
 }
 

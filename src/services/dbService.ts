@@ -662,27 +662,23 @@ export const dbService = {
   },
 
   async getUsersFromBackup(): Promise<User[]> {
-    const deletedBlacklist = this.getDeletedUserBlacklist();
-    // 1. Primary: Server SQLite SQL + permanent backup endpoint
+    // 1. Primary: Server SQLite SQL + Cloud SQL authoritative endpoint (already filtered by server deleted_users)
     try {
       if (typeof window !== 'undefined') {
-        const res = await fetch('/api/users');
+        const res = await fetch('/api/users', { cache: 'no-store' });
         if (res.ok) {
           const json = await res.json();
           if (json.users && Array.isArray(json.users) && json.users.length > 0) {
-            const cleanUsers = json.users.filter((u: User) => {
-              const cleanPhone = u.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
-              const rawId = String(u.id || cleanPhone).trim();
-              return !deletedBlacklist.has(rawId) && (!cleanPhone || !deletedBlacklist.has(cleanPhone));
-            });
-            localStorage.setItem('nexa_users_backup_v2', JSON.stringify(cleanUsers));
-            return cleanUsers as User[];
+            const serverUsers = json.users as User[];
+            localStorage.setItem('nexa_users_backup_v2', JSON.stringify(serverUsers));
+            return serverUsers;
           }
         }
       }
     } catch (e) {}
 
     // 2. Secondary: localStorage backup fallback
+    const deletedBlacklist = this.getDeletedUserBlacklist();
     try {
       if (typeof window !== 'undefined') {
         const local = localStorage.getItem('nexa_users_backup_v2');
@@ -1086,20 +1082,25 @@ export const dbService = {
   },
 
   async syncDeletedBlacklistFromServer(): Promise<Set<string>> {
-    const set = this.getDeletedUserBlacklist();
     try {
       if (typeof window !== 'undefined') {
-        const res = await fetch('/api/deleted-identifiers');
+        const res = await fetch('/api/deleted-identifiers', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.deletedUsers)) {
-            data.deletedUsers.forEach((id: string) => set.add(String(id).trim()));
-            localStorage.setItem('nexa_deleted_user_identifiers', JSON.stringify(Array.from(set)));
+            // Server deleted_users list is authoritative — replace stale browser localStorage so live users are never hidden
+            const serverSet = new Set<string>();
+            data.deletedUsers.forEach((id: string) => {
+              const clean = String(id || '').trim();
+              if (clean) serverSet.add(clean);
+            });
+            localStorage.setItem('nexa_deleted_user_identifiers', JSON.stringify(Array.from(serverSet)));
+            return serverSet;
           }
         }
       }
     } catch {}
-    return set;
+    return this.getDeletedUserBlacklist();
   },
 
   addDeletedUserToBlacklist(cleanId: string, userPhone?: string): void {
