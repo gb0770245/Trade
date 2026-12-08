@@ -8,7 +8,6 @@ import {
   ShieldCheck,
   Star,
   CheckCircle2,
-  Sparkles,
   Share2,
   Apple,
   ExternalLink,
@@ -54,7 +53,7 @@ export const AppDownloadModal: React.FC = () => {
 
   const handleShareWhatsApp = () => {
     const shareText = encodeURIComponent(
-      `⚡ Download Nexa AI Official Mobile App & Claim $1.00 Free Bonus! Daily investment earnings with 100% instant withdrawals: ${window.location.origin}`
+      `⚡ Download Nexa AI Official Mobile App! Daily investment earnings with 100% instant withdrawals: ${window.location.origin}`
     );
     window.open(`https://api.whatsapp.com/send?text=${shareText}`, '_blank');
   };
@@ -109,16 +108,6 @@ export const AppDownloadModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Bonus Incentive Tag */}
-          <div className="mt-4 px-3 py-1.5 rounded-xl bg-white/15 backdrop-blur-md border border-white/20 flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 font-bold text-amber-200">
-              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-              Install Bonus: Claim $1.00 App Credit
-            </span>
-            <span className="text-[10px] bg-amber-400 text-teal-950 font-extrabold px-1.5 py-0.5 rounded-md uppercase">
-              Free
-            </span>
-          </div>
         </div>
 
         {/* Operating System Platform Selector */}

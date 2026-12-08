@@ -45,6 +45,8 @@ export interface User {
   };
   isExplicitZeroReset?: boolean;
   explicitZeroWallets?: string[];
+  kycStatus?: KycStatus;
+  kycRejectionReason?: string;
   balanceUpdatedAt?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -247,6 +249,11 @@ export interface CustomPromoCode {
   maxUses: number;
   usedCount: number;
   isActive: boolean;
+  validDateIST?: string;
+  expiresAt?: string | null;
+  isExpired?: boolean;
+  expiredAt?: string | null;
+  createdAt?: string;
 }
 
 export interface InvestmentProduct {
@@ -394,13 +401,26 @@ export interface VIPTier {
   perks: string[];
 }
 
+export interface NoticeMediaAttachment {
+  id: string;
+  type: 'image' | 'video';
+  url: string;
+  mimeType?: string;
+  fileName?: string;
+  sizeBytes?: number;
+}
+
 export interface NoticeItem {
   id: string;
   title: string;
   content: string;
   date: string;
+  createdAt?: string | number;
   tag: string;
   isImportant?: boolean;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video';
+  attachments?: NoticeMediaAttachment[];
 }
 
 export interface NewsArticle {
@@ -426,4 +446,91 @@ export interface OrderSuccessData {
   category?: string;
   timestamp?: string;
   status?: string;
+}
+
+export interface ShopProduct {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  priceInr: number;
+  priceUsd: number;
+  mrpInr: number;
+  imageUrl: string;
+  images?: string[];
+  stock: number;
+  isActive: boolean;
+  codEnabled: boolean;
+  badge: string;
+  createdAt: number;
+  updatedAt: string;
+}
+
+export type ShopPaymentMethod = 'COD' | 'NEXA_BALANCE' | 'JADUPE';
+export type ShopPaymentStatus = 'PENDING' | 'PAID' | 'COD_PENDING' | 'FAILED';
+export type ShopOrderStatus =
+  | 'PENDING_PAYMENT'
+  | 'PLACED'
+  | 'CONFIRMED'
+  | 'SHIPPED'
+  | 'DELIVERED'
+  | 'CANCELLED';
+
+export interface ShopOrderItem {
+  productId: string;
+  productName: string;
+  productImage: string;
+  quantity: number;
+  unitPriceInr: number;
+  lineTotalInr: number;
+}
+
+export interface ShopOrder {
+  id: string;
+  userId: string;
+  userPhone: string;
+  userNickname: string;
+  productId: string;
+  productName: string;
+  productImage: string;
+  quantity: number;
+  unitPriceInr: number;
+  totalInr: number;
+  totalUsd: number;
+  items?: ShopOrderItem[];
+  paymentMethod: ShopPaymentMethod;
+  paymentStatus: ShopPaymentStatus;
+  orderStatus: ShopOrderStatus;
+  jadupeOrderId: string;
+  utrNumber: string;
+  walletSource: string;
+  shippingName: string;
+  shippingPhone: string;
+  shippingAddress: string;
+  shippingCity: string;
+  shippingPincode: string;
+  adminNote: string;
+  createdAt: number;
+  updatedAt: string;
+}
+
+export type KycStatus = 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface KycRecord {
+  userId: string;
+  userPhone: string;
+  userNickname: string;
+  fullName: string;
+  aadhaarNumber?: string;
+  aadhaarMasked: string;
+  dob: string;
+  aadhaarFrontImage?: string;
+  aadhaarBackImage?: string;
+  hasFrontImage?: boolean;
+  hasBackImage?: boolean;
+  status: KycStatus;
+  rejectionReason: string;
+  submittedAt: number;
+  reviewedAt: number;
+  updatedAt: string;
 }

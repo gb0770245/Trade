@@ -14,7 +14,9 @@ const POPULAR_BANKS = [
 ];
 
 export const WithdrawModal: React.FC = () => {
-  const { user, withdraw, closeModal, showToast, theme, platformSettings, transactions } = useApp();
+  const { user, userKyc, openModal, withdraw, closeModal, showToast, theme, platformSettings, transactions } = useApp();
+  const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
+  const isKycApproved = kycStatus === 'APPROVED';
   const [amount, setAmount] = useState<string>('5.00');
   const [otp, setOtp] = useState<string>('');
   const [otpCountdown, setOtpCountdown] = useState<number>(0);
@@ -105,8 +107,18 @@ export const WithdrawModal: React.FC = () => {
     e.preventDefault();
     if (!user) return;
 
+    if (!isKycApproved) {
+      showToast(
+        kycStatus === 'PENDING'
+          ? 'Your KYC is pending Admin verification. You can submit withdrawals once verified.'
+          : 'Please complete your Aadhaar KYC and get Admin verification before requesting a withdrawal.',
+        'error'
+      );
+      return;
+    }
+
     if (hasPendingWithdrawal) {
-      showToast('आपकी एक निकासी अनुरोध पहले से प्रक्रियाधीन है। कृपया एडमिन द्वारा स्वीकृत होने तक प्रतीक्षा करें।', 'error');
+      showToast('You already have a withdrawal request under review. Please wait until an Admin processes it.', 'error');
       return;
     }
 
@@ -140,12 +152,12 @@ export const WithdrawModal: React.FC = () => {
     const cleanBank = bankName.trim();
 
     if (!cleanHolder) {
-      showToast('Please enter Account Holder Name (खाता धारक का नाम)', 'error');
+      showToast('Please enter Account Holder Name.', 'error');
       isSubmittingRef.current = false;
       return;
     }
     if (!cleanAccount || cleanAccount.length < 8) {
-      showToast('Please enter a valid Bank Account Number (कम से कम 8-18 अंक)', 'error');
+      showToast('Please enter a valid Bank Account Number (8 to 18 digits).', 'error');
       isSubmittingRef.current = false;
       return;
     }
@@ -239,6 +251,42 @@ export const WithdrawModal: React.FC = () => {
           </button>
         </div>
 
+        {/* Mandatory Aadhaar KYC Verification Gate Banner */}
+        {!isKycApproved && (
+          <div className="mt-3 p-3.5 rounded-2xl bg-indigo-500/15 border border-indigo-400/40 space-y-2.5 text-xs">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-white">
+                  {kycStatus === 'PENDING'
+                    ? 'KYC Pending Admin Verification'
+                    : kycStatus === 'REJECTED'
+                    ? 'KYC Rejected — Re-submit Required'
+                    : 'Aadhaar KYC Required for Withdrawal'}
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                  {kycStatus === 'PENDING'
+                    ? 'Your Aadhaar KYC has been submitted. Withdrawals will unlock once verified by an Admin.'
+                    : kycStatus === 'REJECTED'
+                    ? `Your KYC was rejected${userKyc?.rejectionReason ? ` (${userKyc.rejectionReason})` : ''}. Please submit valid Aadhaar details again.`
+                    : 'Withdrawals remain locked until you submit your Aadhaar KYC (front/back photo, full name, Aadhaar number, and DOB) and get Admin verification.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => openModal('kyc')}
+              className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-colors cursor-pointer"
+            >
+              {kycStatus === 'PENDING'
+                ? 'View KYC Status'
+                : kycStatus === 'REJECTED'
+                ? 'Re-submit Aadhaar KYC'
+                : 'Complete Aadhaar KYC Now'}
+            </button>
+          </div>
+        )}
+
         {/* Paused Banner if Disabled by Admin */}
         {!isWithdrawAllowed && (
           <div className="mt-3 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-2.5 text-xs text-rose-300">
@@ -258,9 +306,9 @@ export const WithdrawModal: React.FC = () => {
           <div className="mt-3 p-3.5 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-start gap-2.5 text-xs text-amber-200">
             <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold text-amber-300">Previous Withdrawal Under Review (प्रक्रियाधीन है)</div>
+              <div className="font-bold text-amber-300">Previous Withdrawal Under Review</div>
               <div className="text-[11px] text-slate-300 mt-0.5">
-                आपका ${Number(pendingWithdrawal?.amount || 0).toFixed(2)} का निकासी अनुरोध अभी एडमिन के पास जांच में है। एडमिन द्वारा इस भुगतान को स्वीकृत या अस्वीकृत करने के बाद ही आप नया निकासी अनुरोध लगा सकते हैं।
+                Your withdrawal request of ${Number(pendingWithdrawal?.amount || 0).toFixed(2)} is currently under Admin review. You can submit a new withdrawal request once this payout is approved or rejected.
               </div>
             </div>
           </div>
@@ -317,7 +365,7 @@ export const WithdrawModal: React.FC = () => {
             <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
               <span className="text-xs font-bold text-white flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <span>Bank Account Details (खाता विवरण)</span>
+                <span>Bank Account Details</span>
               </span>
               <span className="text-[10px] text-teal-400 font-medium">IMPS / NEFT</span>
             </div>
@@ -325,7 +373,7 @@ export const WithdrawModal: React.FC = () => {
             {/* Account Holder Name */}
             <div>
               <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                Account Holder Full Name (खाता धारक का नाम)
+                Account Holder Full Name
               </label>
               <input
                 type="text"
@@ -340,7 +388,7 @@ export const WithdrawModal: React.FC = () => {
             {/* Bank Account Number */}
             <div>
               <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                Bank Account Number (खाता संख्या)
+                Bank Account Number
               </label>
               <input
                 type="text"
@@ -355,7 +403,7 @@ export const WithdrawModal: React.FC = () => {
             {/* Confirm Account Number */}
             <div>
               <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                Confirm Bank Account Number (खाता संख्या दोबारा दर्ज करें)
+                Confirm Bank Account Number
               </label>
               <input
                 type="text"
@@ -393,7 +441,7 @@ export const WithdrawModal: React.FC = () => {
             {/* Bank Name */}
             <div>
               <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                Bank Name (बैंक का नाम)
+                Bank Name
               </label>
               <input
                 type="text"
@@ -485,7 +533,7 @@ export const WithdrawModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleSendOtp}
-                  disabled={otpCountdown > 0 || isSendingOtp || hasPendingWithdrawal}
+                  disabled={otpCountdown > 0 || isSendingOtp || hasPendingWithdrawal || !isKycApproved}
                   className="min-h-[44px] px-4 rounded-xl text-xs font-bold bg-teal-500/20 text-teal-300 border border-teal-500/35 hover:bg-teal-500/30 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
                 >
                   {isSendingOtp
@@ -523,15 +571,21 @@ export const WithdrawModal: React.FC = () => {
           {/* Submit Button */}
           <button
             type="submit"
-            disabled={isSubmitting || !isWithdrawAllowed || hasPendingWithdrawal}
+            disabled={isSubmitting || !isWithdrawAllowed || hasPendingWithdrawal || !isKycApproved}
             className={`w-full py-3.5 rounded-2xl font-bold text-white transition-all flex items-center justify-center gap-2 shadow-xl ${
-              hasPendingWithdrawal
+              hasPendingWithdrawal || !isKycApproved
                 ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-80'
                 : 'bg-gradient-to-r from-teal-600 via-emerald-600 to-teal-500 hover:from-teal-500 hover:to-emerald-500 active:scale-[0.99] shadow-teal-950/50 disabled:opacity-50 cursor-pointer'
             }`}
           >
             {isSubmitting ? (
               <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+            ) : !isKycApproved ? (
+              <span>
+                {kycStatus === 'PENDING'
+                  ? 'KYC Pending Admin Verification'
+                  : 'Complete & Verify KYC to Withdraw'}
+              </span>
             ) : !isWithdrawAllowed ? (
               <span>Withdrawals Currently Paused by Admin</span>
             ) : hasPendingWithdrawal ? (

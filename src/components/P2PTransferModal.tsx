@@ -28,6 +28,8 @@ const USD_TO_INR = 100;
 export const P2PTransferModal: React.FC = () => {
   const {
     user,
+    userKyc,
+    openModal,
     transactions,
     platformSettings,
     closeModal,
@@ -36,6 +38,8 @@ export const P2PTransferModal: React.FC = () => {
     showToast,
     theme,
   } = useApp();
+  const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
+  const isKycApproved = kycStatus === 'APPROVED';
 
   const [activeMode, setActiveMode] = useState<'send' | 'receive'>('send');
   const [sourceWallet, setSourceWallet] = useState<'rechargeBalance' | 'withdrawalBalance'>('rechargeBalance');
@@ -244,6 +248,16 @@ export const P2PTransferModal: React.FC = () => {
     e.preventDefault();
     if (!user) return;
     if (isSubmittingRef.current || isSubmitting) return;
+
+    if (!isKycApproved) {
+      showToast(
+        kycStatus === 'PENDING'
+          ? 'Your KYC is pending Admin verification. You can make P2P transfers once verified.'
+          : 'Please complete your Aadhaar KYC and get Admin verification before making P2P transfers.',
+        'error'
+      );
+      return;
+    }
 
     if (!recipientQuery.trim()) {
       showToast('Please enter recipient User ID or mobile number.', 'error');
@@ -554,6 +568,40 @@ export const P2PTransferModal: React.FC = () => {
               </div>
             ) : (
               <form onSubmit={handleTransferSubmit} className="mt-4 space-y-4">
+                {!isKycApproved && (
+                  <div className="p-3.5 rounded-2xl bg-indigo-500/15 border border-indigo-400/40 space-y-2.5 text-xs">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldCheck className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          {kycStatus === 'PENDING'
+                            ? 'KYC Pending Admin Verification'
+                            : kycStatus === 'REJECTED'
+                            ? 'KYC Rejected — Re-submit Required'
+                            : 'Aadhaar KYC Required for P2P Transfer'}
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                          {kycStatus === 'PENDING'
+                            ? 'Your Aadhaar KYC has been submitted. P2P transfer will unlock once verified by an Admin.'
+                            : kycStatus === 'REJECTED'
+                            ? `Your KYC was rejected${userKyc?.rejectionReason ? ` (${userKyc.rejectionReason})` : ''}. Please submit valid Aadhaar details again.`
+                            : 'You cannot make P2P transfers until you complete Aadhaar KYC and receive Admin verification.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openModal('kyc')}
+                      className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      {kycStatus === 'PENDING'
+                        ? 'View KYC Status'
+                        : kycStatus === 'REJECTED'
+                        ? 'Re-submit Aadhaar KYC'
+                        : 'Complete Aadhaar KYC Now'}
+                    </button>
+                  </div>
+                )}
 
                 {!isP2PEnabled && (
                   <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-xs flex items-start gap-2">
@@ -851,7 +899,7 @@ export const P2PTransferModal: React.FC = () => {
                       <button
                         type="button"
                         onClick={handleSendOtp}
-                        disabled={otpCountdown > 0 || isSendingOtp || !isP2PEnabled}
+                        disabled={otpCountdown > 0 || isSendingOtp || !isP2PEnabled || !isKycApproved}
                         className="min-h-[44px] px-4 rounded-xl text-xs font-bold bg-teal-600/15 text-teal-700 dark:text-teal-300 border border-teal-500/35 hover:bg-teal-600/25 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
                       >
                         {isSendingOtp
@@ -882,11 +930,17 @@ export const P2PTransferModal: React.FC = () => {
 
                 <button
                   type="submit"
-                  disabled={!isP2PEnabled || isSubmitting || isLookingUp || (Boolean(verifiedRecipient) && !isAmountValid)}
+                  disabled={!isKycApproved || !isP2PEnabled || isSubmitting || isLookingUp || (Boolean(verifiedRecipient) && !isAmountValid)}
                   className="w-full min-h-[48px] py-3 rounded-2xl bg-gradient-to-r from-teal-600 via-emerald-600 to-teal-500 hover:from-teal-500 hover:to-emerald-500 text-white font-extrabold text-sm shadow-lg flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.99] transition-all whitespace-nowrap cursor-pointer"
                 >
                   {isSubmitting ? (
                     <span className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : !isKycApproved ? (
+                    <span>
+                      {kycStatus === 'PENDING'
+                        ? 'KYC Pending Admin Verification'
+                        : 'Complete & Verify KYC for P2P'}
+                    </span>
                   ) : !verifiedRecipient ? (
                     <>
                       <Search className="w-4 h-4" />

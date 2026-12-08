@@ -79,6 +79,7 @@ export interface SqlUserRecord {
   isDeleted?: boolean;
   isExplicitZeroReset?: boolean;
   explicitZeroWallets?: string[];
+  redeemedCodes?: string[];
   balanceUpdatedAt?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -192,6 +193,9 @@ export function mapSqlRowToUser(r: any): SqlUserRecord {
     isDeleted: Boolean(r.is_deleted === 1),
     isExplicitZeroReset,
     explicitZeroWallets,
+    redeemedCodes: Array.isArray(parsedRaw?.redeemedCodes)
+      ? parsedRaw.redeemedCodes.map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean)
+      : [],
     balanceUpdatedAt,
     createdAt: r.created_at || new Date().toISOString(),
     updatedAt: r.updated_at || new Date().toISOString(),
@@ -440,6 +444,13 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     balanceUpdatedAt = user.balanceUpdatedAt || nowIso;
   }
 
+  const mergedRedeemedCodes: string[] = Array.from(
+    new Set([
+      ...(Array.isArray(existingRaw?.redeemedCodes) ? existingRaw.redeemedCodes : []),
+      ...(Array.isArray(user.redeemedCodes) ? user.redeemedCodes : []),
+    ].map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean))
+  );
+
   const rawJson = JSON.stringify({
     ...existingRaw,
     ...user,
@@ -459,6 +470,7 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     totalCommissionEarned,
     isExplicitZeroReset: finalIsExplicitZeroReset,
     explicitZeroWallets: finalExplicitZeroWallets,
+    redeemedCodes: mergedRedeemedCodes,
     ...(balanceUpdatedAt ? { balanceUpdatedAt } : {}),
     updatedAt,
   });

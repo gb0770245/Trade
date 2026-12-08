@@ -67,14 +67,23 @@ import {
   ArrowDownLeft,
   ArrowRight,
   MonitorSmartphone,
+  Video,
+  Loader2,
+  MapPin,
+  Navigation,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl, deduplicateTransactions } from '../context/AppContext';
 import { dbService, formatTransactionTimeIST, formatISTDateTime } from '../services/dbService';
-import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem } from '../types';
+import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, NoticeMediaAttachment, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem } from '../types';
 import { getOrderClaimStatus, formatCountdown, formatCountdownHuman } from '../utils/dividendUtils';
+import { formatRealTimeNoticeDate, formatLiveClock, getNoticeMediaList } from '../utils/noticeTime';
 import { AdminBannerManager } from './AdminBannerManager';
 import { AdminAdMobManager } from './AdminAdMobManager';
 import { AdminJaduPeManager } from './AdminJaduPeManager';
+import { AdminShopManager } from './AdminShopManager';
+import { AdminKycManager } from './AdminKycManager';
+import { AdminHelpDeskManager } from './AdminHelpDeskManager';
+import { AdminFraudDetector } from './AdminFraudDetector';
 
 export const AdminPanel: React.FC = () => {
   const {
@@ -121,9 +130,35 @@ export const AdminPanel: React.FC = () => {
     ecommerceOrders,
   } = useApp();
 
+  const initialTrackParam =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('trackUser')?.trim() || null
+      : null;
+
   const [activeTab, setActiveTab] = useState<
-    'users' | 'orders' | 'recharges' | 'withdrawals' | 'p2p' | 'products' | 'banners' | 'admob' | 'settings' | 'notices' | 'promos' | 'otp' | 'helpcenter'
-  >('users');
+    'users' | 'orders' | 'recharges' | 'withdrawals' | 'kyc' | 'antifraud' | 'p2p' | 'products' | 'shop' | 'banners' | 'admob' | 'settings' | 'notices' | 'promos' | 'otp' | 'helpcenter'
+  >(initialTrackParam ? 'antifraud' : 'users');
+  const [trackUserIdForMap, setTrackUserIdForMap] = useState<string | null>(initialTrackParam);
+  const [userLiveLocations, setUserLiveLocations] = useState<
+    Record<
+      string,
+      {
+        userId: string;
+        phone: string;
+        isOnline: boolean;
+        presenceStatus: string;
+        latitude: number | null;
+        longitude: number | null;
+        locationAccuracy: number | null;
+        locationAddress: string;
+        locationPermission: string;
+        locationUpdatedAt: number;
+        hasLiveLocation: boolean;
+        googleMapsUrl: string;
+        liveTrackPath: string;
+      }
+    >
+  >({});
 
   // User Investment Orders Management States
   const [orderSearchQuery, setOrderSearchQuery] = useState('');
@@ -204,6 +239,48 @@ export const AdminPanel: React.FC = () => {
     showToast('Admin Console locked successfully', 'info');
   };
 
+  // Auto-sync live user GPS locations & links for the Users Management table
+  useEffect(() => {
+    if (!isAdminAuthenticated || activeTab !== 'users') return;
+    const pin = platformSettings?.adminPin || '8888';
+    let cancelled = false;
+
+    const fetchUserLocations = async () => {
+      try {
+        const res = await fetch('/api/admin/antifraud/live-ips', {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-admin-pin': pin,
+          },
+        });
+        const data = await res.json().catch(() => null);
+        if (cancelled || !res.ok || !data?.success || !Array.isArray(data.liveUsers)) return;
+        const nextMap: typeof userLiveLocations = {};
+        for (const row of data.liveUsers) {
+          if (row.userId) nextMap[String(row.userId)] = row;
+          const p10 = String(row.phone || '').replace(/\D/g, '').slice(-10);
+          if (p10.length === 10) nextMap[`phone:${p10}`] = row;
+        }
+        setUserLiveLocations(nextMap);
+      } catch {
+        // Non-blocking refresh
+      }
+    };
+
+    void fetchUserLocations();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchUserLocations();
+      }
+    }, 15000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isAdminAuthenticated, activeTab, platformSettings?.adminPin]);
+
   // OTP Management & Logs States
   const [otpLogs, setOtpLogs] = useState<OtpLogItem[]>([]);
   const [isLoadingOtpLogs, setIsLoadingOtpLogs] = useState(false);
@@ -278,7 +355,7 @@ export const AdminPanel: React.FC = () => {
     const rawPhone = overridePhone !== undefined ? overridePhone : testSmsPhone;
     const clean = rawPhone.replace(/\D/g, '').slice(-10);
     if (!clean || clean.length !== 10) {
-      showToast('Please enter a valid 10-digit mobile number for SMS dispatch (10 अंकों का मोबाइल नंबर दर्ज करें)', 'error');
+      showToast('Please enter a valid 10-digit mobile number for SMS dispatch', 'error');
       return;
     }
     const activePurpose = overridePurpose || testSmsPurpose;
@@ -395,18 +472,18 @@ export const AdminPanel: React.FC = () => {
 
   const handleExecuteRelink = async () => {
     if (!targetRelinkUserId) {
-      showToast('Please select a member to re-link (सदस्य का चयन करें)', 'error');
+      showToast('Please select a member to re-link', 'error');
       return;
     }
 
     const cleanCustomCode = relinkCustomCode.trim().toUpperCase();
     if (!selectedUplineUserId && !cleanCustomCode) {
-      showToast('Please select an upline sponsor from list or enter an invitation code (अपलाइनर चुनें या कोड दर्ज करें)', 'error');
+      showToast('Please select an upline sponsor from the list or enter an invitation code', 'error');
       return;
     }
 
     if (selectedUplineUserId && targetRelinkUserId === selectedUplineUserId) {
-      showToast('A user cannot be their own sponsor (यूजर खुद का स्पॉन्सर नहीं हो सकता)', 'error');
+      showToast('A user cannot be their own sponsor', 'error');
       return;
     }
 
@@ -667,7 +744,7 @@ export const AdminPanel: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
-  // Notice form modal
+  // Notice form modal (with real-time date & photo/video media support)
   const [showNoticeModal, setShowNoticeModal] = useState(false);
   const [noticeForm, setNoticeForm] = useState({
     title: '',
@@ -675,6 +752,20 @@ export const AdminPanel: React.FC = () => {
     tag: 'Official',
     isImportant: false,
   });
+  const [noticeAttachments, setNoticeAttachments] = useState<NoticeMediaAttachment[]>([]);
+  const [noticeMediaUrlInput, setNoticeMediaUrlInput] = useState('');
+  const [isUploadingNoticeMedia, setIsUploadingNoticeMedia] = useState(false);
+  const [isPublishingNotice, setIsPublishingNotice] = useState(false);
+  const [noticeClockNow, setNoticeClockNow] = useState<number>(() => Date.now());
+  const noticePhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const noticeVideoInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'notices' && !showNoticeModal) return;
+    setNoticeClockNow(Date.now());
+    const timer = window.setInterval(() => setNoticeClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, showNoticeModal]);
 
   // Promo code form modal
   const [showPromoModal, setShowPromoModal] = useState(false);
@@ -859,8 +950,11 @@ export const AdminPanel: React.FC = () => {
 
   // Compute platform statistics
   const totalUsersCount = adminUsers.length;
-  const totalChargedSum = adminUsers.reduce((acc, u) => acc + (u.rechargeBalance || 0), 0);
-  const totalWithdrawalSum = adminUsers.reduce((acc, u) => acc + (u.withdrawalBalance || 0), 0);
+  const totalChargedSum = adminUsers.reduce((acc, u) => acc + (Number(u.rechargeBalance) || 0), 0);
+  const totalWithdrawalSum = adminUsers.reduce((acc, u) => acc + (Number(u.withdrawalBalance) || 0), 0);
+  const totalCombinedWalletSum = totalChargedSum + totalWithdrawalSum;
+  const usersWithChargedBalanceCount = adminUsers.filter((u) => (Number(u.rechargeBalance) || 0) > 0).length;
+  const usersWithWithdrawalBalanceCount = adminUsers.filter((u) => (Number(u.withdrawalBalance) || 0) > 0).length;
   
   const uniqueAdminTransactions = React.useMemo(() => {
     return deduplicateTransactions(adminTransactions);
@@ -1152,12 +1246,12 @@ export const AdminPanel: React.FC = () => {
   // Product Save Handler
   const handleSaveProduct = async () => {
     if (!prodForm.name || prodForm.name.trim() === '') {
-      showToast('Product name is required (उत्पाद का नाम आवश्यक है)', 'error');
+      showToast('Product name is required', 'error');
       return;
     }
     const price = Number(prodForm.price);
     if (!price || isNaN(price) || price <= 0) {
-      showToast('Please enter a valid product price (कृपया मान्य मूल्य दर्ज करें)', 'error');
+      showToast('Please enter a valid product price', 'error');
       return;
     }
     const dailyEarnings = Number(prodForm.dailyEarnings) || 0;
@@ -1201,23 +1295,132 @@ export const AdminPanel: React.FC = () => {
     setEditingProductId(null);
   };
 
-  // Notice Save Handler
-  const handleSaveNotice = async () => {
-    if (!noticeForm.title || !noticeForm.content) {
-      showToast('Please enter title and content', 'error');
+  // Notice Photo / Video Upload Handler
+  const handleUploadNoticeMedia = async (e: React.ChangeEvent<HTMLInputElement>, expectedType: 'image' | 'video') => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (noticeAttachments.length >= 5) {
+      showToast('Maximum 5 photos or videos can be attached to a single notice.', 'error');
       return;
     }
-    const newNotice: NoticeItem = {
-      id: `notice-${Date.now()}`,
-      title: noticeForm.title,
-      content: noticeForm.content,
-      tag: noticeForm.tag || 'Official',
-      date: new Date().toISOString().split('T')[0],
-      isImportant: noticeForm.isImportant,
-    };
-    await addNotice(newNotice);
-    setShowNoticeModal(false);
-    setNoticeForm({ title: '', content: '', tag: 'Official', isImportant: false });
+
+    const maxBytes = expectedType === 'video' ? 25 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showToast(
+        expectedType === 'video'
+          ? 'Video is too large. Maximum allowed size is 25MB.'
+          : 'Photo is too large. Maximum allowed size is 8MB.',
+        'error'
+      );
+      return;
+    }
+
+    setIsUploadingNoticeMedia(true);
+    try {
+      const dataUrl: string = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await fetch('/api/notices/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mimeType: file.type,
+          fileName: file.name,
+          dataBase64: dataUrl,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.attachment) {
+        throw new Error(json?.error || 'Failed to upload media file.');
+      }
+
+      setNoticeAttachments((prev) => [...prev, json.attachment as NoticeMediaAttachment]);
+      showToast(
+        `${expectedType === 'video' ? 'Video' : 'Photo'} uploaded and attached!`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not upload file. Please try again.', 'error');
+    } finally {
+      setIsUploadingNoticeMedia(false);
+    }
+  };
+
+  const handleAddNoticeMediaUrl = () => {
+    const clean = noticeMediaUrlInput.trim();
+    if (!clean) return;
+    if (!/^https?:\/\//i.test(clean)) {
+      showToast('Please enter a valid http:// or https:// image or video URL.', 'error');
+      return;
+    }
+    if (noticeAttachments.length >= 5) {
+      showToast('Maximum 5 attachments allowed per notice.', 'error');
+      return;
+    }
+    const isVid = /\.(mp4|webm|mov)(\?.*)?$/i.test(clean);
+    setNoticeAttachments((prev) => [
+      ...prev,
+      {
+        id: `nurl-${Date.now()}`,
+        type: isVid ? 'video' : 'image',
+        url: clean,
+        fileName: clean.split('/').pop()?.slice(0, 60) || (isVid ? 'External Video' : 'External Image'),
+      },
+    ]);
+    setNoticeMediaUrlInput('');
+  };
+
+  // Notice Save Handler (Real-Time ISO Timestamp + Photo/Video Attachments)
+  const handleSaveNotice = async () => {
+    const trimmedTitle = noticeForm.title.trim();
+    const trimmedContent = noticeForm.content.trim();
+    if (!trimmedTitle) {
+      showToast('Please enter a notice title', 'error');
+      return;
+    }
+    if (!trimmedContent && noticeAttachments.length === 0) {
+      showToast('Please enter notice content or attach a photo/video', 'error');
+      return;
+    }
+
+    setIsPublishingNotice(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const firstMedia = noticeAttachments[0];
+      const newNotice: NoticeItem = {
+        id: `notice-${Date.now()}`,
+        title: trimmedTitle,
+        content: trimmedContent,
+        tag: noticeForm.tag || 'Official',
+        date: nowIso,
+        createdAt: nowIso,
+        isImportant: noticeForm.isImportant,
+        ...(firstMedia ? { mediaUrl: firstMedia.url, mediaType: firstMedia.type } : {}),
+        ...(noticeAttachments.length > 0 ? { attachments: noticeAttachments } : {}),
+      };
+      await addNotice(newNotice);
+      setShowNoticeModal(false);
+      setNoticeForm({ title: '', content: '', tag: 'Official', isImportant: false });
+      setNoticeAttachments([]);
+      setNoticeMediaUrlInput('');
+    } finally {
+      setIsPublishingNotice(false);
+    }
+  };
+
+  const isPromoExpiredHelper = (p: CustomPromoCode): boolean => {
+    if (p.isExpired) return true;
+    if (p.expiresAt) {
+      const expMs = Date.parse(p.expiresAt);
+      if (Number.isFinite(expMs) && Date.now() > expMs) return true;
+    }
+    return false;
   };
 
   // Promo Code Modal Helpers
@@ -1228,6 +1431,10 @@ export const AdminPanel: React.FC = () => {
   };
 
   const handleOpenEditPromo = (promo: CustomPromoCode) => {
+    if (isPromoExpiredHelper(promo)) {
+      showToast(`Gift code "${promo.code}" has expired. Please create a new gift code.`, 'error');
+      return;
+    }
     setEditingPromoId(promo.id);
     setPromoForm({
       code: promo.code,
@@ -1241,7 +1448,11 @@ export const AdminPanel: React.FC = () => {
     const clean = code.toUpperCase().trim();
     const existing = promoCodes.find((p) => p.code.toUpperCase() === clean);
     if (existing) {
-      showToast(`Promo code "${clean}" already exists in database!`, 'info');
+      if (isPromoExpiredHelper(existing)) {
+        showToast(`"${clean}" is an expired code — please delete it first or create a new code.`, 'info');
+      } else {
+        showToast(`Promo code "${clean}" already exists in database!`, 'info');
+      }
       return;
     }
     const newPromo: CustomPromoCode = {
@@ -1253,7 +1464,6 @@ export const AdminPanel: React.FC = () => {
       isActive: true,
     };
     await addPromoCode(newPromo);
-    showToast(`Gift code "${clean}" ($${amount}) created & ready to redeem!`, 'success');
   };
 
   // Promo Code Save Handler
@@ -1266,6 +1476,7 @@ export const AdminPanel: React.FC = () => {
     if (editingPromoId) {
       const existing = promoCodes.find((p) => p.id === editingPromoId);
       const updatedPromo: CustomPromoCode = {
+        ...existing,
         id: editingPromoId,
         code: clean,
         amount: Number(promoForm.amount),
@@ -1274,7 +1485,6 @@ export const AdminPanel: React.FC = () => {
         isActive: existing?.isActive !== false,
       };
       await addPromoCode(updatedPromo);
-      showToast(`Gift code "${clean}" ($${updatedPromo.amount}) updated successfully!`, 'success');
     } else {
       const newPromo: CustomPromoCode = {
         id: `promo-${Date.now()}`,
@@ -1285,7 +1495,6 @@ export const AdminPanel: React.FC = () => {
         isActive: true,
       };
       await addPromoCode(newPromo);
-      showToast(`Gift code "${clean}" ($${newPromo.amount}) created & ready to redeem!`, 'success');
     }
     setShowPromoModal(false);
     setEditingPromoId(null);
@@ -1293,6 +1502,10 @@ export const AdminPanel: React.FC = () => {
   };
 
   const handleTogglePromoActive = async (promo: CustomPromoCode) => {
+    if (isPromoExpiredHelper(promo)) {
+      showToast(`Gift code "${promo.code}" has auto-expired (11:59 PM IST limit reached). Please create a new code.`, 'error');
+      return;
+    }
     const updated: CustomPromoCode = { ...promo, isActive: !promo.isActive };
     await addPromoCode(updated);
     showToast(`Promo code "${promo.code}" is now ${updated.isActive ? 'Active' : 'Paused'}!`, 'info');
@@ -1301,7 +1514,7 @@ export const AdminPanel: React.FC = () => {
   const handleToggleDailyBonusActive = async () => {
     const nextState = platformSettings.isBonusEnabled === false ? true : false;
     await updatePlatformSettings({ isBonusEnabled: nextState });
-    showToast(`Daily Check-In feature is now ${nextState ? 'ACTIVE (चालू)' : 'PAUSED (बंद)'}!`, 'info');
+    showToast(`Daily Check-In feature is now ${nextState ? 'ACTIVE' : 'PAUSED'}!`, 'info');
   };
 
   const handleSaveCheckInPayouts = async (customPayouts?: number[], customSpin?: boolean) => {
@@ -1418,7 +1631,7 @@ export const AdminPanel: React.FC = () => {
   const handleAddCustomHelpLink = async () => {
     const cleanUrl = normalizeRedirectUrl(newHelpLinkUrl);
     if (!cleanUrl) {
-      showToast('Please enter a valid Help Center link / URL (कोई भी लिंक दर्ज करें)', 'error');
+      showToast('Please enter a valid Help Center link / URL', 'error');
       return;
     }
     const newItem: HelpCenterLinkItem = {
@@ -1479,7 +1692,7 @@ export const AdminPanel: React.FC = () => {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="font-black text-base text-white">
-                  Help Center Link & Direct Redirect Manager (हेल्प सेंटर लिंक कंट्रोल)
+                  Help Center Link & Direct Redirect Manager
                 </h3>
                 <span
                   className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase border ${
@@ -1492,7 +1705,7 @@ export const AdminPanel: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                यहां कोई भी लिंक (Telegram, WhatsApp, Website आदि) डालें — यूजर जब भी <strong>Help Center</strong> पर क्लिक करेगा, सीधा उसी लिंक पर Redirect हो जाएगा।
+                Enter any URL here (Telegram, WhatsApp, Website, etc.) — whenever a user clicks <strong>Help Center</strong>, they will be redirected directly to that link.
               </p>
             </div>
           </div>
@@ -1513,7 +1726,7 @@ export const AdminPanel: React.FC = () => {
         {/* Section 1: Primary Help Center Redirect Link Input */}
         <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-3">
           <label className="block text-xs font-bold text-pink-300">
-            1. Direct Help Center Redirect Link (Primary URL — कोई भी लिंक पेस्ट करें):
+            1. Direct Help Center Redirect Link (Primary URL — Paste Any Link):
           </label>
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
             <div className="flex-1 flex items-center rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2.5 focus-within:border-pink-500">
@@ -1568,7 +1781,7 @@ export const AdminPanel: React.FC = () => {
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
               <Plus className="w-4 h-4 text-emerald-400" />
-              <span>2. Add Custom Help Center Link to List (अतिरिक्त हेल्प लिंक जोड़ें):</span>
+              <span>2. Add Custom Help Center Link to List (Additional Help Links):</span>
             </span>
             <span className="text-[10px] font-mono text-slate-400">
               {savedLinks.length} Saved Link(s)
@@ -1948,6 +2161,69 @@ export const AdminPanel: React.FC = () => {
           </div>
         </div>
 
+        {/* All Users Live Wallet Balances Total Strip (Charge Balance & Withdrawal Balance) */}
+        <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-amber-950/35 border border-amber-500/30 shadow-md flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                <Coins className="w-3.5 h-3.5 shrink-0" />
+                <span>All Users Charge Balance</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2 flex-wrap">
+                <span className="text-2xl font-black font-mono text-white">
+                  ${totalChargedSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+                <span className="text-xs font-mono font-bold text-amber-300">
+                  ₹{Math.round(totalChargedSum * 100).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                Total Recharge Wallet across {usersWithChargedBalanceCount} / {totalUsersCount} users
+              </div>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/35 border border-emerald-500/30 shadow-md flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                <DollarSign className="w-3.5 h-3.5 shrink-0" />
+                <span>All Users Withdrawal Balance</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2 flex-wrap">
+                <span className="text-2xl font-black font-mono text-white">
+                  ${totalWithdrawalSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+                <span className="text-xs font-mono font-bold text-emerald-300">
+                  ₹{Math.round(totalWithdrawalSum * 100).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                Total Payout Wallet across {usersWithWithdrawalBalanceCount} / {totalUsersCount} users
+              </div>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-900 to-sky-950/35 border border-sky-500/30 shadow-md flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
+                <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+                <span>Total Combined User Balance</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2 flex-wrap">
+                <span className="text-2xl font-black font-mono text-white">
+                  ${totalCombinedWalletSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+                <span className="text-xs font-mono font-bold text-sky-300">
+                  ₹{Math.round(totalCombinedWalletSum * 100).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                Charge + Withdrawal total across all {totalUsersCount} accounts
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Tab Navigation Pill Bar */}
         <div className="mt-6 flex items-center gap-1.5 overflow-x-auto pb-2 scrollbar-none border-b border-slate-800">
           <button
@@ -1973,10 +2249,10 @@ export const AdminPanel: React.FC = () => {
               setShowRelinkModal(true);
             }}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 shadow-sm cursor-pointer"
-            title="Re-link Upliner / Change Sponsor for Members (अपलाइनर री-लिंक)"
+            title="Re-link Upliner / Change Sponsor for Members"
           >
             <UserCheck className="w-3.5 h-3.5 text-orange-400" />
-            <span>Re-link Upliner (अपलाइनर री-लिंक)</span>
+            <span>Re-link Upliner</span>
           </button>
 
           <button
@@ -2028,6 +2304,32 @@ export const AdminPanel: React.FC = () => {
 
           <button
             type="button"
+            onClick={() => setActiveTab('kyc')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'kyc'
+                ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-900/40 ring-1 ring-white/20'
+                : 'text-indigo-300 hover:text-white hover:bg-slate-900'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />
+            <span>KYC Verification</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('antifraud')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'antifraud'
+                ? 'bg-gradient-to-r from-rose-600 to-red-600 text-white shadow-md shadow-rose-900/40 ring-1 ring-white/20'
+                : 'text-rose-300 hover:text-white hover:bg-slate-900'
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+            <span>Fake ID / IP Detector</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setActiveTab('p2p');
               loadAdminP2PHistory();
@@ -2055,6 +2357,19 @@ export const AdminPanel: React.FC = () => {
           >
             <Layers className="w-3.5 h-3.5" />
             <span>Investment Plans ({products.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('shop')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'shop'
+                ? 'bg-gradient-to-r from-teal-600 to-emerald-600 text-white shadow-md shadow-teal-900/40 ring-1 ring-white/20'
+                : 'text-emerald-300 hover:text-white hover:bg-slate-900'
+            }`}
+          >
+            <ShoppingBag className="w-3.5 h-3.5 text-emerald-400" />
+            <span>E-Commerce Shop</span>
           </button>
 
           <button
@@ -2160,7 +2475,7 @@ export const AdminPanel: React.FC = () => {
             }`}
           >
             <HelpCircle className="w-3.5 h-3.5 text-pink-300" />
-            <span>Help Center Link</span>
+            <span>Help Desk & Tickets</span>
           </button>
         </div>
       </div>
@@ -2205,7 +2520,7 @@ export const AdminPanel: React.FC = () => {
                   title="Directly create and save a new user account in the database"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>+ Add New User (नया यूजर जोड़ें)</span>
+                  <span>+ Add New User</span>
                 </button>
 
                 <button
@@ -2221,23 +2536,23 @@ export const AdminPanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={async () => {
-                    if (window.confirm('क्या आप सचमुच सभी यूज़र्स का बैलेंस (Recharge Balance, Withdrawal Balance, Revenue, Commission) 0 करना चाहते हैं? यह डेटाबेस और सर्वर दोनों में $0 हो जाएगा।')) {
+                    if (window.confirm('Are you sure you want to reset all user balances (Recharge Balance, Withdrawal Balance, Revenue, Commission) to $0? This will set them to $0 in both the database and server.')) {
                       try {
                         const res = await fetch('/api/admin/users/reset-all-balances', { method: 'POST' });
                         if (res.ok) {
                           await dbService.resetAllUsersBalancesInFirestore();
                           await loadAdminUsers();
-                          showToast('सभी यूज़र्स का बैलेंस सफलतापूर्वक $0 कर दिया गया!', 'success');
+                          showToast('All user balances have been reset to $0 successfully!', 'success');
                         } else {
-                          showToast('बैलेंस रीसेट करने में त्रुटि आई', 'error');
+                          showToast('Error resetting user balances', 'error');
                         }
                       } catch {
-                        showToast('नेटवर्क त्रुटि: बैलेंस रीसेट नहीं हो सका', 'error');
+                        showToast('Network error: Could not reset user balances', 'error');
                       }
                     }
                   }}
                   className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/40 text-xs font-bold text-rose-300 transition-all shadow-sm cursor-pointer"
-                  title="Reset all users balances to 0 in SQL and memory (सभी यूज़र्स का बैलेंस 0 करें)"
+                  title="Reset all users balances to 0 in SQL and memory"
                 >
                   <RotateCcw className="w-3.5 h-3.5 text-rose-400" />
                   <span>Reset Balances ($0)</span>
@@ -2252,10 +2567,10 @@ export const AdminPanel: React.FC = () => {
                     setShowRelinkModal(true);
                   }}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-xs font-black text-white transition-all shadow-md shadow-orange-900/40 ring-1 ring-orange-400/40 cursor-pointer"
-                  title="Assign or change the upline sponsor for any member (अपलाइनर री-लिंक करें)"
+                  title="Assign or change the upline sponsor for any member"
                 >
                   <UserCheck className="w-4 h-4" />
-                  <span>Re-link Upliner (अपलाइनर बदलें)</span>
+                  <span>Re-link Upliner</span>
                 </button>
 
                 <div className="text-xs text-slate-400 px-2 font-mono">
@@ -2272,13 +2587,13 @@ export const AdminPanel: React.FC = () => {
                 </div>
                 <div>
                   <div className="text-xs font-bold text-white flex items-center gap-2">
-                    <span>Permanent User Database Active (स्थायी यूजर डेटाबेस)</span>
+                    <span>Permanent User Database Active</span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                       Auto-Saved Forever
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 mt-0.5">
-                    हर यूजर की पूरी डिटेल्स, बैंक अकाउंट और <strong>Password</strong> यहाँ स्थायी रूप से सेव रहते हैं। जब तक एडमिन स्वयं <strong>Delete</strong> नहीं करेगा, कोई भी यूजर डिलीट नहीं होगा।
+                    Every user's full profile, bank account details, and <strong>Password</strong> are permanently stored here. No user is ever deleted unless an Admin explicitly clicks <strong>Delete</strong>.
                   </p>
                 </div>
               </div>
@@ -2288,7 +2603,7 @@ export const AdminPanel: React.FC = () => {
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs shadow-md transition-colors shrink-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
-                <span>Add User (यूजर जोड़ें)</span>
+                <span>Add User</span>
               </button>
             </div>
 
@@ -2300,7 +2615,8 @@ export const AdminPanel: React.FC = () => {
                     <tr className="border-b border-slate-800 bg-slate-900/80 text-slate-400 text-[11px] uppercase tracking-wider font-semibold">
                       <th className="py-3 px-3 text-center w-14">Series #</th>
                       <th className="py-3 px-4">User Full Profile</th>
-                      <th className="py-3 px-3">Password (पासवर्ड)</th>
+                      <th className="py-3 px-3">Live Location Link</th>
+                      <th className="py-3 px-3">Password</th>
                       <th className="py-3 px-3">VIP</th>
                       <th className="py-3 px-3">Charged (Deposit)</th>
                       <th className="py-3 px-3">Withdrawal Bal</th>
@@ -2312,7 +2628,7 @@ export const AdminPanel: React.FC = () => {
                   <tbody className="divide-y divide-slate-800/60">
                     {filteredUsers.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-12 text-center text-slate-500">
+                        <td colSpan={10} className="py-12 text-center text-slate-500">
                           No users found matching query
                         </td>
                       </tr>
@@ -2323,6 +2639,18 @@ export const AdminPanel: React.FC = () => {
                         const joinSerialNo = userJoinSerialMap.get(u.id) ?? (filteredUsers.length - idx);
                         const joinMs = getUserJoinTimestampMs(u);
                         const isNewJoin = joinMs > 0 && Date.now() - joinMs <= 24 * 60 * 60 * 1000;
+                        const cleanUPhone = String(u.phone || '').replace(/\D/g, '').slice(-10);
+                        const liveLoc =
+                          userLiveLocations[u.id] ||
+                          (cleanUPhone.length === 10 ? userLiveLocations[`phone:${cleanUPhone}`] : undefined);
+                        const liveTrackFullUrl =
+                          typeof window !== 'undefined'
+                            ? `${window.location.origin}/admin?trackUser=${encodeURIComponent(u.id)}`
+                            : `/admin?trackUser=${encodeURIComponent(u.id)}`;
+                        const directMapsUrl =
+                          liveLoc?.hasLiveLocation && liveLoc.latitude !== null && liveLoc.longitude !== null
+                            ? liveLoc.googleMapsUrl || `https://www.google.com/maps?q=${liveLoc.latitude},${liveLoc.longitude}`
+                            : '';
                         return (
                           <tr key={u.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="py-3 px-3 text-center align-top">
@@ -2416,6 +2744,104 @@ export const AdminPanel: React.FC = () => {
                                 </div>
                               </div>
                             </td>
+                            <td className="py-3 px-3 max-w-[220px] align-top">
+                              {liveLoc?.hasLiveLocation && liveLoc.latitude !== null && liveLoc.longitude !== null ? (
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9px] font-black">
+                                      <MapPin className="w-2.5 h-2.5" />
+                                      {liveLoc.isOnline ? 'GPS LIVE' : 'LAST GPS'}
+                                    </span>
+                                    {liveLoc.locationAccuracy !== null && (
+                                      <span className="text-[10px] font-mono text-slate-400">
+                                        ±{liveLoc.locationAccuracy}m
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-200 leading-snug line-clamp-2">
+                                    {liveLoc.locationAddress ||
+                                      `${liveLoc.latitude.toFixed(5)}, ${liveLoc.longitude.toFixed(5)}`}
+                                  </div>
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    <a
+                                      href={directMapsUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-600/25 hover:bg-teal-600/40 border border-teal-500/40 text-teal-200 text-[10px] font-bold transition-colors"
+                                      title="Open live GPS pin in Google Maps"
+                                    >
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                      <span>Open Maps</span>
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTrackUserIdForMap(u.id);
+                                        setActiveTab('antifraud');
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold transition-colors cursor-pointer"
+                                      title="Track live on Admin interactive map"
+                                    >
+                                      <Navigation className="w-2.5 h-2.5" />
+                                      <span>Live Map</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard?.writeText(liveTrackFullUrl);
+                                        showToast(`Live tracking link copied for ${u.nickname || u.phone}!`, 'info');
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-bold transition-colors cursor-pointer"
+                                      title="Copy direct live location tracking link"
+                                    >
+                                      <Copy className="w-2.5 h-2.5" />
+                                      <span>Copy Link</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                      liveLoc?.locationPermission === 'denied'
+                                        ? 'bg-rose-500/20 text-rose-300 border-rose-500/35'
+                                        : 'bg-slate-800/80 text-slate-400 border-slate-700'
+                                    }`}
+                                  >
+                                    <MapPin className="w-2.5 h-2.5" />
+                                    {liveLoc?.locationPermission === 'denied'
+                                      ? 'GPS BLOCKED'
+                                      : 'WAITING LOGIN GPS'}
+                                  </span>
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTrackUserIdForMap(u.id);
+                                        setActiveTab('antifraud');
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-bold transition-colors cursor-pointer"
+                                      title="Open live GPS tracker for this user"
+                                    >
+                                      <Navigation className="w-2.5 h-2.5 text-teal-400" />
+                                      <span>Live Map</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard?.writeText(liveTrackFullUrl);
+                                        showToast(`Live tracker link copied for ${u.nickname || u.phone}!`, 'info');
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10px] font-bold transition-colors cursor-pointer"
+                                      title="Copy live location link for this user"
+                                    >
+                                      <Copy className="w-2.5 h-2.5" />
+                                      <span>Copy Link</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </td>
                             <td className="py-3 px-3">
                               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/15 border border-amber-500/30">
                                 <KeyRound className="w-3 h-3 text-amber-400 shrink-0" />
@@ -2493,7 +2919,7 @@ export const AdminPanel: React.FC = () => {
                                     setShowRelinkModal(true);
                                   }}
                                   className="px-2.5 py-1.5 rounded-lg bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 font-bold text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
-                                  title="Re-link Upliner / Change Sponsor (अपलाइनर बदलें)"
+                                  title="Re-link Upliner / Change Sponsor"
                                 >
                                   <UserCheck className="w-3.5 h-3.5 text-orange-400" />
                                   <span>Re-link</span>
@@ -2578,15 +3004,15 @@ export const AdminPanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={async () => {
-                    if (window.confirm('क्या आप सभी पुराने/डेमो ऑर्डर्स को डेटाबेस और सर्वर से पूरी तरह साफ़ करना चाहते हैं? इसके बाद केवल असली यूज़र्स द्वारा खरीदे गए असली ऑर्डर्स ही सेव रहेंगे।')) {
+                    if (window.confirm('Are you sure you want to permanently purge all old/demo orders from the database and server? Only real orders purchased by actual users will be preserved.')) {
                       try {
                         const res = await fetch('/api/admin/orders/purge-all-orders', { method: 'POST' });
                         if (res.ok) {
                           await loadAdminOrders();
-                          showToast('सभी डेमो ऑर्डर्स डेटाबेस और सर्वर से हमेशा के लिए हटा दिए गए!', 'success');
+                          showToast('All demo orders have been permanently removed from the database and server!', 'success');
                         }
                       } catch {
-                        showToast('डेमो ऑर्डर्स साफ़ करने में त्रुटि आई', 'error');
+                        showToast('Error purging demo orders', 'error');
                       }
                     }
                   }}
@@ -3231,17 +3657,17 @@ export const AdminPanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={async () => {
-                    if (window.confirm('क्या आप सचमुच सभी ट्रांजैक्शन हिस्ट्री (Recharges, Withdrawals, Commissions) को हमेशा के लिए साफ़ (0) करना चाहते हैं?')) {
+                    if (window.confirm('Are you sure you want to permanently clear all transaction history (Recharges, Withdrawals, Commissions) to 0?')) {
                       try {
                         const res = await fetch('/api/admin/transactions/purge-all', { method: 'POST' });
                         if (res.ok) {
                           await loadAdminTransactions();
-                          showToast('सभी ट्रांजैक्शन हिस्ट्री पूरी तरह साफ़ कर दी गई!', 'success');
+                          showToast('All transaction history has been permanently cleared!', 'success');
                         } else {
-                          showToast('ट्रांजैक्शन साफ़ करने में त्रुटि आई', 'error');
+                          showToast('Error clearing transaction history', 'error');
                         }
                       } catch {
-                        showToast('नेटवर्क त्रुटि: ट्रांजैक्शन साफ़ नहीं हो सके', 'error');
+                        showToast('Network error: Could not clear transaction history', 'error');
                       }
                     }
                   }}
@@ -4105,10 +4531,52 @@ export const AdminPanel: React.FC = () => {
         )}
 
         {/* ========================================================= */}
-        {/* TAB: HELP CENTER DIRECT LINK MANAGER */}
+        {/* TAB: NEXA SHOP PRODUCTS & CUSTOMER ORDERS MANAGER */}
+        {/* ========================================================= */}
+        {activeTab === 'shop' && (
+          <div className="animate-in fade-in duration-200">
+            <AdminShopManager
+              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              showToast={showToast}
+            />
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB: USER AADHAAR KYC VERIFICATION MANAGER */}
+        {/* ========================================================= */}
+        {activeTab === 'kyc' && (
+          <div className="animate-in fade-in duration-200">
+            <AdminKycManager
+              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              showToast={showToast}
+            />
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB: FAKE ID, SHARED IP & DEVICE FRAUD DETECTOR */}
+        {/* ========================================================= */}
+        {activeTab === 'antifraud' && (
+          <div className="animate-in fade-in duration-200">
+            <AdminFraudDetector
+              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              showToast={showToast}
+              onUsersMutated={loadAdminUsers}
+              initialTrackUserId={trackUserIdForMap}
+            />
+          </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB: HELP DESK TICKETS, USER DATA COLLECTOR & HELP LINKS */}
         {/* ========================================================= */}
         {activeTab === 'helpcenter' && (
           <div className="space-y-6 animate-in fade-in duration-200">
+            <AdminHelpDeskManager
+              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              showToast={showToast}
+            />
             {renderHelpCenterManagerCard()}
           </div>
         )}
@@ -4245,6 +4713,14 @@ export const AdminPanel: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => setActiveTab('shop')}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ShoppingBag className="w-3.5 h-3.5" />
+                    <span>Manage E-Commerce Products</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openModal('policies')}
                     className="px-3 py-1.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-300 border border-teal-500/30 text-xs font-bold transition-colors flex items-center gap-1.5"
                   >
@@ -4298,30 +4774,30 @@ export const AdminPanel: React.FC = () => {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Corporate Legal Entity Name (Per GST Certificate)
+                    Corporate Legal Entity Name
                   </label>
                   <input
                     type="text"
-                    value={localSettings.companyLegalName || 'Nexa AI Technologies India Pvt Ltd'}
+                    value={localSettings.companyLegalName || 'Nexa AI Technologies Inc.'}
                     onChange={(e) => setLocalSettings({ ...localSettings, companyLegalName: e.target.value })}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-teal-500"
-                    placeholder="Nexa AI Technologies India Pvt Ltd"
+                    placeholder="Nexa AI Technologies Inc."
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Used on official Tax Invoices & Razorpay merchant file</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Used on official Tax Invoices & storefront footer</p>
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    GSTIN Registration Number
+                    Tax / EIN Registration Number
                   </label>
                   <input
                     type="text"
-                    value={localSettings.gstNumber || '07AABCH8821K1Z3'}
+                    value={localSettings.gstNumber || 'EIN-88-4192047'}
                     onChange={(e) => setLocalSettings({ ...localSettings, gstNumber: e.target.value })}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
-                    placeholder="07AABCH8821K1Z3"
+                    placeholder="EIN-88-4192047"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Mandatory for GST 18% HSN 8541 Solar & Clean Tech hardware</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Corporate tax registration displayed in store policies</p>
                 </div>
 
                 <div>
@@ -4330,26 +4806,26 @@ export const AdminPanel: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    value={localSettings.shippingDays || '3-5 Business Days Express Delivery Across India'}
+                    value={localSettings.shippingDays || '3-5 Business Days Express Delivery'}
                     onChange={(e) => setLocalSettings({ ...localSettings, shippingDays: e.target.value })}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-teal-500"
-                    placeholder="3-5 Business Days Express Delivery Across India"
+                    placeholder="3-5 Business Days Express Delivery"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Delhivery Surface Express & BlueDart fulfillment SLA</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Express fulfillment & shipping SLA</p>
                 </div>
 
                 <div className="md:col-span-2">
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Corporate Registered Office Address
+                    Corporate Registered Office Address (USA)
                   </label>
                   <input
                     type="text"
-                    value={localSettings.merchantAddress || 'Plot 42, Cyber Green Park, Phase 2, Udyog Vihar, Gurugram, Haryana - 122016'}
+                    value={localSettings.merchantAddress || '548 Market St, Suite 42810, San Francisco, CA 94104, USA'}
                     onChange={(e) => setLocalSettings({ ...localSettings, merchantAddress: e.target.value })}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-teal-500"
-                    placeholder="Plot 42, Cyber Green Park, Phase 2, Udyog Vihar, Gurugram, Haryana - 122016"
+                    placeholder="548 Market St, Suite 42810, San Francisco, CA 94104, USA"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Must match registered office on CIN & GST certificate</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Displayed in storefront footer and official store policies</p>
                 </div>
 
                 <div>
@@ -4367,41 +4843,41 @@ export const AdminPanel: React.FC = () => {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Customer Support Hotline
+                    Customer Support Hotline (USA)
                   </label>
                   <input
                     type="text"
-                    value={localSettings.supportPhone || '+91 7307112738'}
+                    value={localSettings.supportPhone || '+1 (415) 890-4210'}
                     onChange={(e) => setLocalSettings({ ...localSettings, supportPhone: e.target.value })}
                     className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-amber-300 focus:outline-none focus:border-amber-500"
-                    placeholder="+91 7307112738"
+                    placeholder="+1 (415) 890-4210"
                   />
                 </div>
               </div>
 
-              {/* 1-Click Razorpay Verification Submission Guide */}
+              {/* 1-Click Merchant Compliance Copy */}
               <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-950/60 to-teal-950/60 border border-emerald-500/40 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="w-5 h-5 text-emerald-400" />
                     <div>
-                      <div className="text-xs font-black text-white">Razorpay Merchant Approval Package</div>
-                      <div className="text-[11px] text-emerald-300">Submit these exact URLs & details to your Razorpay Dashboard for immediate approval</div>
+                      <div className="text-xs font-black text-white">Storefront Compliance Package</div>
+                      <div className="text-[11px] text-emerald-300">Copy official corporate details and policy URLs</div>
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
                       const domain = typeof window !== 'undefined' ? window.location.origin : 'https://nexatrad.site';
-                      const details = `=== RAZORPAY MERCHANT COMPLIANCE DETAILS ===
-Business Category: Consumer Electronics & Computer Hardware (MCC 5732)
+                      const details = `=== E-COMMERCE MERCHANT COMPLIANCE DETAILS ===
+Business Category: Consumer Electronics & Smart Hardware (MCC 5732)
 Business Model: Direct-to-Consumer (D2C) E-Commerce Retail Store
 Website URL: ${domain}
-Company Legal Name: ${localSettings.companyLegalName || 'Nexa AI Technologies India Pvt Ltd'}
-Store Trade Name: ${localSettings.storeName || 'Nexa AI Technologies & Smart Electronics Store'}
-GSTIN: ${localSettings.gstNumber || '07AABCH8821K1Z3'}
-Office Address: ${localSettings.merchantAddress || 'Plot 42, Cyber Green Park, Phase 2, Udyog Vihar, Gurugram, Haryana - 122016'}
-Support Phone: ${localSettings.supportPhone || '+91 7307112738'}
+Company Legal Name: ${localSettings.companyLegalName || 'Nexa AI Technologies Inc.'}
+Store Trade Name: ${localSettings.storeName || 'Nexa AI Retail Store'}
+Tax ID: ${localSettings.gstNumber || 'EIN-88-4192047'}
+Office Address: ${localSettings.merchantAddress || '548 Market St, Suite 42810, San Francisco, CA 94104, USA'}
+Support Phone: ${localSettings.supportPhone || '+1 (415) 890-4210'}
 Support Email: ${localSettings.supportEmail || 'care@nexa-ai.shop'}
 
 --- MANDATORY POLICY URLS ---
@@ -4409,9 +4885,7 @@ Terms of Service: ${domain}/?policy=terms
 Shipping & Delivery Policy: ${domain}/?policy=shipping
 Cancellation & Refund Policy: ${domain}/?policy=refund
 Privacy Policy: ${domain}/?policy=privacy
-Contact & Grievance: ${domain}/?policy=contact
-
-Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Compute Blades (HSN 8541 / 8504)`;
+Contact & Grievance: ${domain}/?policy=contact`;
 
                       if (typeof navigator !== 'undefined' && navigator.clipboard) {
                         navigator.clipboard.writeText(details);
@@ -4602,7 +5076,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center justify-between">
-                    <span>Withdrawal Fee / Charge (% शुल्क)</span>
+                    <span>Withdrawal Fee / Charge (%)</span>
                     <span className="text-amber-400 font-mono text-[11px] font-bold">
                       {localSettings.withdrawalFeePercent !== undefined ? localSettings.withdrawalFeePercent : 5}%
                     </span>
@@ -5028,16 +5502,28 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
         {/* ========================================================= */}
         {activeTab === 'notices' && (
           <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+            <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-bold text-white">Official Notice & Announcement Board</h3>
-                <p className="text-xs text-slate-400">Post announcements that appear on user dashboards</p>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-bold text-white">Official Notice & Announcement Board</h3>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    Live: {formatLiveClock(noticeClockNow)}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Post real-time announcements with photos and videos to all user dashboards
+                </p>
               </div>
 
               <button
                 type="button"
-                onClick={() => setShowNoticeModal(true)}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-md"
+                onClick={() => {
+                  setNoticeAttachments([]);
+                  setNoticeMediaUrlInput('');
+                  setShowNoticeModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 <span>Post New Notice</span>
@@ -5045,40 +5531,82 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             </div>
 
             <div className="space-y-3">
-              {notices.map((n) => (
-                <div
-                  key={n.id}
-                  className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start justify-between gap-4 shadow-md"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/20 text-teal-300 border border-teal-500/30">
-                        {n.tag}
-                      </span>
-                      {n.isImportant && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                          Urgent Banner
-                        </span>
-                      )}
-                      <span className="text-[11px] text-slate-500">{n.date}</span>
-                    </div>
-                    <h4 className="font-bold text-sm text-white">{n.title}</h4>
-                    <p className="text-xs text-slate-300">{n.content}</p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await deleteNotice(n.id);
-                      showToast(`Notice deleted successfully`, 'info');
-                    }}
-                    className="p-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 transition-colors shrink-0"
-                    title="Delete Notice"
+              {notices.map((n) => {
+                const timeInfo = formatRealTimeNoticeDate(n, noticeClockNow);
+                const mediaList = getNoticeMediaList(n);
+                return (
+                  <div
+                    key={n.id}
+                    className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start justify-between gap-4 shadow-md"
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <div className="space-y-2 min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/20 text-teal-300 border border-teal-500/30">
+                          {n.tag || 'Official'}
+                        </span>
+                        {n.isImportant && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                            Urgent Banner
+                          </span>
+                        )}
+                        {mediaList.length > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                            {mediaList.length} Media
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-400 font-mono flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-emerald-400" />
+                          {timeInfo.primary}
+                        </span>
+                      </div>
+                      <h4 className="font-bold text-sm text-white">{n.title}</h4>
+                      {n.content && (
+                        <p className="text-xs text-slate-300 whitespace-pre-line">{n.content}</p>
+                      )}
+
+                      {mediaList.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1.5">
+                          {mediaList.map((m) => (
+                            <div
+                              key={m.id}
+                              className="rounded-xl overflow-hidden border border-slate-700/80 bg-slate-950"
+                            >
+                              {m.type === 'video' ? (
+                                <video
+                                  src={m.url}
+                                  controls
+                                  playsInline
+                                  preload="metadata"
+                                  className="w-full max-h-48 object-contain bg-black"
+                                />
+                              ) : (
+                                <img
+                                  src={m.url}
+                                  alt={m.fileName || n.title}
+                                  className="w-full max-h-48 object-cover"
+                                  loading="lazy"
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteNotice(n.id);
+                        showToast(`Notice deleted successfully`, 'info');
+                      }}
+                      className="p-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 transition-colors shrink-0 cursor-pointer"
+                      title="Delete Notice"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -5092,15 +5620,21 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             <div className="p-5 rounded-3xl bg-slate-900/90 border border-slate-800 shadow-xl space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Ticket className="w-5 h-5 text-emerald-400" />
-                    <h3 className="text-base font-bold text-white">Gift / Promo Redemption Codes (गिफ्ट कार्ड)</h3>
+                    <h3 className="text-base font-bold text-white">Gift / Promo Redemption Codes</h3>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      {promoCodes.length} Codes in Database
+                      {promoCodes.filter((p) => !isPromoExpiredHelper(p) && p.isActive !== false).length} Active
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                      {promoCodes.filter((p) => isPromoExpiredHelper(p)).length} Expired
                     </span>
                   </div>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Generate unique voucher codes. Users can enter them directly under "Redeem Gift Code" to receive instant balance.
+                  <p className="text-xs text-slate-400 mt-1 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>
+                      Auto-Expiry Active: Every gift code automatically expires at 11:59 PM IST on the same day — even if redemption uses remain.
+                    </span>
                   </p>
                 </div>
 
@@ -5172,12 +5706,15 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                     const max = p.maxUses || 100;
                     const percentUsed = Math.min(100, Math.round((used / max) * 100));
                     const isExhausted = used >= max;
+                    const isExpired = isPromoExpiredHelper(p);
 
                     return (
                       <div
                         key={p.id}
                         className={`p-4 rounded-2xl border transition-all flex flex-col justify-between shadow-md ${
-                          p.isActive === false
+                          isExpired
+                            ? 'bg-slate-950/60 border-rose-900/50 opacity-75'
+                            : p.isActive === false
                             ? 'bg-slate-950/50 border-slate-800 opacity-60'
                             : isExhausted
                             ? 'bg-slate-950/70 border-rose-900/40'
@@ -5188,7 +5725,13 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                           {/* Code Header & Actions */}
                           <div className="flex items-center justify-between">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono font-black text-emerald-400 text-sm tracking-wider bg-emerald-950/60 px-3 py-1 rounded-xl border border-emerald-800/60 flex items-center gap-1.5">
+                              <span
+                                className={`font-mono font-black text-sm tracking-wider px-3 py-1 rounded-xl border flex items-center gap-1.5 ${
+                                  isExpired
+                                    ? 'text-rose-300 bg-rose-950/50 border-rose-800/60 line-through'
+                                    : 'text-emerald-400 bg-emerald-950/60 border-emerald-800/60'
+                                }`}
+                              >
                                 <span>{p.code}</span>
                               </span>
                               <button
@@ -5211,14 +5754,16 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                             </div>
 
                             <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditPromo(p)}
-                                className="p-1.5 rounded-lg text-amber-400 hover:bg-amber-500/20 transition-colors cursor-pointer"
-                                title="Edit Gift Code"
-                              >
-                                <Edit className="w-3.5 h-3.5" />
-                              </button>
+                              {!isExpired && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditPromo(p)}
+                                  className="p-1.5 rounded-lg text-amber-400 hover:bg-amber-500/20 transition-colors cursor-pointer"
+                                  title="Edit Gift Code"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={async () => {
@@ -5236,23 +5781,30 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                           <div className="flex items-center justify-between pt-1">
                             <div>
                               <div className="text-[10px] text-slate-400">Cash Payout:</div>
-                              <div className="text-base font-black text-emerald-400 font-mono">
+                              <div className={`text-base font-black font-mono ${isExpired ? 'text-slate-400' : 'text-emerald-400'}`}>
                                 ${p.amount.toFixed(2)}
                               </div>
                             </div>
 
                             <div className="text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleTogglePromoActive(p)}
-                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition-colors cursor-pointer ${
-                                  p.isActive !== false
-                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
-                                    : 'bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-750'
-                                }`}
-                              >
-                                {p.isActive !== false ? '● Active' : '○ Paused'}
-                              </button>
+                              {isExpired ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/40">
+                                  <Clock className="w-3 h-3" />
+                                  Expired (Auto)
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleTogglePromoActive(p)}
+                                  className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition-colors cursor-pointer ${
+                                    p.isActive !== false
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                                      : 'bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-750'
+                                  }`}
+                                >
+                                  {p.isActive !== false ? '● Active' : '○ Paused'}
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -5267,27 +5819,67 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                             <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
                               <div
                                 className={`h-full rounded-full transition-all ${
-                                  isExhausted ? 'bg-rose-500' : 'bg-emerald-500'
+                                  isExpired || isExhausted ? 'bg-rose-500' : 'bg-emerald-500'
                                 }`}
                                 style={{ width: `${percentUsed}%` }}
                               />
                             </div>
                           </div>
+
+                          {/* Expiry Metadata Row */}
+                          <div
+                            className={`px-2.5 py-1.5 rounded-lg text-[10px] flex items-center justify-between border ${
+                              isExpired
+                                ? 'bg-rose-950/30 border-rose-900/50 text-rose-300'
+                                : 'bg-amber-950/25 border-amber-800/40 text-amber-300'
+                            }`}
+                          >
+                            <span className="flex items-center gap-1 font-semibold">
+                              <Clock className="w-3 h-3 shrink-0" />
+                              {isExpired
+                                ? `Expired (${p.validDateIST || 'Past Day'} 11:59 PM IST)`
+                                : `Expires Tonight 11:59 PM IST`}
+                            </span>
+                            {isExpired && !isExhausted && (
+                              <span className="text-[9px] text-rose-400 font-bold">
+                                {max - used} left voided
+                              </span>
+                            )}
+                          </div>
                         </div>
 
-                        {/* Test Status Footer */}
+                        {/* Status Footer */}
                         <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[10px]">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditPromo(p)}
-                            className="text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <Edit className="w-3 h-3" />
-                            <span>Edit Code / Limit</span>
-                          </button>
-                          <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3" /> Ready to Redeem
-                          </span>
+                          {isExpired ? (
+                            <>
+                              <span className="text-rose-400 font-semibold flex items-center gap-1">
+                                <XCircle className="w-3 h-3" /> Auto-Expired at Midnight
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await deletePromoCode(p.id, p.code);
+                                }}
+                                className="text-slate-400 hover:text-rose-300 font-semibold cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditPromo(p)}
+                                className="text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <Edit className="w-3 h-3" />
+                                <span>Edit Code / Limit</span>
+                              </button>
+                              <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" /> {isExhausted ? 'Limit Full' : 'Ready to Redeem'}
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -5369,7 +5961,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3 shadow-lg">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-white">Require SMS OTP (ओटीपी अनिवार्य)</span>
+                    <span className="text-xs font-bold text-white">Require SMS OTP</span>
                     <span
                       className={`text-[10px] font-black px-2 py-0.5 rounded-full uppercase ${
                         localSettings.smsGatewayActive !== false
@@ -5406,7 +5998,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-amber-300">Master Fallback OTP (मास्टर OTP)</span>
+                      <span className="text-xs font-bold text-amber-300">Master Fallback OTP</span>
                       <span
                         className={`text-[10px] font-black px-2 py-0.5 rounded-full uppercase ${
                           localSettings.enableMasterOtp
@@ -5461,7 +6053,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-2.5 shadow-lg">
                 <div className="flex items-center justify-between">
                   <div>
-                    <span className="text-xs font-bold text-white block">OTP Expiry Time (वैधता समय)</span>
+                    <span className="text-xs font-bold text-white block">OTP Expiry Time</span>
                     <span className="text-[10px] text-slate-400">How long each dispatched OTP stays valid</span>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
@@ -5600,7 +6192,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   className="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{isSavingSettings ? 'Saving Template...' : 'Save Registration SMS Template (सेव करें)'}</span>
+                  <span>{isSavingSettings ? 'Saving Template...' : 'Save Registration SMS Template'}</span>
                 </button>
 
                 {/* Live Message Bubble Preview */}
@@ -5742,7 +6334,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   className="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-xs shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Save className="w-4 h-4" />
-                  <span>{isSavingSettings ? 'Saving Template...' : 'Save Forgot Password SMS Template (सेव करें)'}</span>
+                  <span>{isSavingSettings ? 'Saving Template...' : 'Save Forgot Password SMS Template'}</span>
                 </button>
 
                 {/* Live Message Bubble Preview */}
@@ -5796,7 +6388,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                   <div className="space-y-3 text-xs">
                     <div>
-                      <label className="block text-slate-400 font-medium mb-1">Gateway Provider (प्रोवाइडर चुनें)</label>
+                      <label className="block text-slate-400 font-medium mb-1">Gateway Provider</label>
                       <select
                         value={localSettings.smsGatewayProvider || 'apitxt'}
                         onChange={(e) => setLocalSettings({ ...localSettings, smsGatewayProvider: e.target.value as any })}
@@ -6219,7 +6811,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-white">Re-link Upliner / Sponsor</h3>
-                  <p className="text-xs text-slate-400">सदस्य को उसके सही स्पॉन्सर/अपलाइनर से जोड़ें</p>
+                  <p className="text-xs text-slate-400">Connect a member to their correct sponsor / upliner</p>
                 </div>
               </div>
               <button
@@ -6234,7 +6826,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             <div className="space-y-3.5 text-xs">
               <div>
                 <label className="block font-bold text-slate-300 mb-1">
-                  1. Select Member to Re-link (जिस यूजर को जोड़ना है):
+                  1. Select Member to Re-link:
                 </label>
                 <select
                   value={targetRelinkUserId}
@@ -6303,7 +6895,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                       setRelinkCustomCode(e.target.value.toUpperCase());
                       if (e.target.value) setSelectedUplineUserId('');
                     }}
-                    placeholder="e.g. 4AB86 or Sponsor Mobile (7307112738)"
+                    placeholder="e.g. 4AB86 or Sponsor Mobile Number"
                     className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-emerald-400 font-mono font-bold focus:outline-none focus:border-emerald-500"
                   />
                   {['4AB86'].map((code) => (
@@ -6328,7 +6920,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   <span>Immediate Live Network & SQLite Update</span>
                 </div>
                 <p className="text-slate-300">
-                  यह यूजर तुरंत चयनित स्पॉन्सर के <strong>My Team</strong> (Tier 1) में दिखेगा और भविष्य के सभी कमीशन सीधे इस स्पॉन्सर को क्रेडिट होंगे।
+                  This user will immediately appear under the selected sponsor&apos;s <strong>My Team</strong> (Tier 1), and all future commissions will be credited directly to this sponsor.
                 </p>
               </div>
 
@@ -6390,7 +6982,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
                   <KeyRound className="w-4 h-4 text-amber-400" />
-                  <span>Login Credentials & Password (यूजर आईडी, मोबाइल और पासवर्ड)</span>
+                  <span>Login Credentials & Password</span>
                 </span>
                 <button
                   type="button"
@@ -6427,7 +7019,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold text-amber-300 mb-1">User Password (पासवर्ड)</label>
+                  <label className="block text-[11px] font-semibold text-amber-300 mb-1">User Password</label>
                   <input
                     type="text"
                     value={editPassword}
@@ -6445,7 +7037,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 </div>
                 <div className="p-2 rounded-xl bg-slate-900 border border-emerald-500/50">
                   <div className="flex items-center justify-between gap-1 mb-1">
-                    <span className="text-emerald-400 block text-[10px] font-sans font-bold">Upline Code (अपलाइनर)</span>
+                    <span className="text-emerald-400 block text-[10px] font-sans font-bold">Upline Code</span>
                     <button
                       type="button"
                       onClick={() => {
@@ -6575,7 +7167,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-teal-300 flex items-center gap-1.5">
                   <Building2 className="w-4 h-4 text-teal-400" />
-                  <span>Saved Bank & UPI Payout Details (बैंक खाता विवरण)</span>
+                  <span>Saved Bank & UPI Payout Details</span>
                 </span>
                 {editBankAccount && (
                   <button
@@ -6640,7 +7232,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
                   <Gift className="w-4 h-4 text-amber-400" />
-                  <span>Gift Card & Promo Vouchers History (गिफ्ट कार्ड रिडेम्पशन स्थिति)</span>
+                  <span>Gift Card & Promo Vouchers History</span>
                 </span>
                 <span className="text-[10px] font-mono bg-amber-500/10 text-amber-300 px-2 py-0.5 rounded-full border border-amber-500/20">
                   Gift Vouchers
@@ -6808,7 +7400,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
                   <span className="font-bold text-emerald-400 flex items-center gap-1.5">
                     <QrCode className="w-4 h-4 text-emerald-400" />
-                    <span>User UPI Deposit Details (यूपीआई जमा विवरण)</span>
+                    <span>User UPI Deposit Details</span>
                   </span>
                   <span className="text-[10px] text-teal-300 font-mono">1$ = ₹100</span>
                 </div>
@@ -6865,7 +7457,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
                     <span className="font-bold text-teal-300 flex items-center gap-1.5">
                       <Building2 className="w-4 h-4 text-teal-400" />
-                      <span>User Bank Account Details (बैंक खाता विवरण)</span>
+                      <span>User Bank Account Details</span>
                     </span>
                     <span className="text-[10px] text-emerald-400 font-mono">IMPS / NEFT</span>
                   </div>
@@ -6939,7 +7531,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             {actionType === 'approve' && selectedTxForAction.type === 'withdraw' && (
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Bank / UPI Settlement UTR Reference (ऑप्शनल / संपादन योग्य)
+                  Bank / UPI Settlement UTR Reference (Optional / Editable)
                 </label>
                 <input
                   type="text"
@@ -7056,7 +7648,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 <div className="flex items-center justify-between">
                   <label className="font-bold text-slate-200 flex items-center gap-1.5">
                     <ImageIcon className="w-4 h-4 text-teal-400" />
-                    <span>Product Photo / Image Upload (फोटो अपलोड)</span>
+                    <span>Product Photo / Image Upload</span>
                   </label>
                   <span className="text-[10px] text-slate-400">PNG / JPG / WEBP</span>
                 </div>
@@ -7230,7 +7822,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   {/* Daily Return Percentage (%) - As requested by user */}
                   <div>
                     <label className="block font-semibold text-emerald-300 mb-1 flex items-center justify-between">
-                      <span>Daily % (प्रतिशत)</span>
+                      <span>Daily %</span>
                       <span className="text-[10px] text-amber-400 font-mono">%</span>
                     </label>
                     <div className="relative">
@@ -7259,7 +7851,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                   {/* Daily Earnings ($) */}
                   <div>
-                    <label className="block font-semibold text-slate-300 mb-1">Daily $ (दैनिक)</label>
+                    <label className="block font-semibold text-slate-300 mb-1">Daily $</label>
                     <input
                       type="number"
                       step="1"
@@ -7346,20 +7938,53 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
       {/* MODAL 4: NOTICE ADD */}
       {/* ========================================================= */}
       {showNoticeModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-700 p-6 space-y-4 shadow-2xl">
-            <h3 className="font-bold text-base text-white">Post Official Notice</h3>
-
-            <div className="space-y-3 text-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in overflow-y-auto">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-700 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
               <div>
-                <label className="block font-semibold text-slate-300 mb-1">Notice Title</label>
-                <input
-                  type="text"
-                  value={noticeForm.title}
-                  onChange={(e) => setNoticeForm({ ...noticeForm, title: e.target.value })}
-                  placeholder="e.g. Scheduled Settlement Maintenance"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none"
-                />
+                <h3 className="font-bold text-base text-white">Post Official Notice</h3>
+                <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-300">
+                  <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Real-Time Stamp: {formatLiveClock(noticeClockNow)}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNoticeModal(false)}
+                className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-300 mb-1">Notice Title *</label>
+                  <input
+                    type="text"
+                    value={noticeForm.title}
+                    onChange={(e) => setNoticeForm({ ...noticeForm, title: e.target.value })}
+                    placeholder="e.g. Scheduled Settlement Maintenance"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-300 mb-1">Category Tag</label>
+                  <select
+                    value={noticeForm.tag}
+                    onChange={(e) => setNoticeForm({ ...noticeForm, tag: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="Official">Official</option>
+                    <option value="Financial Settlement">Financial Settlement</option>
+                    <option value="System Upgrade">System Upgrade</option>
+                    <option value="Referral Rewards">Referral Rewards</option>
+                    <option value="Security Alert">Security Alert</option>
+                    <option value="Event & Promo">Event & Promo</option>
+                  </select>
+                </div>
               </div>
 
               <div>
@@ -7368,9 +7993,125 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   rows={3}
                   value={noticeForm.content}
                   onChange={(e) => setNoticeForm({ ...noticeForm, content: e.target.value })}
-                  placeholder="Detailed announcement text..."
-                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none"
+                  placeholder="Write your announcement message (optional if sending a photo or video)..."
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
                 />
+              </div>
+
+              {/* Photo & Video Upload Section */}
+              <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 text-emerald-400" />
+                    <span>Attach Photos & Videos ({noticeAttachments.length}/5)</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">Photo ≤8MB • Video ≤25MB</span>
+                </div>
+
+                <input
+                  ref={noticePhotoInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  onChange={(e) => handleUploadNoticeMedia(e, 'image')}
+                  className="hidden"
+                />
+                <input
+                  ref={noticeVideoInputRef}
+                  type="file"
+                  accept="video/mp4,video/webm,video/quicktime"
+                  onChange={(e) => handleUploadNoticeMedia(e, 'video')}
+                  className="hidden"
+                />
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isUploadingNoticeMedia || noticeAttachments.length >= 5}
+                    onClick={() => noticePhotoInputRef.current?.click()}
+                    className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 font-bold text-xs transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    {isUploadingNoticeMedia ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-4 h-4" />
+                    )}
+                    <span>Upload Photo</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isUploadingNoticeMedia || noticeAttachments.length >= 5}
+                    onClick={() => noticeVideoInputRef.current?.click()}
+                    className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-300 font-bold text-xs transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    {isUploadingNoticeMedia ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Video className="w-4 h-4" />
+                    )}
+                    <span>Upload Video</span>
+                  </button>
+                </div>
+
+                {/* Optional Direct Media URL Input */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={noticeMediaUrlInput}
+                    onChange={(e) => setNoticeMediaUrlInput(e.target.value)}
+                    placeholder="Or paste direct Photo / Video URL (https://...)"
+                    className="flex-1 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-[11px] focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddNoticeMediaUrl}
+                    disabled={!noticeMediaUrlInput.trim() || noticeAttachments.length >= 5}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-[11px] disabled:opacity-50 cursor-pointer"
+                  >
+                    Add URL
+                  </button>
+                </div>
+
+                {/* Attached Media Previews */}
+                {noticeAttachments.length > 0 && (
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    {noticeAttachments.map((att) => (
+                      <div
+                        key={att.id}
+                        className="relative rounded-xl overflow-hidden border border-slate-700 bg-slate-900 group"
+                      >
+                        {att.type === 'video' ? (
+                          <video
+                            src={att.url}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-28 object-cover bg-black"
+                          />
+                        ) : (
+                          <img
+                            src={att.url}
+                            alt={att.fileName || 'Notice Attachment'}
+                            className="w-full h-28 object-cover"
+                          />
+                        )}
+                        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/70 text-[9px] font-bold uppercase text-white">
+                          {att.type === 'video' ? 'Video' : 'Photo'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNoticeAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                          }
+                          className="absolute top-1.5 right-1.5 p-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white shadow cursor-pointer"
+                          title="Remove attachment"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center gap-2">
@@ -7391,16 +8132,24 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <button
                 type="button"
                 onClick={() => setShowNoticeModal(false)}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:bg-slate-800"
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:bg-slate-800 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isUploadingNoticeMedia || isPublishingNotice}
                 onClick={handleSaveNotice}
-                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md"
+                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
               >
-                Publish Notice
+                {isPublishingNotice ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Publishing...</span>
+                  </>
+                ) : (
+                  <span>Publish Notice</span>
+                )}
               </button>
             </div>
           </div>
@@ -7415,7 +8164,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
           <div className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-700 p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-bold text-base text-white">
-                {editingPromoId ? 'Edit Gift Promo Code (गिफ्ट कोड एडिट करें)' : 'Generate Gift Promo Code (नया गिफ्ट कोड)'}
+                {editingPromoId ? 'Edit Gift Promo Code' : 'Generate Gift Promo Code'}
               </h3>
               <button
                 type="button"
@@ -7455,7 +8204,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             <div className="space-y-3 text-xs">
               <div>
                 <label className="block font-semibold text-slate-300 mb-1">
-                  Promo / Voucher Code (कोड का नाम)
+                  Promo / Voucher Code
                 </label>
                 <input
                   type="text"
@@ -7468,7 +8217,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
               <div>
                 <label className="block font-semibold text-slate-300 mb-1">
-                  Reward Value ($) (यूजर को मिलने वाली राशि)
+                  Reward Value ($)
                 </label>
                 <input
                   type="number"
@@ -7482,7 +8231,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
               <div>
                 <label className="block font-semibold text-slate-300 mb-1">
-                  Max Redemptions (कुल अधिकतम उपयोग सीमा)
+                  Max Redemptions (Total Usage Limit)
                 </label>
                 <input
                   type="number"
@@ -7491,6 +8240,13 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   onChange={(e) => setPromoForm({ ...promoForm, maxUses: Math.max(1, parseInt(e.target.value, 10) || 1) })}
                   className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white font-mono focus:outline-none focus:border-emerald-500"
                 />
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-700/40 flex items-start gap-2 text-[11px] text-amber-200">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  This gift code is valid only until <strong>11:59 PM IST</strong> tonight. At 12:00 AM IST, this and all active codes will automatically expire even if redemption uses remain.
+                </span>
               </div>
             </div>
 
@@ -7510,7 +8266,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 onClick={handleSavePromo}
                 className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-md transition-all active:scale-95 cursor-pointer"
               >
-                {editingPromoId ? 'Save Changes (सेव करें)' : 'Create Code (कोड बनाएं)'}
+                {editingPromoId ? 'Save Changes' : 'Create Code'}
               </button>
             </div>
           </div>
@@ -7762,7 +8518,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 </div>
                 <div>
                   <h3 className="font-black text-base text-white">
-                    Add New User (नया यूजर बनाएँ)
+                    Add New User
                   </h3>
                   <p className="text-[11px] text-slate-400">
                     Directly create a permanent user account with custom password, sponsor, and wallet balance
@@ -7784,13 +8540,13 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="p-4 rounded-2xl bg-slate-800/60 border border-slate-700/80 space-y-3">
                 <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5" />
-                  <span>1. User Identity & Login Credentials (नाम, मोबाइल और पासवर्ड)</span>
+                  <span>1. User Identity & Login Credentials</span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block font-bold text-slate-300 mb-1">
-                      Full Name / Nickname (पूरा नाम) *
+                      Full Name / Nickname *
                     </label>
                     <input
                       type="text"
@@ -7804,7 +8560,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                   <div>
                     <label className="block font-bold text-slate-300 mb-1">
-                      10-Digit Mobile Number (मोबाइल नंबर) *
+                      10-Digit Mobile Number *
                     </label>
                     <input
                       type="tel"
@@ -7824,7 +8580,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                   <div>
                     <label className="block font-bold text-amber-300 mb-1">
-                      Login Password (लॉगिन पासवर्ड) *
+                      Login Password *
                     </label>
                     <input
                       type="text"
@@ -7838,7 +8594,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
                   <div>
                     <label className="block font-bold text-slate-300 mb-1">
-                      Upline Sponsor Code / Mobile (अपलाइन रेफरल)
+                      Upline Sponsor Code / Mobile (Optional)
                     </label>
                     <input
                       type="text"
@@ -7855,7 +8611,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               <div className="p-4 rounded-2xl bg-slate-800/60 border border-slate-700/80 space-y-3">
                 <div className="text-xs font-bold text-teal-400 uppercase tracking-wider flex items-center gap-1.5">
                   <DollarSign className="w-3.5 h-3.5" />
-                  <span>2. Starting Wallets, VIP Rank & Spins (वॉलेट बैलेंस और VIP)</span>
+                  <span>2. Starting Wallets, VIP Rank & Spins</span>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -7962,7 +8718,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               {/* 3. Optional Bank Payout Details */}
               <div className="p-4 rounded-2xl bg-slate-800/60 border border-slate-700/80 space-y-3">
                 <div className="text-xs font-bold text-amber-400 uppercase tracking-wider">
-                  3. Bank Account Details (Optional - बैंक खाता विवरण)
+                  3. Bank Account Details (Optional)
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -8041,7 +8797,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                   <span>
                     {isCreatingUser
                       ? 'Creating User...'
-                      : 'Create & Save User Permanently (स्थायी सेव करें)'}
+                      : 'Create & Save User Permanently'}
                   </span>
                 </button>
               </div>
@@ -8344,7 +9100,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               </div>
               <div className="space-y-1">
                 <h3 className="text-lg font-bold text-white tracking-wide">
-                  यूज़र अकाउंट हमेशा के लिए डिलीट करें?
+                  Permanently Delete User Account?
                 </h3>
                 <p className="text-xs text-rose-300 font-semibold uppercase tracking-wider">
                   Permanent Admin Account Deletion
@@ -8355,19 +9111,19 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
             {/* Target User Details Box */}
             <div className="bg-slate-950/80 rounded-2xl p-4 border border-slate-800 space-y-2 text-xs">
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">यूज़र का नाम (Nickname):</span>
+                <span className="text-slate-400">Nickname:</span>
                 <span className="font-bold text-white">{userToDelete.nickname || 'Unknown'}</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">मोबाइल नंबर (Phone):</span>
+                <span className="text-slate-400">Mobile Number:</span>
                 <span className="font-mono font-bold text-emerald-400">+91 {userToDelete.phone}</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">यूज़र आईडी (ID):</span>
+                <span className="text-slate-400">User ID:</span>
                 <span className="font-mono text-slate-300">#{userToDelete.id}</span>
               </div>
               <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">खाता बैलेंस (Balances):</span>
+                <span className="text-slate-400">Account Balances:</span>
                 <span className="font-bold text-amber-300">
                   Recharge: ${Number(userToDelete.rechargeBalance || 0).toFixed(2)} | Payout: ${Number(userToDelete.withdrawalBalance || 0).toFixed(2)}
                 </span>
@@ -8376,9 +9132,9 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
             {/* Warning Notice */}
             <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs leading-relaxed space-y-1">
-              <span className="font-bold block text-rose-300">⚠️ स्थायी कार्रवाई (Irreversible):</span>
+              <span className="font-bold block text-rose-300">⚠️ Permanent Action (Irreversible):</span>
               <p>
-                इस यूज़र को डिलीट करने पर इसका अकाउंट, इसके सभी ऑर्डर्स, ट्रांज़ैक्शन और शेष बैलेंस Cloud SQL और सर्वर डेटाबेस से हमेशा के लिए मिटा दिए जाएंगे।
+                Deleting this user will permanently erase their account, all orders, transactions, and remaining balances from Cloud SQL and the server database.
               </p>
             </div>
 
@@ -8390,7 +9146,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 onClick={() => setUserToDelete(null)}
                 className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-colors"
               >
-                रद्द करें (Cancel)
+                Cancel
               </button>
               <button
                 type="button"
@@ -8402,9 +9158,9 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                     await adminDeleteUser(target.id, target.phone);
                     await loadAdminUsers();
                     setUserToDelete(null);
-                    showToast(`यूज़र ${target.nickname || target.phone} (+91 ${target.phone}) सफलतापूर्वक डिलीट कर दिया गया है!`, 'success');
+                    showToast(`User ${target.nickname || target.phone} (+91 ${target.phone}) has been permanently deleted!`, 'success');
                   } catch (err: any) {
-                    showToast(err?.message || 'यूज़र डिलीट करने में त्रुटि आई', 'error');
+                    showToast(err?.message || 'Error deleting user', 'error');
                   } finally {
                     setIsDeletingUser(false);
                   }
@@ -8414,12 +9170,12 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 {isDeletingUser ? (
                   <>
                     <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>डिलीट किया जा रहा है...</span>
+                    <span>Deleting...</span>
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>हाँ, यूज़र हमेशा के लिए डिलीट करें</span>
+                    <span>Yes, Permanently Delete User</span>
                   </>
                 )}
               </button>
@@ -8440,7 +9196,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
               </div>
               <div className="space-y-1">
                 <h3 className="text-lg font-bold text-white tracking-wide">
-                  ऑर्डर हमेशा के लिए डिलीट करें?
+                  Permanently Delete Order?
                 </h3>
                 <p className="text-xs text-rose-300 font-semibold uppercase tracking-wider">
                   Permanent Order Deletion
@@ -8450,19 +9206,19 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
 
             <div className="bg-slate-950/80 rounded-2xl p-4 border border-slate-800 space-y-2 text-xs">
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">ऑर्डर आईडी (Order ID):</span>
+                <span className="text-slate-400">Order ID:</span>
                 <span className="font-mono font-bold text-white">#{orderToDelete.id}</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">प्रोडक्ट का नाम (Product):</span>
+                <span className="text-slate-400">Product Name:</span>
                 <span className="font-bold text-emerald-400">{orderToDelete.productName}</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-slate-800/80">
-                <span className="text-slate-400">यूज़र मोबाइल (User Phone):</span>
+                <span className="text-slate-400">User Phone:</span>
                 <span className="font-mono text-slate-300">{orderToDelete.userPhone || orderToDelete.userId}</span>
               </div>
               <div className="flex items-center justify-between py-1">
-                <span className="text-slate-400">कीमत (Price):</span>
+                <span className="text-slate-400">Price:</span>
                 <span className="font-bold text-amber-300">${orderToDelete.price}</span>
               </div>
             </div>
@@ -8474,7 +9230,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 onClick={() => setOrderToDelete(null)}
                 className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition-colors"
               >
-                रद्द करें (Cancel)
+                Cancel
               </button>
               <button
                 type="button"
@@ -8485,7 +9241,7 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                     await adminDeleteOrder(orderToDelete.id);
                     setOrderToDelete(null);
                   } catch (err: any) {
-                    showToast(err?.message || 'ऑर्डर डिलीट करने में त्रुटि आई', 'error');
+                    showToast(err?.message || 'Error deleting order', 'error');
                   } finally {
                     setIsDeletingOrder(false);
                   }
@@ -8495,12 +9251,12 @@ Products Sold: Nexa Neural Edge Compute Sticks, Quantum Home Hubs, AI GPU Comput
                 {isDeletingOrder ? (
                   <>
                     <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>डिलीट किया जा रहा है...</span>
+                    <span>Deleting...</span>
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>हाँ, ऑर्डर डिलीट करें</span>
+                    <span>Yes, Delete Order</span>
                   </>
                 )}
               </button>

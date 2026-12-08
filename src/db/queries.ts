@@ -1004,7 +1004,31 @@ export async function deleteDbPromoCode(promoIdOrCode: string) {
 export async function getAllDbNotices() {
   if (!isSqlConfigured) return [];
   try {
-    return await db.select().from(notices).orderBy(desc(notices.priority), desc(notices.createdAt));
+    const rows = await db.select().from(notices).orderBy(desc(notices.createdAt));
+    return rows.map((row: any) => {
+      let attachments: any[] = [];
+      try {
+        const parsed = JSON.parse(row.attachmentsJson || '[]');
+        if (Array.isArray(parsed)) attachments = parsed;
+      } catch {}
+      const createdAtIso =
+        row.createdAt instanceof Date
+          ? row.createdAt.toISOString()
+          : typeof row.createdAt === 'string' && row.createdAt
+          ? row.createdAt
+          : row.date || new Date().toISOString();
+      return {
+        id: row.id,
+        title: row.title,
+        content: row.content,
+        tag: row.tag || (row.type && row.type !== 'info' ? row.type : 'Official'),
+        date: row.date || createdAtIso,
+        createdAt: createdAtIso,
+        isImportant: Boolean(row.isImportant || (row.priority && row.priority > 0)),
+        ...(attachments[0]?.url ? { mediaUrl: attachments[0].url, mediaType: attachments[0].type } : {}),
+        attachments,
+      };
+    });
   } catch (err) {
     console.warn('Error fetching notices from Cloud SQL:', err);
     return [];
@@ -1015,14 +1039,21 @@ export async function upsertDbNotice(notice: any) {
   if (!isSqlConfigured) return null;
   try {
     const cleanId = String(notice.id || `notice_${Date.now()}`).trim();
+    const createdAtDate = notice.createdAt ? new Date(notice.createdAt) : new Date();
+    const validCreatedAt = Number.isNaN(createdAtDate.getTime()) ? new Date() : createdAtDate;
+    const attachments = Array.isArray(notice.attachments) ? notice.attachments : [];
     const payload = {
       id: cleanId,
       title: notice.title || '',
       content: notice.content || '',
       type: notice.type || 'info',
-      date: notice.date || new Date().toISOString().split('T')[0],
+      tag: notice.tag || 'Official',
+      date: notice.date || validCreatedAt.toISOString(),
+      isImportant: Boolean(notice.isImportant),
+      attachmentsJson: JSON.stringify(attachments),
       isActive: notice.isActive !== false,
-      priority: numOr(notice.priority, 0),
+      priority: numOr(notice.priority, notice.isImportant ? 1 : 0),
+      createdAt: validCreatedAt,
     };
 
     const res = await db

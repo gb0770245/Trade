@@ -119,7 +119,7 @@ export const AdminJaduPeManager: React.FC<AdminJaduPeManagerProps> = ({
       });
       const data = await safeJson(res);
       if (!data) {
-        showToast('Server abhi restart ho raha hai — 5 second baad dobara Test karein.', 'error');
+        showToast('Server is restarting — please retry the test in 5 seconds.', 'error');
         return;
       }
       if (data?.success) {
@@ -220,7 +220,7 @@ export const AdminJaduPeManager: React.FC<AdminJaduPeManagerProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Automated UPI checkout, webhook callback verification, aur instant wallet credit via JaduPe.
+              Automated UPI checkout, webhook callback verification, and instant wallet credit via JaduPe.
             </p>
           </div>
         </div>
@@ -260,9 +260,9 @@ export const AdminJaduPeManager: React.FC<AdminJaduPeManagerProps> = ({
             </span>
           </div>
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            Security ke liye JaduPe API key source code ya browser me store nahi hoti. Apne hosting / AI Studio{' '}
-            <strong className="text-indigo-300">Settings → Secrets</strong> me{' '}
-            <code className="px-1 py-0.5 rounded bg-slate-800 text-emerald-300">JADUPE_API_KEY</code> (App Login Key) add karein aur neeche ka Webhook URL JaduPe dashboard me save karein.
+            For security, the JaduPe API key is never stored in source code or the browser. Add{' '}
+            <code className="px-1 py-0.5 rounded bg-slate-800 text-emerald-300">JADUPE_API_KEY</code> (App Login Key) in your hosting{' '}
+            <strong className="text-indigo-300">Settings → Secrets</strong> and save the Webhook URL below in your JaduPe dashboard.
           </p>
         </div>
 

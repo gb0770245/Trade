@@ -29,14 +29,14 @@ export const EcommercePoliciesModal: React.FC = () => {
     return 'terms';
   });
 
-  const company = platformSettings.companyLegalName || 'Nexa AI Technologies India Pvt Ltd';
+  const company = platformSettings.companyLegalName || 'Nexa AI Technologies Inc.';
   const store = platformSettings.storeName || 'Nexa AI Retail Store';
   const address =
     platformSettings.merchantAddress ||
-    'Plot 42, Cyber Green Park, Phase 2, Udyog Vihar, Gurugram, Haryana - 122016';
+    '548 Market St, Suite 42810, San Francisco, CA 94104, USA';
   const email = platformSettings.supportEmail || 'care@nexa-ai.shop';
-  const phone = platformSettings.supportPhone || '+91 7307112738';
-  const gst = platformSettings.gstNumber || '07AABCH8821K1Z3';
+  const phone = platformSettings.supportPhone || '+1 (415) 890-4210';
+  const gst = platformSettings.gstNumber || 'EIN-88-4192047';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-200">
@@ -201,8 +201,8 @@ export const EcommercePoliciesModal: React.FC = () => {
                   5. Governing Law & Jurisdiction
                 </h4>
                 <p>
-                  This agreement shall be interpreted in accordance with the Information Technology Act, 2000 and the
-                  Consumer Protection (E-Commerce) Rules, 2020 of the Republic of India. Courts in Gurugram, Haryana
+                  This agreement shall be interpreted in accordance with applicable United States federal and
+                  California state e-commerce consumer protection laws. Courts in San Francisco, California, USA
                   shall have exclusive jurisdiction.
                 </p>
               </div>
@@ -380,16 +380,16 @@ export const EcommercePoliciesModal: React.FC = () => {
                   </div>
                   <div className="text-xs font-bold text-slate-900 dark:text-white">{company}</div>
                   <div className="text-[11px] text-slate-500">Brand: {store}</div>
-                  <div className="text-[11px] text-slate-500 font-mono">CIN: U40106HR2023PTC110294</div>
+                  <div className="text-[11px] text-slate-500 font-mono">US Corp Reg: DE-7419028</div>
                 </div>
 
                 <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shadow-sm space-y-1">
                   <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>GSTIN Registration</span>
+                    <span>Tax & Registration ID</span>
                   </div>
                   <div className="text-xs font-mono font-bold text-slate-900 dark:text-white">{gst}</div>
-                  <div className="text-[11px] text-slate-500">Category: Renewable Solar & Electronic Equipment</div>
+                  <div className="text-[11px] text-slate-500">Category: Consumer Electronics & Smart Hardware</div>
                   <div className="text-[11px] text-emerald-600 font-semibold">Active & Tax Compliant</div>
                 </div>
 
@@ -408,23 +408,23 @@ export const EcommercePoliciesModal: React.FC = () => {
                   </div>
                   <div className="text-xs font-semibold text-slate-900 dark:text-white">Email: {email}</div>
                   <div className="text-xs font-semibold text-slate-900 dark:text-white">Phone: {phone}</div>
-                  <div className="text-[11px] text-slate-500">Hours: Mon-Sat, 9:30 AM to 6:30 PM IST</div>
+                  <div className="text-[11px] text-slate-500">Hours: Mon-Sat, 9:00 AM to 6:00 PM PST</div>
                 </div>
               </div>
 
-              {/* Grievance Officer details per IT Act */}
+              {/* Compliance & Support Officer */}
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
                 <h5 className="font-bold text-xs text-slate-900 dark:text-white mb-1">
-                  Statutory Grievance Redressal Officer
+                  Compliance & Customer Support Office
                 </h5>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  In accordance with Information Technology Act 2000 and rules made thereunder:
+                  Official United States customer compliance and order resolution contact:
                 </p>
                 <div className="mt-2 text-[11px] space-y-0.5 text-slate-700 dark:text-slate-300">
-                  <div><strong>Officer Name:</strong> Mr. Gaurav Kumar</div>
+                  <div><strong>Office:</strong> {company} — San Francisco HQ</div>
                   <div><strong>Designation:</strong> Head of Compliance & Logistics</div>
-                  <div><strong>Email:</strong> grievance@hdenergy.shop</div>
-                  <div><strong>Response Time:</strong> Within 48 business hours</div>
+                  <div><strong>Email:</strong> compliance@nexa-ai.shop</div>
+                  <div><strong>Response Time:</strong> Within 24–48 business hours</div>
                 </div>
               </div>
             </div>

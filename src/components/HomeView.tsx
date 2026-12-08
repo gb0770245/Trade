@@ -22,6 +22,7 @@ import {
   Ticket,
   FileText,
   Users,
+  ShoppingBag,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 import { HomeBannerSlider } from './HomeBannerSlider';
@@ -37,6 +38,7 @@ export const HomeView: React.FC = () => {
     openRewardsModal,
     dailyCheckIn,
     redeemGiftCode,
+    dailyRedeemStatus,
     setActiveTab,
     orders,
     claimDailyDividends,
@@ -177,7 +179,7 @@ export const HomeView: React.FC = () => {
               <div className="text-left">
                 <div className="text-xs font-black flex items-center gap-1.5 flex-wrap">
                   {guestInviterName ? (
-                    <span>Aapko <span className="text-amber-300 underline decoration-amber-300 underline-offset-2">{guestInviterName}</span> ne invite kiya hai!</span>
+                    <span>You were invited by <span className="text-amber-300 underline decoration-amber-300 underline-offset-2">{guestInviterName}</span>!</span>
                   ) : (
                     <span>Invitation Code Applied:</span>
                   )}
@@ -297,10 +299,10 @@ export const HomeView: React.FC = () => {
         </div>
       </div>
 
-      {/* Quick Action Buttons Grid (8 Core Feature Icons in 2 Rows) */}
+      {/* Quick Action Buttons Grid (9 Core Feature Icons in 3x3 Grid) */}
       <div className="px-4 mt-3">
-        {/* Core Financial & Platform Quick Actions (4x2 Grid) */}
-        <div className="grid grid-cols-4 gap-2">
+        {/* Core Financial & Platform Quick Actions (3x3 Grid) */}
+        <div className="grid grid-cols-3 gap-2">
           {/* Row 1 */}
           <button
             type="button"
@@ -326,6 +328,21 @@ export const HomeView: React.FC = () => {
 
           <button
             type="button"
+            onClick={() => openModal('shop')}
+            className="p-3 rounded-2xl bg-gradient-to-br from-teal-50 to-emerald-50 dark:from-teal-950/40 dark:to-emerald-950/30 border border-teal-200/80 dark:border-teal-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
+          >
+            <span className="absolute -top-1 -right-1 bg-amber-500 text-slate-950 font-black text-[8px] px-1.5 py-0.2 rounded-full uppercase shadow-sm">
+              Soon
+            </span>
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-600 text-white flex items-center justify-center shadow-sm">
+              <ShoppingBag className="w-5 h-5" />
+            </div>
+            <span className="text-[11px] font-bold text-teal-800 dark:text-teal-300">Shop</span>
+          </button>
+
+          {/* Row 2 */}
+          <button
+            type="button"
             onClick={() => openRewardsModal('giftcard')}
             className="p-3 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/40 dark:to-orange-950/30 border border-amber-200/80 dark:border-amber-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
           >
@@ -349,7 +366,6 @@ export const HomeView: React.FC = () => {
             <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">My Orders</span>
           </button>
 
-          {/* Row 2 */}
           <button
             type="button"
             onClick={() => openModal('vip')}
@@ -361,6 +377,7 @@ export const HomeView: React.FC = () => {
             <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">VIP Plans</span>
           </button>
 
+          {/* Row 3 */}
           <button
             type="button"
             onClick={() => openModal('team')}
@@ -443,7 +460,7 @@ export const HomeView: React.FC = () => {
                   type="text"
                   value={homeQuickGiftCode}
                   onChange={(e) => setHomeQuickGiftCode(e.target.value.toUpperCase().trim())}
-                  placeholder="Enter Gift Card Code (e.g. WELCOME50)"
+                  placeholder="Enter Gift Card Code (1 Use / Code)"
                   className="w-full pl-8 pr-2 py-1.5 rounded-xl bg-slate-950/80 border border-slate-700 text-white font-mono text-xs uppercase placeholder-slate-500 focus:outline-none focus:border-amber-500"
                 />
               </div>

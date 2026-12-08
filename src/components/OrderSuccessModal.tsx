@@ -68,13 +68,13 @@ export const OrderSuccessModal: React.FC = () => {
           </div>
 
           <span className="text-[11px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 px-3 py-1 rounded-full border border-emerald-500/30 mb-1 flex items-center gap-1.5 shadow-sm">
-            <span>🎉</span> Congratulations! • बधाई हो!
+            <span>🎉</span> Congratulations!
           </span>
           <h3 className="text-lg font-black text-slate-900 dark:text-white leading-tight mt-0.5">
             Order Activated Successfully!
           </h3>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-            आपका ऑर्डर सफलतापूर्वक सक्रिय हो गया है
+            Your order has been activated successfully.
           </p>
         </div>
 
@@ -83,7 +83,7 @@ export const OrderSuccessModal: React.FC = () => {
           {/* User Name */}
           <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-700/60">
             <span className="text-xs text-slate-500 dark:text-slate-400 font-medium flex items-center gap-1">
-              <span>👤</span> User Name (खरीदार):
+              <span>👤</span> Buyer Name:
             </span>
             <div className="text-right">
               <span className="text-xs font-bold text-slate-900 dark:text-white block">
@@ -100,7 +100,7 @@ export const OrderSuccessModal: React.FC = () => {
           {/* Order ID with Instant Copy Button */}
           <div className="flex items-center justify-between">
             <span className="text-xs text-slate-500 dark:text-slate-400 font-medium flex items-center gap-1">
-              <span>🔖</span> Order ID (ऑर्डर आईडी):
+              <span>🔖</span> Order ID:
             </span>
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-mono font-bold text-teal-600 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/50 px-2 py-0.5 rounded-md border border-teal-500/20">
@@ -134,7 +134,7 @@ export const OrderSuccessModal: React.FC = () => {
           <div className="grid grid-cols-2 gap-2 pt-1 border-t border-teal-500/20 text-[11px]">
             {dailyEarnings !== undefined && (
               <div>
-                <span className="text-[10px] text-slate-500 dark:text-slate-400 block">Daily Return / दिन:</span>
+                <span className="text-[10px] text-slate-500 dark:text-slate-400 block">Daily Return:</span>
                 <span className="font-bold text-emerald-500 flex items-center gap-0.5">
                   <TrendingUp className="w-3 h-3" /> +${dailyEarnings.toFixed(2)}
                 </span>
@@ -142,7 +142,7 @@ export const OrderSuccessModal: React.FC = () => {
             )}
             {cycleDays !== undefined && (
               <div>
-                <span className="text-[10px] text-slate-500 dark:text-slate-400 block">Cycle Period / अवधि:</span>
+                <span className="text-[10px] text-slate-500 dark:text-slate-400 block">Cycle Period:</span>
                 <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-0.5">
                   <Calendar className="w-3 h-3 text-cyan-400" /> {cycleDays} Days
                 </span>
@@ -172,7 +172,7 @@ export const OrderSuccessModal: React.FC = () => {
             onClick={handleViewOrders}
             className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-teal-500 to-emerald-600 hover:from-teal-400 hover:to-emerald-500 text-white font-bold text-xs shadow-lg shadow-teal-500/25 flex items-center justify-center gap-2 cursor-pointer transition-all transform active:scale-98"
           >
-            <span>View My Orders (मेरे ऑर्डर्स देखें)</span>
+            <span>View My Orders</span>
             <ArrowRight className="w-4 h-4" />
           </button>
 
@@ -181,7 +181,7 @@ export const OrderSuccessModal: React.FC = () => {
             onClick={closeOrderSuccessModal}
             className="w-full py-2 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-semibold text-xs transition-colors cursor-pointer text-center"
           >
-            Done • ठीक है
+            Done
           </button>
         </div>
       </div>

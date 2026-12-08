@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import net from 'net';
 import {
   getAllUsers,
   upsertUser,
@@ -57,6 +58,22 @@ import {
   syncAllRealUserOrders,
 } from './src/db/sqliteOrders.ts';
 import {
+  initSqliteNoticesTable,
+  getAllNoticesFromSql,
+  getNoticeByIdFromSql,
+  upsertNoticeInSql,
+  deleteNoticeFromSql,
+} from './src/db/sqliteNotices.ts';
+import * as webpushMod from 'web-push';
+const webpush = ((webpushMod as any).default || webpushMod) as typeof webpushMod;
+import {
+  getOrCreateVapidKeys,
+  upsertPushSubscription,
+  removePushSubscription,
+  getAllPushSubscriptions,
+  getPushSubscriptionCount,
+} from './src/db/sqlitePush.ts';
+import {
   initSqliteUsersTable,
   mapSqlRowToUser,
   upsertUserInSql,
@@ -73,6 +90,45 @@ import {
   updateUserWalletBalanceInSql,
   resetAllUsersBalancesInSql,
 } from './src/db/sqliteUsers.ts';
+import {
+  initSqliteKycTable,
+  getKycByUserIdOrPhoneFromSql,
+  getKycStatusSummaryForUser,
+  submitKycInSql,
+  listAllKycFromSql,
+  reviewKycInSql,
+  deleteKycInSql,
+} from './src/db/sqliteKyc.ts';
+import {
+  initSqliteSupportTable,
+  createSupportTicketInSql,
+  listSupportTicketsForUserFromSql,
+  listAllSupportTicketsFromSql,
+  getSupportTicketByIdFromSql,
+  updateSupportTicketInSql,
+  deleteSupportTicketInSql,
+  type SupportAttachment,
+  type SupportTicketStatus,
+} from './src/db/sqliteSupport.ts';
+import {
+  initSqliteAntiFraudTable,
+  recordSecurityEventInSql,
+  upsertLiveUserPresenceInSql,
+  listLiveUserPresenceFromSql,
+  getLiveUserPresenceByIdFromSql,
+  updateLiveUserLocationInSql,
+  countRecentRegistrationsByIpFromSql,
+  isIpBlockedInSql,
+  blockIpInSql,
+  unblockIpInSql,
+  listBlockedIpsFromSql,
+  listRecentSecurityEventsFromSql,
+  getAllSecurityEventsForAnalysisFromSql,
+  getEventsByIpOrSubnetFromSql,
+  getPromoRedemptionEventsFromSql,
+  sanitizeSecurityToken,
+  type SecurityEventType,
+} from './src/db/sqliteAntiFraud.ts';
 import { isSqlConfigured, createPool } from './src/db/index.ts';
 import {
   initSqliteTransactionsTable,
@@ -103,6 +159,22 @@ import {
   verifyJaduPeWebhookSignature,
   normalizeJaduPeStatus,
 } from './src/services/jadupeGateway.ts';
+import {
+  initSqliteShopTables,
+  listShopProductsFromSql,
+  getShopProductByIdFromSql,
+  createShopProductInSql,
+  updateShopProductInSql,
+  deleteShopProductFromSql,
+  placeShopOrderAtomicInSql,
+  attachJaduPeIdToShopOrderInSql,
+  markShopOrderPaidByJaduPeAtomicInSql,
+  listShopOrdersForUserFromSql,
+  listAllShopOrdersFromSql,
+  getShopOrderByIdFromSql,
+  getShopOrderByJaduPeOrderIdFromSql,
+  updateShopOrderStatusInSql,
+} from './src/db/sqliteShop.ts';
 
 dotenv.config();
 
@@ -286,6 +358,18 @@ const stripLegacyPayUKeys = (obj: Record<string, any>) => {
   delete cleaned.payuMerchantName;
   delete cleaned.payuLogoUrl;
   delete cleaned.payuThemeColor;
+  if (/cyber green park|udyog vihar|gurugram|122016/i.test(String(cleaned.merchantAddress || ''))) {
+    cleaned.merchantAddress = '548 Market St, Suite 42810, San Francisco, CA 94104, USA';
+  }
+  if (/7307112738/.test(String(cleaned.supportPhone || ''))) {
+    cleaned.supportPhone = '+1 (415) 890-4210';
+  }
+  if (/india pvt ltd/i.test(String(cleaned.companyLegalName || ''))) {
+    cleaned.companyLegalName = 'Nexa AI Technologies Inc.';
+  }
+  if (String(cleaned.gstNumber || '') === '07AABCH8821K1Z3') {
+    cleaned.gstNumber = 'EIN-88-4192047';
+  }
   return cleaned;
 };
 
@@ -377,12 +461,12 @@ async function getEffectivePlatformSettingsServer(): Promise<Record<string, any>
       const dbTs = Number(dbSettings.updatedAtMs) || (dbSettings.updatedAt ? Date.parse(dbSettings.updatedAt) || 0 : 0);
       // Prefer whichever settings snapshot is newer so stale DB seed defaults never overwrite Admin updates
       if (dbTs > localTs) {
-        return { ...localSettings, ...dbSettings };
+        return stripLegacyPayUKeys({ ...localSettings, ...dbSettings });
       }
-      return { ...dbSettings, ...localSettings };
+      return stripLegacyPayUKeys({ ...dbSettings, ...localSettings });
     }
   } catch {}
-  return localSettings;
+  return stripLegacyPayUKeys(localSettings);
 }
 
 async function getEffectiveCommissionRatesServer(): Promise<[number, number, number]> {
@@ -902,6 +986,21 @@ app.post('/api/send-otp', async (req, res) => {
         ? purpose
         : 'register';
 
+    if (normalizedPurpose !== 'test') {
+      const ipGate = enforceIpSecurityGate(req, {
+        action: normalizedPurpose === 'register' ? 'register' : 'otp',
+        phone: String(mobile || ''),
+        checkRegistrationCap: normalizedPurpose === 'register',
+      });
+      if (ipGate.blocked) {
+        return res.status(ipGate.status || 403).json({
+          success: false,
+          code: ipGate.code,
+          error: ipGate.error,
+        });
+      }
+    }
+
     otpSettings = loadServerOtpSettings();
     const cleanMobile = String(mobile).replace(/\D/g, '').slice(-10);
     const existingRecord = otpStore.get(cleanMobile);
@@ -1054,7 +1153,7 @@ function checkAndVerifyOtp(cleanMobile: string, inputOtp: string): { ok: boolean
     }
     return {
       ok: false,
-      error: 'OTP has expired (OTP समाप्त हो गया है). Please request a new code.',
+      error: 'OTP has expired. Please request a new code.',
     };
   }
 
@@ -1072,7 +1171,7 @@ function checkAndVerifyOtp(cleanMobile: string, inputOtp: string): { ok: boolean
     }
     return {
       ok: false,
-      error: 'Wrong OTP (गलत OTP). Please check and enter the correct code.',
+      error: 'Wrong OTP. Please check and enter the correct code.',
     };
   }
 
@@ -1146,7 +1245,7 @@ app.post('/api/reset-password', async (req, res) => {
       if (!result.ok) {
         return res.status(400).json({
           success: false,
-          error: result.error || 'Wrong OTP (गलत OTP). Password reset denied.',
+          error: result.error || 'Wrong OTP. Password reset denied.',
         });
       }
     }
@@ -1884,9 +1983,15 @@ app.get('/api/user/:identifier', async (req, res) => {
     if (!userRecord) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
+    const kycSummary = getKycStatusSummaryForUser(userRecord.id, userRecord.phone);
     return res.json({
       success: true,
-      user: { ...userRecord, isRuntimeMutated: isUserRuntimeMutated(userRecord) },
+      user: {
+        ...userRecord,
+        kycStatus: kycSummary.kycStatus,
+        kycRejectionReason: kycSummary.kycRejectionReason,
+        isRuntimeMutated: isUserRuntimeMutated(userRecord),
+      },
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1915,6 +2020,9 @@ app.post(['/api/user/save', '/api/user/update'], async (req, res) => {
     const userData = { ...rawUserData };
     delete userData.isAuthoritativeServer;
     delete userData.isRuntimeMutated;
+    // Security: Prevent client profile saves from tampering with authoritative KYC status
+    delete userData.kycStatus;
+    delete userData.kycRejectionReason;
 
     // Remove from blacklist if previously deleted
     unblacklistUser(userData.phone, userData.id);
@@ -1944,6 +2052,10 @@ app.post(['/api/user/save', '/api/user/update'], async (req, res) => {
         });
       }
       payloadToSave = mergeTwoUsers(existingSql, userData);
+      // Security: Lock registered user nickname against client-side profile edits
+      if (existingSql.nickname && String(existingSql.nickname).trim()) {
+        payloadToSave.nickname = existingSql.nickname;
+      }
     }
 
     // 1. Upsert directly into SQLite
@@ -2014,6 +2126,18 @@ app.post('/api/user/withdraw', async (req, res) => {
   withdrawRequestLocks.add(cleanUserId);
 
   try {
+    const ipGate = enforceIpSecurityGate(req, {
+      action: 'withdraw',
+      userId: cleanUserId,
+    });
+    if (ipGate.blocked) {
+      return res.status(ipGate.status || 403).json({
+        success: false,
+        code: ipGate.code,
+        error: ipGate.error,
+      });
+    }
+
     const liveSettings = loadServerPlatformSettings();
     if (liveSettings.isWithdrawalEnabled === false) {
       return res.status(403).json({
@@ -2050,6 +2174,23 @@ app.post('/api/user/withdraw', async (req, res) => {
       return res.status(403).json({
         success: false,
         error: 'Your account is frozen by system administrator. Please contact support.',
+      });
+    }
+
+    // Strict Server-Side KYC Gate: User cannot withdraw until KYC is submitted & approved by Admin
+    const withdrawKyc = getKycStatusSummaryForUser(user.id, user.phone);
+    if (withdrawKyc.kycStatus !== 'APPROVED') {
+      const kycMsg =
+        withdrawKyc.kycStatus === 'PENDING'
+          ? 'Your KYC is pending Admin verification. You can submit withdrawals once verified.'
+          : withdrawKyc.kycStatus === 'REJECTED'
+          ? `Your KYC was rejected${withdrawKyc.kycRejectionReason ? ` (${withdrawKyc.kycRejectionReason})` : ''}. Please submit valid KYC details again and wait for Admin approval before withdrawing.`
+          : 'Please complete your Aadhaar KYC and get Admin verification before requesting a withdrawal.';
+      return res.status(403).json({
+        success: false,
+        code: 'KYC_REQUIRED',
+        kycStatus: withdrawKyc.kycStatus,
+        error: kycMsg,
       });
     }
 
@@ -2112,7 +2253,7 @@ app.post('/api/user/withdraw', async (req, res) => {
         if (!otpCheck.ok) {
           return res.status(400).json({
             success: false,
-            error: otpCheck.error || 'Wrong OTP (गलत OTP). Withdrawal denied.',
+            error: otpCheck.error || 'Wrong OTP. Withdrawal denied.',
           });
         }
       }
@@ -2449,7 +2590,7 @@ app.post('/api/user/claim-dividend', async (req, res) => {
     if (eligibleUpdates.length === 0 || totalClaim <= 0) {
       return res.status(400).json({
         success: false,
-        error: 'Daily dividend requires 24 hours cooldown between claims (24 घंटे पूरे होने के बाद ही अगला क्लेम करें)',
+        error: 'Daily dividend requires a 24-hour cooldown between claims.',
       });
     }
 
@@ -3219,6 +3360,18 @@ app.post('/api/p2p/transfer', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Recipient User ID, Phone, or Invite Code is required.' });
   }
 
+  const p2pIpGate = enforceIpSecurityGate(req, {
+    action: 'p2p_transfer',
+    userId: cleanSenderId,
+  });
+  if (p2pIpGate.blocked) {
+    return res.status(p2pIpGate.status || 403).json({
+      success: false,
+      code: p2pIpGate.code,
+      error: p2pIpGate.error,
+    });
+  }
+
   const liveSettings = loadServerPlatformSettings();
   if (liveSettings.isP2PEnabled === false) {
     return res.status(403).json({
@@ -3254,6 +3407,23 @@ app.post('/api/p2p/transfer', async (req, res) => {
       return res.status(403).json({
         success: false,
         error: 'Your account is frozen or suspended. Please contact support.',
+      });
+    }
+
+    // Strict Server-Side KYC Gate: Sender cannot send P2P funds until KYC is submitted & approved by Admin
+    const senderKyc = getKycStatusSummaryForUser(sender.id, sender.phone);
+    if (senderKyc.kycStatus !== 'APPROVED') {
+      const kycMsg =
+        senderKyc.kycStatus === 'PENDING'
+          ? 'Your KYC is pending Admin verification. You can make P2P transfers once verified.'
+          : senderKyc.kycStatus === 'REJECTED'
+          ? `Your KYC was rejected${senderKyc.kycRejectionReason ? ` (${senderKyc.kycRejectionReason})` : ''}. Please submit valid KYC details again and wait for Admin approval before making P2P transfers.`
+          : 'Please complete your Aadhaar KYC and get Admin verification before making P2P transfers.';
+      return res.status(403).json({
+        success: false,
+        code: 'KYC_REQUIRED',
+        kycStatus: senderKyc.kycStatus,
+        error: kycMsg,
       });
     }
 
@@ -3317,7 +3487,7 @@ app.post('/api/p2p/transfer', async (req, res) => {
       if (!otpCheck.ok) {
         return res.status(400).json({
           success: false,
-          error: otpCheck.error || 'Wrong OTP (गलत OTP). P2P transfer denied.',
+          error: otpCheck.error || 'Wrong OTP. P2P transfer denied.',
         });
       }
     }
@@ -4035,18 +4205,35 @@ app.get('/api/referral/team/:userId', async (req, res) => {
 
 const processedCommissionCache = new Map<string, number>();
 
+let referralFirstPurchaseGuardInitialized = false;
+function initReferralFirstPurchaseGuardTable() {
+  if (referralFirstPurchaseGuardInitialized) return;
+  const db = getSqliteDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS referral_first_purchase_commissions (
+      payer_id TEXT PRIMARY KEY,
+      payer_phone TEXT DEFAULT '',
+      first_order_id TEXT NOT NULL,
+      amount REAL NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ref_first_buy_phone ON referral_first_purchase_commissions(payer_phone);
+  `);
+  referralFirstPurchaseGuardInitialized = true;
+}
+
 // Multi-Tier Referral Commission Distribution Engine (Server-Authoritative, SQLite + Cloud SQL + Backup)
 export async function distributeReferralCommissionServer(
   payerIdentifier: string,
   amount: number,
   actionType: 'recharge' | 'investment' | 'daily_income',
   referenceId?: string
-): Promise<{ success: boolean; rates?: [number, number, number]; credited: any[] }> {
-  // USER SPECIFICATION: Upliner commission is ONLY granted when downline user BUYS/INVESTS in a product!
-  // No referral commission is granted simply for recharging / depositing funds.
+): Promise<{ success: boolean; skipped?: boolean; reason?: string; rates?: [number, number, number]; credited: any[] }> {
+  // USER SPECIFICATION: Upliner commission is ONLY granted when downline user BUYS/INVESTS in a product (FIRST BUY ONLY)
+  // or earns daily dividend ('daily_income'). No referral commission on recharge / deposit.
   if (actionType === 'recharge') {
-    console.log(`[Referral Commission] Skipped: Upliner commission is only granted on product purchase, not on recharge.`);
-    return { success: true, credited: [] };
+    console.log(`[Referral Commission] Skipped: Upliner commission is only granted on first product purchase or daily dividend, not on recharge.`);
+    return { success: true, skipped: true, reason: 'RECHARGE_NO_COMMISSION', credited: [] };
   }
 
   if (!payerIdentifier || !amount || amount <= 0) {
@@ -4118,6 +4305,139 @@ export async function distributeReferralCommissionServer(
   if (!payer) {
     console.log(`[Referral Commission] Payer ${payerIdentifier} not found in users list.`);
     return { success: false, credited: [] };
+  }
+
+  // 3. STRICT REPEAT-PURCHASE RULE:
+  // If user has ALREADY bought any product previously, repeat product purchases MUST NOT pay
+  // product-purchase referral commission to seniors. Daily dividends ('daily_income') remain unaffected.
+  if (actionType === 'investment') {
+    const payerId = String(payer.id || '').trim();
+    const payerPhone10 = String(payer.phone || '').replace(/\D/g, '').slice(-10);
+
+    try {
+      initReferralFirstPurchaseGuardTable();
+      const db = getSqliteDb();
+
+      // (a) Check permanent first-purchase commission guard table
+      const existingFirst = db.prepare(`
+        SELECT payer_id, first_order_id FROM referral_first_purchase_commissions
+        WHERE payer_id = ?
+           OR (? != '' AND payer_phone = ?)
+        LIMIT 1
+      `).get(payerId, payerPhone10.length === 10 ? payerPhone10 : '', payerPhone10.length === 10 ? payerPhone10 : '') as any;
+
+      if (existingFirst && (!cleanRef || String(existingFirst.first_order_id || '').trim() !== cleanRef)) {
+        console.log(
+          `[Referral Commission] BLOCKED (Repeat Product Purchase): User ${payer.nickname || payerId} already completed first product purchase (${existingFirst.first_order_id}). Skipping purchase commission for order ${cleanRef || 'N/A'}; only daily dividend applies.`
+        );
+        return { success: true, skipped: true, reason: 'REPEAT_PURCHASE_NO_COMMISSION', credited: [] };
+      }
+
+      // (b) Check SQLite investment_orders for ANY OTHER non-cancelled order by this user (covers pre-existing buyers)
+      const priorSqlOrder = db.prepare(`
+        SELECT id FROM investment_orders
+        WHERE (
+          TRIM(user_id) = ?
+          OR (? != '' AND substr(replace(replace(replace(COALESCE(user_phone, ''), '+', ''), ' ', ''), '-', ''), -10) = ?)
+        )
+        AND LOWER(COALESCE(status, '')) != 'cancelled'
+        AND (? = '' OR TRIM(id) != ?)
+        LIMIT 1
+      `).get(
+        payerId,
+        payerPhone10.length === 10 ? payerPhone10 : '',
+        payerPhone10.length === 10 ? payerPhone10 : '',
+        cleanRef,
+        cleanRef
+      ) as any;
+
+      let priorOrderId = priorSqlOrder?.id ? String(priorSqlOrder.id).trim() : '';
+
+      // (b2) Also check disk orders backup in case an older order exists outside SQLite
+      if (!priorOrderId) {
+        const diskOrders = loadServerOrders();
+        const priorDiskOrder = diskOrders.find((o) => {
+          if (!o) return false;
+          const oStatus = String(o.status || '').trim().toLowerCase();
+          if (oStatus === 'cancelled') return false;
+          const oId = String(o.id || '').trim();
+          if (cleanRef && oId === cleanRef) return false;
+          const oUserId = String(o.userId || o.user_id || '').trim();
+          const oPhone10 = String(o.userPhone || o.user_phone || '').replace(/\D/g, '').slice(-10);
+          return (
+            (payerId && oUserId === payerId) ||
+            (payerPhone10.length === 10 && oPhone10 === payerPhone10)
+          );
+        });
+        if (priorDiskOrder?.id) {
+          priorOrderId = String(priorDiskOrder.id).trim();
+        }
+      }
+
+      if (priorOrderId) {
+        db.prepare(`
+          INSERT OR IGNORE INTO referral_first_purchase_commissions (payer_id, payer_phone, first_order_id, amount, created_at)
+          VALUES (?, ?, ?, 0, ?)
+        `).run(payerId, payerPhone10, priorOrderId, nowMs);
+
+        console.log(
+          `[Referral Commission] BLOCKED (Repeat Product Purchase): User ${payer.nickname || payerId} already has previous product order (${priorOrderId}). No purchase commission paid to seniors for repeat order ${cleanRef || 'N/A'}.`
+        );
+        return { success: true, skipped: true, reason: 'REPEAT_PURCHASE_NO_COMMISSION', credited: [] };
+      }
+
+      // (c) Check historical 'Contract Investment' commission transactions for this buyer
+      const existingTxs = loadServerTransactions();
+      const priorInvestmentCommTx = existingTxs.find((t) => {
+        if (!t || t.type !== 'commission') return false;
+        const titleStr = String(t.title || '');
+        if (!titleStr.includes('Contract Investment')) return false;
+        const refStr = String(t.referenceNo || '');
+        if (cleanRef && (refStr === `COMM1-${cleanRef}` || refStr === `COMM2-${cleanRef}` || refStr === `COMM3-${cleanRef}` || refStr === `COMM-${cleanRef}`)) {
+          return false;
+        }
+        const dlId = String(t.downlineUserId || '').trim();
+        const dlPhone10 = String(t.downlinePhone || '').replace(/\D/g, '').slice(-10);
+        return (
+          (payerId && dlId === payerId) ||
+          (payerPhone10.length === 10 && dlPhone10 === payerPhone10)
+        );
+      });
+
+      if (priorInvestmentCommTx) {
+        const priorRef = String(priorInvestmentCommTx.referenceNo || priorInvestmentCommTx.id || 'prior-investment').trim();
+        db.prepare(`
+          INSERT OR IGNORE INTO referral_first_purchase_commissions (payer_id, payer_phone, first_order_id, amount, created_at)
+          VALUES (?, ?, ?, 0, ?)
+        `).run(payerId, payerPhone10, priorRef, nowMs);
+
+        console.log(
+          `[Referral Commission] BLOCKED (Repeat Product Purchase): Prior investment commission (${priorRef}) already paid for user ${payer.nickname || payerId}. Skipping repeat purchase commission.`
+        );
+        return { success: true, skipped: true, reason: 'REPEAT_PURCHASE_NO_COMMISSION', credited: [] };
+      }
+
+      // (d) Atomically claim the one-time first-product-purchase commission slot before paying upliners
+      const claimRes = db.prepare(`
+        INSERT OR IGNORE INTO referral_first_purchase_commissions (payer_id, payer_phone, first_order_id, amount, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(payerId, payerPhone10, cleanRef || `first-${nowMs}`, numAmount, nowMs);
+
+      if (Number(claimRes?.changes || 0) === 0) {
+        const lockedRow = db.prepare(
+          'SELECT first_order_id FROM referral_first_purchase_commissions WHERE payer_id = ?'
+        ).get(payerId) as any;
+        if (!lockedRow || (cleanRef && String(lockedRow.first_order_id || '').trim() !== cleanRef)) {
+          console.log(
+            `[Referral Commission] BLOCKED (Concurrent Repeat Purchase): First purchase slot already claimed for user ${payer.nickname || payerId}.`
+          );
+          return { success: true, skipped: true, reason: 'REPEAT_PURCHASE_NO_COMMISSION', credited: [] };
+        }
+      }
+    } catch (guardErr) {
+      console.error('[Referral Commission] First-purchase guard error:', guardErr);
+      return { success: false, skipped: true, reason: 'GUARD_ERROR', credited: [] };
+    }
   }
 
   const findUpliner = (inviterId?: string, invitedByCode?: string): any | null => {
@@ -4815,11 +5135,134 @@ function saveServerPromoCodes(promos: any[]): void {
   }
 }
 
+function getEndOfISTDayIso(dateStrIST: string): string {
+  const d = new Date(`${dateStrIST}T23:59:59.999+05:30`);
+  if (Number.isNaN(d.getTime())) {
+    const fallbackToday = getTodayISTDateStr();
+    return new Date(`${fallbackToday}T23:59:59.999+05:30`).toISOString();
+  }
+  return d.toISOString();
+}
+
+function normalizeAndExpirePromo(
+  promo: any,
+  nowMs: number = Date.now()
+): { promo: any; changed: boolean } {
+  const todayIST = getTodayISTDateStr(nowMs);
+  let validDateIST =
+    typeof promo.validDateIST === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(promo.validDateIST)
+      ? promo.validDateIST
+      : '';
+  let expiresAtIso = '';
+  let expiresAtMs = 0;
+
+  if (promo.expiresAt) {
+    const parsedExp = Date.parse(String(promo.expiresAt));
+    if (Number.isFinite(parsedExp)) {
+      expiresAtMs = parsedExp;
+      expiresAtIso = new Date(parsedExp).toISOString();
+      if (!validDateIST) {
+        validDateIST = getTodayISTDateStr(parsedExp);
+      }
+    }
+  }
+
+  if (!expiresAtIso) {
+    if (!validDateIST) {
+      const createdRaw = promo.createdAt || promo.updatedAt;
+      const parsedCreated = createdRaw ? Date.parse(String(createdRaw)) : NaN;
+      if (Number.isFinite(parsedCreated)) {
+        validDateIST = getTodayISTDateStr(parsedCreated);
+      } else {
+        validDateIST = '2020-01-01';
+      }
+    }
+    expiresAtIso = getEndOfISTDayIso(validDateIST);
+    expiresAtMs = Date.parse(expiresAtIso);
+  }
+
+  const isExpiredNow =
+    Boolean(promo.isExpired) ||
+    nowMs > expiresAtMs ||
+    (Boolean(validDateIST) && todayIST > validDateIST);
+
+  const nextIsActive = isExpiredNow ? false : promo.isActive !== false;
+  const nextExpiredAt = isExpiredNow ? (promo.expiredAt || expiresAtIso) : null;
+  const nextExpiredReason = isExpiredNow
+    ? (promo.expiredReason || 'AUTO_EXPIRED_MIDNIGHT_IST')
+    : undefined;
+
+  const changed =
+    promo.validDateIST !== validDateIST ||
+    promo.expiresAt !== expiresAtIso ||
+    Boolean(promo.isExpired) !== isExpiredNow ||
+    (promo.isActive !== false) !== nextIsActive ||
+    (isExpiredNow && !promo.expiredAt);
+
+  const normalized = {
+    ...promo,
+    validDateIST,
+    expiresAt: expiresAtIso,
+    isExpired: isExpiredNow,
+    isActive: nextIsActive,
+    ...(isExpiredNow ? { expiredAt: nextExpiredAt, expiredReason: nextExpiredReason } : { expiredAt: null }),
+  };
+
+  return { promo: normalized, changed };
+}
+
+function sweepAndExpireAllPromoCodes(inputPromos?: any[]): any[] {
+  const source = Array.isArray(inputPromos) ? inputPromos : loadServerPromoCodes();
+  const nowMs = Date.now();
+  let anyChanged = false;
+  const newlyExpired: any[] = [];
+
+  const updated = source.map((raw) => {
+    const wasActive = raw.isActive !== false && !raw.isExpired;
+    const { promo, changed } = normalizeAndExpirePromo(raw, nowMs);
+    if (changed) {
+      anyChanged = true;
+      if (wasActive && promo.isExpired) {
+        newlyExpired.push(promo);
+      }
+    }
+    return promo;
+  });
+
+  if (anyChanged || Array.isArray(inputPromos)) {
+    saveServerPromoCodes(updated);
+  }
+  if (newlyExpired.length > 0) {
+    console.log(
+      `[Promo Auto-Expiry] Automatically expired ${newlyExpired.length} gift code(s) past midnight IST: ${newlyExpired
+        .map((p) => p.code)
+        .join(', ')}`
+    );
+    for (const expPromo of newlyExpired) {
+      upsertDbPromoCode(expPromo).catch(() => {});
+    }
+  }
+  return updated;
+}
+
+// Run midnight IST auto-expiry sweeper on startup and every 60 seconds
+try {
+  sweepAndExpireAllPromoCodes();
+} catch {}
+setInterval(() => {
+  try {
+    sweepAndExpireAllPromoCodes();
+  } catch {}
+}, 60 * 1000);
+
 app.get('/api/promos', (_req, res) => {
   try {
-    const list = loadServerPromoCodes();
+    const list = sweepAndExpireAllPromoCodes();
+    const todayIST = getTodayISTDateStr();
     return res.json({
       success: true,
+      todayIST,
+      tonightExpiresAt: getEndOfISTDayIso(todayIST),
       promoCodes: list,
       deletedPromoKeys: Array.from(adminDeletedPromoKeys),
     });
@@ -4834,19 +5277,12 @@ app.post('/api/promos', async (req, res) => {
     if (!promo || !promo.code) {
       return res.status(400).json({ success: false, error: 'Promo code data is required' });
     }
-    const current = loadServerPromoCodes();
+    const current = sweepAndExpireAllPromoCodes();
     const cleanCode = String(promo.code).trim().toUpperCase();
     const cleanId = promo.id || `promo-${Date.now()}`;
-    const cleanPromo = {
-      ...promo,
-      id: cleanId,
-      code: cleanCode,
-      amount: Number(promo.amount) || 0,
-      maxUses: Number(promo.maxUses) || 100,
-      usedCount: Number(promo.usedCount) || 0,
-      isActive: promo.isActive !== false,
-      updatedAt: new Date().toISOString(),
-    };
+    const nowIso = new Date().toISOString();
+    const todayIST = getTodayISTDateStr();
+    const tonightExpiresAt = getEndOfISTDayIso(todayIST);
 
     // If this code or ID was previously marked deleted, un-tombstone it so newly saved promo can be active
     if (adminDeletedPromoKeys.has(cleanId.toUpperCase()) || adminDeletedPromoKeys.has(cleanCode)) {
@@ -4856,9 +5292,53 @@ app.post('/api/promos', async (req, res) => {
     }
 
     const existingIdx = current.findIndex((p) => p.id === cleanId || String(p.code).trim().toUpperCase() === cleanCode);
+    let cleanPromo: any;
+
     if (existingIdx >= 0) {
-      current[existingIdx] = { ...current[existingIdx], ...cleanPromo };
+      const existing = current[existingIdx];
+      if (existing.isExpired) {
+        if (promo.isActive !== false) {
+          return res.status(400).json({
+            success: false,
+            code: 'PROMO_EXPIRED',
+            error: `Gift code "${cleanCode}" has expired (the 11:59 PM IST same-day validity window has ended). Please create a new gift code.`,
+          });
+        }
+      }
+      const merged = {
+        ...existing,
+        ...promo,
+        id: existing.id || cleanId,
+        code: cleanCode,
+        amount: Number(promo.amount) || existing.amount || 0,
+        maxUses: Number(promo.maxUses) || existing.maxUses || 100,
+        usedCount: Number(promo.usedCount ?? existing.usedCount) || 0,
+        isActive: existing.isExpired ? false : promo.isActive !== false,
+        // Never allow extending expiry past original validDateIST
+        validDateIST: existing.validDateIST || todayIST,
+        expiresAt: existing.expiresAt || tonightExpiresAt,
+        createdAt: existing.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      cleanPromo = normalizeAndExpirePromo(merged).promo;
+      current[existingIdx] = cleanPromo;
     } else {
+      // Brand new gift code: valid ONLY until tonight 11:59:59 PM IST
+      cleanPromo = {
+        ...promo,
+        id: cleanId,
+        code: cleanCode,
+        amount: Number(promo.amount) || 0,
+        maxUses: Number(promo.maxUses) || 100,
+        usedCount: Number(promo.usedCount) || 0,
+        isActive: promo.isActive !== false,
+        isExpired: false,
+        validDateIST: todayIST,
+        expiresAt: tonightExpiresAt,
+        expiredAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
       current.unshift(cleanPromo);
     }
 
@@ -4871,6 +5351,8 @@ app.post('/api/promos', async (req, res) => {
 
     return res.json({
       success: true,
+      todayIST,
+      tonightExpiresAt,
       promoCode: cleanPromo,
       promoCodes: current,
       deletedPromoKeys: Array.from(adminDeletedPromoKeys),
@@ -4938,6 +5420,412 @@ app.delete('/api/promos/:id', async (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// Promo / Gift Card Daily Limit (Strict 1 Redeem Per User Per IST Day)
+// ==========================================
+let promoDailyTableReady = false;
+const promoRedeemLocks = new Set<string>();
+
+function getTodayISTDateStr(tsMs: number = Date.now()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(tsMs));
+}
+
+function initPromoCodeRedemptionsTable(): void {
+  if (promoDailyTableReady) return;
+  const db = getSqliteDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS promo_code_redemptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      user_phone TEXT DEFAULT '',
+      promo_code TEXT NOT NULL,
+      redeem_date_ist TEXT NOT NULL,
+      amount REAL NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      UNIQUE(user_id, promo_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_promo_code_redemptions_phone_code
+      ON promo_code_redemptions(user_phone, promo_code);
+    CREATE INDEX IF NOT EXISTS idx_promo_code_redemptions_created
+      ON promo_code_redemptions(created_at DESC);
+  `);
+  // Migrate any historical redemptions from legacy promo_daily_redemptions so previously used codes cannot be reused
+  try {
+    db.exec(`
+      INSERT OR IGNORE INTO promo_code_redemptions (user_id, user_phone, promo_code, redeem_date_ist, amount, created_at)
+      SELECT user_id, user_phone, UPPER(TRIM(promo_code)), redeem_date_ist, amount, created_at
+      FROM promo_daily_redemptions
+      WHERE TRIM(COALESCE(promo_code, '')) != '';
+    `);
+  } catch {}
+  promoDailyTableReady = true;
+}
+
+function hasUserAlreadyRedeemedPromoCode(
+  userId: string,
+  phone: string,
+  promoCode: string
+): boolean {
+  initPromoCodeRedemptionsTable();
+  const db = getSqliteDb();
+  const cleanId = String(userId || '').trim();
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+  const cleanCode = String(promoCode || '').trim().toUpperCase();
+  if (!cleanCode) return false;
+
+  if (cleanId) {
+    const row = db
+      .prepare('SELECT id FROM promo_code_redemptions WHERE user_id = ? AND promo_code = ? LIMIT 1')
+      .get(cleanId, cleanCode);
+    if (row) return true;
+  }
+  if (cleanPhone.length === 10) {
+    const row = db
+      .prepare('SELECT id FROM promo_code_redemptions WHERE user_phone = ? AND promo_code = ? LIMIT 1')
+      .get(cleanPhone, cleanCode);
+    if (row) return true;
+  }
+
+  // Also check historical gift-card bonus transactions so older redemptions can never be replayed
+  try {
+    const allTxs = loadServerTransactions();
+    for (const tx of allTxs) {
+      if (!tx || tx.type !== 'bonus') continue;
+      const title = String(tx.title || '');
+      if (!title.startsWith('Redeemed Gift Card:')) continue;
+      const extractedCode = title.replace('Redeemed Gift Card:', '').trim().toUpperCase();
+      if (extractedCode !== cleanCode) continue;
+      const txUid = String(tx.userId || '').trim();
+      const txPhone = txUid.replace(/\D/g, '').slice(-10);
+      if (
+        (cleanId && txUid === cleanId) ||
+        (cleanPhone.length === 10 && (txUid === cleanPhone || txPhone === cleanPhone))
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+
+  return false;
+}
+
+// Backward-compatible status endpoint (24-hour / daily limit removed; each unique gift card can be used once per user)
+app.get('/api/promos/daily-status', (req, res) => {
+  try {
+    const todayIST = getTodayISTDateStr();
+    return res.json({
+      success: true,
+      todayIST,
+      dailyLimitEnabled: false,
+      redeemedToday: false,
+      codeUsedToday: '',
+      amountToday: 0,
+      redeemedAt: 0,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to check redeem status.' });
+  }
+});
+
+// Authoritative Atomic Gift / Promo Code Redeem (No 24h/daily limit — Strict 1 Gift Card = 1 Time Per User)
+app.post('/api/promos/redeem', async (req, res) => {
+  const cleanUserId = String(req.body?.userId || '').trim();
+  const cleanPhoneInput = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  const cleanCode = String(req.body?.code || '').trim().toUpperCase();
+
+  if (!cleanUserId && cleanPhoneInput.length < 10) {
+    return res.status(400).json({ success: false, error: 'Please login to redeem a gift code.' });
+  }
+  if (!cleanCode || cleanCode.length > 64) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a valid promo or gift code.',
+    });
+  }
+
+  const promoIpGate = enforceIpSecurityGate(req, {
+    action: 'promo_redeem',
+    userId: cleanUserId,
+    phone: cleanPhoneInput,
+  });
+  if (promoIpGate.blocked) {
+    return res.status(promoIpGate.status || 403).json({
+      success: false,
+      code: promoIpGate.code,
+      error: promoIpGate.error,
+    });
+  }
+
+  const lockKey = `${cleanUserId || cleanPhoneInput}:${cleanCode}`;
+  if (promoRedeemLocks.has(lockKey)) {
+    return res.status(429).json({
+      success: false,
+      error: 'Redemption already in progress. Please wait a moment.',
+    });
+  }
+  promoRedeemLocks.add(lockKey);
+
+  try {
+    await waitForBootCloudSync();
+    initPromoCodeRedemptionsTable();
+
+    let user = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhoneInput);
+    if (!user) {
+      const combined = await getCombinedServerUsers();
+      const matched = combined.find(
+        (u) =>
+          (cleanUserId && String(u.id || '').trim() === cleanUserId) ||
+          (cleanPhoneInput.length === 10 && String(u.phone || '').replace(/\D/g, '').slice(-10) === cleanPhoneInput)
+      );
+      if (matched) user = upsertUserInSql(matched);
+    }
+
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+    if (user.status === 'frozen' || user.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: 'Your account is frozen or suspended. Please contact support.',
+      });
+    }
+
+    const userPhone = String(user.phone || cleanPhoneInput || '').replace(/\D/g, '').slice(-10);
+    const todayIST = getTodayISTDateStr();
+
+    // 1. STRICT SINGLE-USE PER GIFT CARD PER USER (1 gift card ko 1 user sirf 1 hi baar use kar sakta hai)
+    const existingCodes = Array.isArray(user.redeemedCodes)
+      ? user.redeemedCodes.map((c: any) => String(c || '').trim().toUpperCase())
+      : [];
+    if (
+      existingCodes.includes(cleanCode) ||
+      hasUserAlreadyRedeemedPromoCode(user.id, userPhone, cleanCode)
+    ) {
+      return res.status(400).json({
+        success: false,
+        code: 'CODE_ALREADY_REDEEMED',
+        error: `You have already redeemed gift card "${cleanCode}". Each gift card can only be redeemed once per user.`,
+      });
+    }
+
+    // 2. Check promo existence, tombstone, midnight IST auto-expiry, active status, and max uses
+    if (adminDeletedPromoKeys.has(cleanCode)) {
+      return res.status(400).json({
+        success: false,
+        error: `Gift code "${cleanCode}" has been deleted by administrator.`,
+      });
+    }
+
+    const promos = sweepAndExpireAllPromoCodes();
+    const promoIdx = promos.findIndex((p) => String(p.code || '').trim().toUpperCase() === cleanCode);
+    if (promoIdx < 0) {
+      return res.status(404).json({
+        success: false,
+        error: `Invalid or expired gift code "${cleanCode}". Please verify code.`,
+      });
+    }
+    const matchedPromo = promos[promoIdx];
+    const expCheck = normalizeAndExpirePromo(matchedPromo);
+    if (expCheck.promo.isExpired) {
+      promos[promoIdx] = expCheck.promo;
+      saveServerPromoCodes(promos);
+      upsertDbPromoCode(expCheck.promo).catch(() => {});
+      return res.status(400).json({
+        success: false,
+        code: 'PROMO_EXPIRED',
+        error: `Gift code "${cleanCode}" has expired. All gift codes expire automatically at 11:59 PM IST on the same day even if redemption slots remain.`,
+      });
+    }
+    if (matchedPromo.isActive === false) {
+      return res.status(400).json({
+        success: false,
+        error: `Gift code "${cleanCode}" is currently paused or inactive.`,
+      });
+    }
+    const maxUses = Number(matchedPromo.maxUses) || 0;
+    const usedCount = Number(matchedPromo.usedCount) || 0;
+    if (maxUses > 0 && usedCount >= maxUses) {
+      return res.status(400).json({
+        success: false,
+        error: `Gift code "${cleanCode}" has reached maximum usage limit!`,
+      });
+    }
+
+    const giftValue = Number(Number(matchedPromo.amount || 0).toFixed(2));
+    if (!Number.isFinite(giftValue) || giftValue <= 0) {
+      return res.status(400).json({ success: false, error: 'This gift code has zero value.' });
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const db = getSqliteDb();
+
+    // 3. Atomic SQLite Transaction: Enforce UNIQUE(user_id, promo_code) + Credit Withdrawal Balance
+    let updatedUser: any = null;
+    let giftTx: any = null;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const existingCodeRow = db
+        .prepare(
+          "SELECT id FROM promo_code_redemptions WHERE (user_id = ? OR (? != '' AND user_phone = ?)) AND promo_code = ? LIMIT 1"
+        )
+        .get(user.id, userPhone, userPhone, cleanCode) as any;
+      if (existingCodeRow) {
+        db.exec('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          code: 'CODE_ALREADY_REDEEMED',
+          error: `You have already redeemed gift card "${cleanCode}". Each gift card can only be redeemed once per user.`,
+        });
+      }
+
+      db.prepare(
+        `INSERT INTO promo_code_redemptions (user_id, user_phone, promo_code, redeem_date_ist, amount, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(user.id, userPhone, cleanCode, todayIST, giftValue, nowMs);
+
+      const freshSqlUser = getUserByIdOrPhoneFromSql(user.id) || user;
+      const nextWithdrawal = Number(((Number(freshSqlUser.withdrawalBalance) || 0) + giftValue).toFixed(2));
+      const updatedRedeemed = Array.from(new Set([...(freshSqlUser.redeemedCodes || []), cleanCode]));
+      const nextZeroWallets = Array.isArray(freshSqlUser.explicitZeroWallets)
+        ? freshSqlUser.explicitZeroWallets.filter((k: string) => k !== 'withdrawalBalance')
+        : [];
+
+      updatedUser = upsertUserInSql({
+        ...freshSqlUser,
+        withdrawalBalance: nextWithdrawal,
+        redeemedCodes: updatedRedeemed,
+        explicitZeroWallets: nextZeroWallets,
+        isExplicitZeroReset: false,
+        balanceUpdatedAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      const totalBalanceAfter = Number(
+        ((Number(updatedUser.rechargeBalance) || 0) + (Number(updatedUser.withdrawalBalance) || 0)).toFixed(2)
+      );
+      giftTx = {
+        id: `tx-${nowMs}`,
+        userId: updatedUser.id,
+        type: 'bonus',
+        amount: giftValue,
+        title: `Redeemed Gift Card: ${cleanCode}`,
+        timestamp: formatISTTimestamp(nowMs),
+        createdAt: nowMs,
+        status: 'completed',
+        referenceNo: `GIFT${nowMs}`,
+        balanceAfter: totalBalanceAfter,
+        rechargeBalanceAfter: Number(updatedUser.rechargeBalance) || 0,
+        withdrawalBalanceAfter: Number(updatedUser.withdrawalBalance) || 0,
+      };
+      upsertTransactionInSql(giftTx);
+
+      db.exec('COMMIT');
+    } catch (txErr: any) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      if (String(txErr?.message || '').includes('UNIQUE constraint failed')) {
+        return res.status(400).json({
+          success: false,
+          code: 'CODE_ALREADY_REDEEMED',
+          error: `You have already redeemed gift card "${cleanCode}". Each gift card can only be redeemed once per user.`,
+        });
+      }
+      throw txErr;
+    }
+
+    // 4. Mark runtime mutated & persist promo usage count + transaction backup + Cloud SQL async
+    markUserRuntimeMutated(updatedUser.id, updatedUser.phone);
+
+    const updatedPromo = {
+      ...matchedPromo,
+      usedCount: usedCount + 1,
+    };
+    promos[promoIdx] = updatedPromo;
+    saveServerPromoCodes(promos);
+
+    try {
+      const allTxs = loadServerTransactions();
+      if (!allTxs.some((t) => t.id === giftTx.id)) {
+        allTxs.unshift(giftTx);
+        saveServerTransactions(allTxs);
+      }
+    } catch {}
+
+    upsertDbPromoCode(updatedPromo).catch(() => {});
+    upsertUser(updatedUser).catch(() => {});
+    createTransaction(giftTx).catch(() => {});
+
+    try {
+      const devMeta = extractClientDeviceMeta(req);
+      const ipInfo = extractHardenedClientIp(req);
+      recordSecurityEventInSql({
+        userId: updatedUser.id,
+        userPhone: updatedUser.phone,
+        userNickname: updatedUser.nickname,
+        eventType: 'promo_redeem',
+        ipAddress: ipInfo.ip,
+        ipSubnet: ipInfo.subnet,
+        isProxySuspected: ipInfo.isProxySuspected,
+        ipSource: ipInfo.source,
+        deviceId: devMeta.deviceId,
+        deviceFingerprint: devMeta.deviceFingerprint,
+        userAgent: devMeta.userAgent,
+        meta: { code: cleanCode, amount: giftValue, todayIST },
+      });
+    } catch {}
+
+    const kycSummary = getKycStatusSummaryForUser(updatedUser.id, updatedUser.phone);
+    return res.json({
+      success: true,
+      amount: giftValue,
+      code: cleanCode,
+      todayIST,
+      message: `Gift code "${cleanCode}" redeemed! $${giftValue.toFixed(2)} added to Withdrawal Balance!`,
+      user: {
+        ...updatedUser,
+        kycStatus: kycSummary.kycStatus,
+        kycRejectionReason: kycSummary.kycRejectionReason,
+      },
+      transaction: giftTx,
+      promoCode: updatedPromo,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to redeem gift code.' });
+  } finally {
+    promoRedeemLocks.delete(lockKey);
+  }
+});
+
+// Admin: Reset a user's single-code redemption record if needed (protected by Admin PIN)
+app.delete('/api/admin/promos/daily-limit/:userId', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initPromoCodeRedemptionsTable();
+    const db = getSqliteDb();
+    const targetId = String(req.params?.userId || '').trim();
+    const promoCode = String(req.query?.code || '').trim().toUpperCase();
+    const todayIST = getTodayISTDateStr();
+    if (promoCode) {
+      db.prepare('DELETE FROM promo_code_redemptions WHERE user_id = ? AND promo_code = ?').run(
+        targetId,
+        promoCode
+      );
+    }
+    return res.json({ success: true, todayIST });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to reset code redemption.' });
   }
 });
 
@@ -5697,14 +6585,316 @@ app.delete('/api/products/:id', async (req, res) => {
 });
 
 // ==========================================
-// API Routes: Notices (Cloud SQL)
+// API Routes: Official Notices (SQLite + Cloud SQL) & Photo/Video Media Upload
 // ==========================================
+const NOTICE_MEDIA_DIR = path.resolve(process.cwd(), 'src/data/notice_media');
+try {
+  fs.mkdirSync(NOTICE_MEDIA_DIR, { recursive: true });
+} catch {}
+
+app.post('/api/notices/upload', async (req, res) => {
+  try {
+    const rawMime = String(req.body?.mimeType || '').trim().toLowerCase();
+    const rawData = String(req.body?.dataBase64 || '').trim();
+    const rawFileName = String(req.body?.fileName || 'notice-media').trim();
+
+    if (!rawData) {
+      return res.status(400).json({ success: false, error: 'File data is required.' });
+    }
+
+    let resolvedMime = rawMime;
+    let base64Body = rawData;
+    const dataUrlMatch = rawData.match(/^data:([^;]+);base64,(.+)$/s);
+    if (dataUrlMatch) {
+      if (!resolvedMime) resolvedMime = dataUrlMatch[1].trim().toLowerCase();
+      base64Body = dataUrlMatch[2];
+    }
+
+    const mediaRule = SUPPORT_ALLOWED_MEDIA[resolvedMime];
+    if (!mediaRule) {
+      return res.status(400).json({
+        success: false,
+        error: 'Only JPG, PNG, WEBP, GIF photos or MP4, WEBM, MOV videos are supported.',
+      });
+    }
+
+    const buf = Buffer.from(base64Body, 'base64');
+    if (!buf.length) {
+      return res.status(400).json({ success: false, error: 'Uploaded file is empty.' });
+    }
+    if (buf.length > mediaRule.maxBytes) {
+      const maxMb = Math.round(mediaRule.maxBytes / (1024 * 1024));
+      return res.status(413).json({
+        success: false,
+        error: `${mediaRule.type === 'video' ? 'Video' : 'Photo'} is too large. Maximum allowed size is ${maxMb}MB.`,
+      });
+    }
+
+    if (!verifySupportMediaMagicBytes(buf, resolvedMime)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or corrupted image/video file format.',
+      });
+    }
+
+    fs.mkdirSync(NOTICE_MEDIA_DIR, { recursive: true });
+    const randomId = crypto.randomBytes(12).toString('hex');
+    const storedName = `notice_${mediaRule.type}_${Date.now()}_${randomId}${mediaRule.ext}`;
+    const targetPath = path.resolve(NOTICE_MEDIA_DIR, storedName);
+    if (!targetPath.startsWith(NOTICE_MEDIA_DIR + path.sep)) {
+      return res.status(400).json({ success: false, error: 'Invalid target storage path.' });
+    }
+
+    fs.writeFileSync(targetPath, buf);
+
+    const safeDisplayName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || storedName;
+    const attachment = {
+      id: `natt-${randomId.slice(0, 12)}`,
+      type: mediaRule.type,
+      url: `/api/notices/media/${storedName}`,
+      mimeType: resolvedMime,
+      fileName: safeDisplayName,
+      sizeBytes: buf.length,
+    };
+
+    return res.json({ success: true, attachment });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to upload notice media.' });
+  }
+});
+
+app.get('/api/notices/media/:filename', (req, res) => {
+  try {
+    const filename = String(req.params?.filename || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,120}\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(filename)) {
+      return res.status(400).json({ success: false, error: 'Invalid media filename.' });
+    }
+    const resolved = path.resolve(NOTICE_MEDIA_DIR, filename);
+    if (!resolved.startsWith(NOTICE_MEDIA_DIR + path.sep)) {
+      return res.status(403).json({ success: false, error: 'Forbidden path.' });
+    }
+    if (!fs.existsSync(resolved)) {
+      return res.status(404).json({ success: false, error: 'Media file not found.' });
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    const contentType = SUPPORT_EXT_TO_MIME[ext] || 'application/octet-stream';
+    const stat = fs.statSync(resolved);
+    const totalSize = stat.size;
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && contentType.startsWith('video/')) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+        if (start >= totalSize || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+          return res.end();
+        }
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        res.setHeader('Content-Type', contentType);
+        return fs.createReadStream(resolved, { start, end }).pipe(res);
+      }
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(totalSize));
+    return fs.createReadStream(resolved).pipe(res);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read notice media.' });
+  }
+});
+
 app.get('/api/notices', async (_req, res) => {
   try {
+    initSqliteNoticesTable();
+    const sqlNotices = getAllNoticesFromSql();
     const dbNotices = await getAllDbNotices();
-    return res.json({ success: true, notices: dbNotices });
+
+    const mergedMap = new Map<string, any>();
+    for (const n of dbNotices) {
+      if (n && n.id) mergedMap.set(String(n.id), n);
+    }
+    for (const n of sqlNotices) {
+      if (n && n.id) {
+        const prev = mergedMap.get(String(n.id));
+        mergedMap.set(String(n.id), {
+          ...prev,
+          ...n,
+          attachments: n.attachments && n.attachments.length > 0 ? n.attachments : prev?.attachments || [],
+        });
+      }
+    }
+
+    const sorted = Array.from(mergedMap.values()).sort((a, b) => {
+      const tsA = Date.parse(String(a.createdAt || a.date || '')) || 0;
+      const tsB = Date.parse(String(b.createdAt || b.date || '')) || 0;
+      return tsB - tsA;
+    });
+
+    return res.json({ success: true, notices: sorted, serverTime: new Date().toISOString() });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// API Routes: Background Web Push Subscriptions (Works Even When Website Is Closed)
+// ==========================================
+let vapidConfigured = false;
+function ensureWebPushConfigured(): { publicKey: string } {
+  const keys = getOrCreateVapidKeys();
+  if (!vapidConfigured) {
+    webpush.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
+    vapidConfigured = true;
+  }
+  return { publicKey: keys.publicKey };
+}
+
+async function broadcastNoticeWebPush(notice: {
+  id: string;
+  title: string;
+  content: string;
+  tag?: string;
+  attachments?: Array<{ type: 'image' | 'video'; url: string }>;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video';
+}): Promise<{ attempted: number; delivered: number; removed: number }> {
+  try {
+    ensureWebPushConfigured();
+    const subs = getAllPushSubscriptions();
+    if (!subs.length) return { attempted: 0, delivered: 0, removed: 0 };
+
+    const attachments = Array.isArray(notice.attachments) ? notice.attachments : [];
+    const firstImage =
+      attachments.find((a) => a.type === 'image')?.url ||
+      (notice.mediaType === 'image' ? notice.mediaUrl : undefined);
+    const hasVideo =
+      notice.mediaType === 'video' || attachments.some((a) => a.type === 'video');
+    const hasImage = Boolean(firstImage);
+
+    const mediaFallback =
+      hasVideo && hasImage
+        ? 'Photo & Video attached'
+        : hasVideo
+        ? 'Video attached'
+        : hasImage
+        ? 'Photo attached'
+        : 'New official announcement from Admin.';
+
+    const bodyText =
+      notice.content && notice.content.trim()
+        ? notice.content.trim().slice(0, 200)
+        : mediaFallback;
+
+    const payload = JSON.stringify({
+      type: 'OFFICIAL_NOTICE',
+      noticeId: notice.id,
+      title: `Nexa AI New Notification — ${notice.title}`,
+      noticeTitle: notice.title,
+      body: bodyText,
+      tag: notice.tag || 'Official',
+      ...(firstImage ? { image: firstImage } : {}),
+      url: `/?tab=notice&noticeId=${encodeURIComponent(notice.id)}`,
+      timestamp: Date.now(),
+    });
+
+    let delivered = 0;
+    let removed = 0;
+
+    await Promise.allSettled(
+      subs.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: { p256dh: sub.p256dh, auth: sub.auth },
+            },
+            payload,
+            { TTL: 86400, urgency: 'high' }
+          );
+          delivered++;
+        } catch (err: any) {
+          const status = Number(err?.statusCode || 0);
+          if (status === 404 || status === 410) {
+            removePushSubscription(sub.endpoint);
+            removed++;
+          }
+        }
+      })
+    );
+
+    return { attempted: subs.length, delivered, removed };
+  } catch (err) {
+    console.warn('[WebPush] Broadcast error:', err);
+    return { attempted: 0, delivered: 0, removed: 0 };
+  }
+}
+
+app.get('/api/push/public-key', (_req, res) => {
+  try {
+    const { publicKey } = ensureWebPushConfigured();
+    return res.json({
+      success: true,
+      publicKey,
+      subscribedDevices: getPushSubscriptionCount(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load push key.' });
+  }
+});
+
+app.post('/api/push/subscribe', (req, res) => {
+  try {
+    const sub = req.body?.subscription || req.body;
+    const endpoint = String(sub?.endpoint || '').trim();
+    const p256dh = String(sub?.keys?.p256dh || '').trim();
+    const auth = String(sub?.keys?.auth || '').trim();
+
+    if (!endpoint || !/^https:\/\//i.test(endpoint) || endpoint.length > 2048) {
+      return res.status(400).json({ success: false, error: 'Valid HTTPS push subscription endpoint is required.' });
+    }
+    if (!p256dh || !auth) {
+      return res.status(400).json({ success: false, error: 'Valid push encryption keys are required.' });
+    }
+
+    ensureWebPushConfigured();
+    upsertPushSubscription({
+      endpoint,
+      p256dh,
+      auth,
+      userId: String(req.body?.userId || ''),
+      userPhone: String(req.body?.userPhone || ''),
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+
+    return res.json({
+      success: true,
+      subscribed: true,
+      subscribedDevices: getPushSubscriptionCount(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to save push subscription.' });
+  }
+});
+
+app.post('/api/push/unsubscribe', (req, res) => {
+  try {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (endpoint) {
+      removePushSubscription(endpoint);
+    }
+    return res.json({ success: true, subscribed: false });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to unsubscribe.' });
   }
 });
 
@@ -5714,8 +6904,25 @@ app.post('/api/notices', async (req, res) => {
     if (!notice || !notice.id) {
       return res.status(400).json({ success: false, error: 'Notice data with ID is required' });
     }
-    const saved = await upsertDbNotice(notice);
-    return res.json({ success: true, notice: saved });
+    const authoritativeNowIso = new Date().toISOString();
+    const enriched = {
+      ...notice,
+      createdAt: notice.createdAt || authoritativeNowIso,
+      date: notice.createdAt || authoritativeNowIso,
+    };
+
+    const sqlSaved = upsertNoticeInSql(enriched);
+    await upsertDbNotice(sqlSaved).catch(() => null);
+
+    // Send real background Web Push Notification to all subscribed devices (even when website is closed)
+    const pushStats = await broadcastNoticeWebPush(sqlSaved);
+
+    return res.json({
+      success: true,
+      notice: sqlSaved,
+      serverTime: authoritativeNowIso,
+      pushStats,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -5724,9 +6931,29 @@ app.post('/api/notices', async (req, res) => {
 app.delete('/api/notices/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    await deleteDbNotice(id);
-    console.log(`[Admin Delete] Notice ${id} permanently deleted from Cloud SQL.`);
-    return res.json({ success: true, message: `Notice ${id} deleted from Cloud SQL` });
+    const existing = getNoticeByIdFromSql(id);
+    deleteNoticeFromSql(id);
+    await deleteDbNotice(id).catch(() => false);
+
+    // Clean up local uploaded media files associated with this deleted notice
+    if (existing && Array.isArray(existing.attachments)) {
+      for (const att of existing.attachments) {
+        if (att?.url && att.url.startsWith('/api/notices/media/')) {
+          const fname = att.url.replace('/api/notices/media/', '');
+          if (/^[a-zA-Z0-9_-]{8,120}\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(fname)) {
+            const fullPath = path.resolve(NOTICE_MEDIA_DIR, fname);
+            if (fullPath.startsWith(NOTICE_MEDIA_DIR + path.sep) && fs.existsSync(fullPath)) {
+              try {
+                fs.unlinkSync(fullPath);
+              } catch {}
+            }
+          }
+        }
+      }
+    }
+
+    console.log(`[Admin Delete] Notice ${id} permanently deleted.`);
+    return res.json({ success: true, message: `Notice ${id} deleted` });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -7578,6 +8805,7 @@ async function settleVerifiedJaduPeOrder(
   credited: boolean;
   pendingAdminApproval: boolean;
   order: any;
+  shopOrder?: any;
   user?: any;
   transaction?: any;
   error?: string;
@@ -7653,17 +8881,35 @@ async function settleVerifiedJaduPeOrder(
     const settledNowMs = Date.now();
     const settledNowIso = new Date(settledNowMs).toISOString();
     const txId = existingOrder.txId || `tx-jp-${settledNowMs}-${crypto.randomBytes(3).toString('hex')}`;
-    const shouldAutoCredit = existingOrder.autoCredit !== false;
+    const linkedShopOrder =
+      cleanOrderId.startsWith('JPSHOP') || Boolean(getShopOrderByJaduPeOrderIdFromSql(cleanOrderId))
+        ? getShopOrderByJaduPeOrderIdFromSql(cleanOrderId)
+        : null;
+    const isShopOrderPayment = Boolean(linkedShopOrder || cleanOrderId.startsWith('JPSHOP'));
+    const shouldAutoCredit = !isShopOrderPayment && existingOrder.autoCredit !== false;
 
     const claim = claimJaduPeOrderSettlementAtomicInSql(cleanOrderId, {
       gatewayPaymentId: verification.gatewayPaymentId,
       utrNumber: verification.utrNumber,
       txId,
-      creditWallet: shouldAutoCredit,
+      creditWallet: isShopOrderPayment ? true : shouldAutoCredit,
       rawResponse: verification.rawResponse,
     });
 
     if (!claim.newlySettled || !claim.order) {
+      if (isShopOrderPayment) {
+        const syncedShop = markShopOrderPaidByJaduPeAtomicInSql(cleanOrderId, {
+          utrNumber: verification.utrNumber,
+        });
+        return {
+          settled: true,
+          alreadyProcessed: !syncedShop.newlyPaid,
+          credited: false,
+          pendingAdminApproval: false,
+          order: claim.order || existingOrder,
+          shopOrder: syncedShop.order || linkedShopOrder || undefined,
+        };
+      }
       const latestUser = getUserByIdOrPhoneFromSql(existingOrder.userId);
       return {
         settled: true,
@@ -7680,6 +8926,46 @@ async function settleVerifiedJaduPeOrder(
     const numAmountUsd = Number(order.amountUsd) || 0;
     const amountInr = Number(order.amountInr) || Math.round(numAmountUsd * 100);
     const refUtr = String(verification.utrNumber || verification.gatewayPaymentId || order.orderId).trim();
+
+    if (isShopOrderPayment) {
+      const paidShop = markShopOrderPaidByJaduPeAtomicInSql(cleanOrderId, { utrNumber: refUtr });
+      const shopOrd = paidShop.order || linkedShopOrder;
+      const shopTx: any = {
+        id: txId,
+        userId: targetUserId,
+        type: 'withdraw',
+        amount: numAmountUsd,
+        amountInr,
+        title: shopOrd
+          ? `Shop Order #${shopOrd.id}: ${shopOrd.productName} x${shopOrd.quantity} (JaduPe)`
+          : `Shop Purchase via JaduPe (₹${amountInr.toLocaleString()})`,
+        timestamp: formatISTTimestamp(settledNowMs),
+        createdAt: settledNowMs,
+        status: 'completed',
+        referenceNo: shopOrd?.id || order.orderId,
+        utrNumber: refUtr,
+        paymentMethod: 'JaduPe Instant UPI',
+        updatedAt: settledNowIso,
+      };
+      try {
+        upsertTransactionInSql(shopTx);
+      } catch {}
+      try {
+        const txs = loadServerTransactions();
+        const filtered = txs.filter((t) => String(t?.id || '') !== txId);
+        filtered.unshift(shopTx);
+        saveServerTransactions(filtered);
+      } catch {}
+      return {
+        settled: true,
+        alreadyProcessed: false,
+        credited: false,
+        pendingAdminApproval: false,
+        order,
+        shopOrder: shopOrd || undefined,
+        transaction: shopTx,
+      };
+    }
 
     let updatedUser: any = null;
     if (shouldAutoCredit && targetUserId && numAmountUsd > 0) {
@@ -7897,6 +9183,18 @@ app.get('/api/jadupe/config', async (req, res) => {
 // 2. Create Live JaduPe Payment Order (Server-to-Server Proxy)
 app.post('/api/jadupe/create-order', async (req, res) => {
   try {
+    const jaduIpGate = enforceIpSecurityGate(req, {
+      action: 'recharge',
+      userId: String(req.body?.userId || '').trim(),
+    });
+    if (jaduIpGate.blocked) {
+      return res.status(jaduIpGate.status || 403).json({
+        success: false,
+        code: jaduIpGate.code,
+        error: jaduIpGate.error,
+      });
+    }
+
     const settings = await getEffectivePlatformSettingsServer();
     if (settings?.isRechargeEnabled === false) {
       return res.status(403).json({
@@ -8358,6 +9656,7 @@ app.post('/api/jadupe/reconcile-user', async (req, res) => {
     let totalCreditedUsd = 0;
     let latestSafeUser: any = undefined;
     const settledTransactions: any[] = [];
+    const settledShopOrders: any[] = [];
 
     for (const ord of pendingOrders) {
       const lookupId = ord.gatewayPaymentId || ord.orderId;
@@ -8373,6 +9672,9 @@ app.post('/api/jadupe/reconcile-user', async (req, res) => {
           if (settlement.credited && !settlement.alreadyProcessed) {
             creditedCount += 1;
             totalCreditedUsd += Number(ord.amountUsd) || 0;
+          }
+          if (settlement.shopOrder && !settlement.alreadyProcessed) {
+            settledShopOrders.push(settlement.shopOrder);
           }
           if (settlement.transaction) {
             settledTransactions.push(settlement.transaction);
@@ -8420,6 +9722,7 @@ app.post('/api/jadupe/reconcile-user', async (req, res) => {
       totalCreditedUsd: Number(totalCreditedUsd.toFixed(2)),
       user: latestSafeUser,
       transactions: settledTransactions,
+      settledShopOrders,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Reconciliation failed' });
@@ -8470,6 +9773,1398 @@ setInterval(async () => {
     jadupeBgReconciling = false;
   }
 }, 20000);
+
+// ============================================================================
+// NEXA SHOP FEATURE API ROUTES (Admin Products + User Orders: COD / Nexa AI Balance / JaduPe)
+// ============================================================================
+initSqliteShopTables();
+
+function sanitizeShopImageUrl(raw: unknown): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (str.startsWith('/') && !str.startsWith('//')) return str.slice(0, 500);
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(str) && str.length <= 2_500_000) {
+    return str;
+  }
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().slice(0, 1200);
+    }
+  } catch {}
+  return '';
+}
+
+function sanitizeShopImagesArray(rawImages: unknown, fallbackSingle?: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushValid = (item: unknown) => {
+    if (out.length >= 8) return;
+    const clean = sanitizeShopImageUrl(item);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  if (Array.isArray(rawImages)) {
+    for (const item of rawImages) pushValid(item);
+  }
+  if (fallbackSingle !== undefined) {
+    pushValid(fallbackSingle);
+  }
+  return out;
+}
+
+async function isValidAdminShopPin(req: express.Request): Promise<boolean> {
+  const settings = await getEffectivePlatformSettingsServer();
+  const expectedPin = String(settings?.adminPin || '8888').trim();
+  const providedPin = String(req.headers['x-admin-pin'] || req.body?.adminPin || '').trim();
+  if (!expectedPin || !providedPin) return false;
+  const a = Buffer.from(providedPin, 'utf8');
+  const b = Buffer.from(expectedPin, 'utf8');
+  if (a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+// 1. List Shop Products (Public active list; Admin can pass includeInactive=1 with x-admin-pin)
+app.get('/api/shop/products', async (req, res) => {
+  try {
+    const wantInactive = String(req.query?.includeInactive || '') === '1';
+    const allowInactive = wantInactive && (await isValidAdminShopPin(req));
+    const products = listShopProductsFromSql({ includeInactive: allowInactive });
+    return res.json({ success: true, products });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load shop products' });
+  }
+});
+
+// 2. Admin: Create Shop Product
+app.post('/api/admin/shop/products', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    const name = String(req.body?.name || '').trim();
+    const priceInr = Number(req.body?.priceInr || 0);
+    if (!name || name.length < 2) {
+      return res.status(400).json({ success: false, error: 'Product name is required.' });
+    }
+    if (!Number.isFinite(priceInr) || priceInr < 1) {
+      return res.status(400).json({ success: false, error: 'Valid price in INR (min ₹1) is required.' });
+    }
+
+    const mrpInrRaw = Number(req.body?.mrpInr || 0);
+    const mrpInr = Number.isFinite(mrpInrRaw) && mrpInrRaw > priceInr ? mrpInrRaw : 0;
+    const stock = Math.max(0, Math.floor(Number(req.body?.stock ?? 100)));
+    const images = sanitizeShopImagesArray(req.body?.images, req.body?.imageUrl);
+    const imageUrl = images[0] || '';
+    const id = `shp-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
+    const product = createShopProductInSql({
+      id,
+      name,
+      description: String(req.body?.description || ''),
+      category: String(req.body?.category || 'General'),
+      priceInr,
+      mrpInr,
+      imageUrl,
+      images,
+      stock,
+      isActive: req.body?.isActive !== false,
+      codEnabled: req.body?.codEnabled !== false,
+      badge: String(req.body?.badge || ''),
+    });
+
+    return res.status(201).json({ success: true, product });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to add shop product' });
+  }
+});
+
+// 3. Admin: Update Shop Product
+app.put('/api/admin/shop/products/:id', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    const id = String(req.params?.id || '').trim();
+    const patch: any = {};
+    if (req.body?.name !== undefined) {
+      const cleanName = String(req.body.name || '').trim();
+      if (!cleanName) return res.status(400).json({ success: false, error: 'Product name cannot be empty.' });
+      patch.name = cleanName;
+    }
+    if (req.body?.description !== undefined) patch.description = String(req.body.description || '');
+    if (req.body?.category !== undefined) patch.category = String(req.body.category || 'General');
+    if (req.body?.priceInr !== undefined) {
+      const p = Number(req.body.priceInr);
+      if (!Number.isFinite(p) || p < 1) {
+        return res.status(400).json({ success: false, error: 'Price must be at least ₹1.' });
+      }
+      patch.priceInr = p;
+    }
+    if (req.body?.mrpInr !== undefined) patch.mrpInr = Math.max(0, Number(req.body.mrpInr) || 0);
+    if (req.body?.stock !== undefined) patch.stock = Math.max(0, Math.floor(Number(req.body.stock) || 0));
+    if (req.body?.images !== undefined) {
+      const sanitizedImgs = sanitizeShopImagesArray(req.body.images);
+      patch.images = sanitizedImgs;
+      patch.imageUrl = sanitizedImgs[0] || '';
+    } else if (req.body?.imageUrl !== undefined) {
+      patch.imageUrl = sanitizeShopImageUrl(req.body.imageUrl);
+    }
+    if (req.body?.isActive !== undefined) patch.isActive = Boolean(req.body.isActive);
+    if (req.body?.codEnabled !== undefined) patch.codEnabled = Boolean(req.body.codEnabled);
+    if (req.body?.badge !== undefined) patch.badge = String(req.body.badge || '');
+
+    const updated = updateShopProductInSql(id, patch);
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Shop product not found.' });
+    }
+    return res.json({ success: true, product: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update shop product' });
+  }
+});
+
+// 4. Admin: Delete Shop Product
+app.delete('/api/admin/shop/products/:id', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    const id = String(req.params?.id || '').trim();
+    const deleted = deleteShopProductFromSql(id);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Shop product not found.' });
+    }
+    return res.json({ success: true, deletedId: id });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete shop product' });
+  }
+});
+
+// 5. User: List Own Shop Orders
+app.get('/api/shop/orders', async (req, res) => {
+  try {
+    const userId = String(req.query?.userId || '').trim();
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'userId is required.' });
+    }
+    const orders = listShopOrdersForUserFromSql(userId, 50);
+    return res.json({ success: true, orders });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load shop orders' });
+  }
+});
+
+// 6. User: Place Shop Order (Single Item or Multi-Item Cart — COD, Nexa AI Balance, or JaduPe)
+app.post('/api/shop/orders', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const singleProductId = String(req.body?.productId || '').trim();
+    const singleQuantity = Math.max(1, Math.min(20, Math.floor(Number(req.body?.quantity || 1))));
+    const rawItemsBody = Array.isArray(req.body?.items) ? req.body.items : [];
+    const requestedItems: Array<{ productId: string; quantity: number }> =
+      rawItemsBody.length > 0
+        ? rawItemsBody
+            .map((it: any) => ({
+              productId: String(it?.productId || '').trim(),
+              quantity: Math.max(1, Math.min(20, Math.floor(Number(it?.quantity || 1)))),
+            }))
+            .filter((it: { productId: string; quantity: number }) => Boolean(it.productId))
+        : singleProductId
+        ? [{ productId: singleProductId, quantity: singleQuantity }]
+        : [];
+
+    const rawMethod = String(req.body?.paymentMethod || 'COD').toUpperCase().trim();
+    const paymentMethod =
+      rawMethod === 'NEXA_BALANCE' || rawMethod === 'JADUPE' || rawMethod === 'COD'
+        ? rawMethod
+        : null;
+    const preferredWalletRaw = String(req.body?.preferredWallet || 'auto').trim();
+    const preferredWallet: 'auto' | 'rechargeBalance' | 'withdrawalBalance' =
+      preferredWalletRaw === 'rechargeBalance' || preferredWalletRaw === 'withdrawalBalance'
+        ? preferredWalletRaw
+        : 'auto';
+
+    const shippingName = String(req.body?.shippingName || '').trim();
+    const shippingPhone = String(req.body?.shippingPhone || '').replace(/\D/g, '').slice(-10);
+    const shippingAddress = String(req.body?.shippingAddress || '').trim();
+    const shippingCity = String(req.body?.shippingCity || '').trim();
+    const shippingPincode = String(req.body?.shippingPincode || '').replace(/\D/g, '').slice(0, 6);
+
+    if (!userId || requestedItems.length === 0 || !paymentMethod) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid userId, product(s), and paymentMethod (COD, NEXA_BALANCE, JADUPE) are required.',
+      });
+    }
+    if (!shippingName || shippingName.length < 2) {
+      return res.status(400).json({ success: false, error: 'Please enter receiver full name.' });
+    }
+    if (shippingPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid 10-digit mobile number.' });
+    }
+    if (!shippingAddress || shippingAddress.length < 5) {
+      return res.status(400).json({ success: false, error: 'Please enter complete delivery address.' });
+    }
+
+    const userRecord = getUserByIdOrPhoneFromSql(userId);
+    if (!userRecord) {
+      return res.status(404).json({ success: false, error: 'User account not found. Please re-login.' });
+    }
+
+    // Pre-validate items and calculate authoritative cart totals before gateway call
+    const mergedMap = new Map<string, number>();
+    for (const item of requestedItems) {
+      mergedMap.set(item.productId, Math.min(20, (mergedMap.get(item.productId) || 0) + item.quantity));
+    }
+    let preTotalInr = 0;
+    let firstProductName = 'Shop Order';
+    let itemCount = 0;
+    for (const [pid, qty] of mergedMap.entries()) {
+      const prod = getShopProductByIdFromSql(pid);
+      if (!prod || !prod.isActive) {
+        return res.status(404).json({ success: false, error: 'One or more products are unavailable.' });
+      }
+      if (prod.stock < qty) {
+        return res.status(400).json({
+          success: false,
+          error:
+            prod.stock <= 0
+              ? `"${prod.name}" is currently out of stock.`
+              : `Only ${prod.stock} unit(s) of "${prod.name}" available in stock.`,
+        });
+      }
+      if (itemCount === 0) firstProductName = prod.name;
+      itemCount += 1;
+      preTotalInr = Number((preTotalInr + prod.priceInr * qty).toFixed(2));
+    }
+
+    const totalInr = preTotalInr;
+    const totalUsd = Number((totalInr / 100).toFixed(2));
+    const shopOrderId = `SHP${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+    if (paymentMethod === 'JADUPE') {
+      const settings = await getEffectivePlatformSettingsServer();
+      const jadupeOverrides = extractJaduPeOverrides(settings);
+      if (settings.isJaduPeEnabled === false) {
+        return res.status(503).json({
+          success: false,
+          error: 'JaduPe gateway is currently disabled. Please choose COD or Nexa AI Balance.',
+        });
+      }
+      const envCfg = getJaduPeEnvConfig(jadupeOverrides);
+      if (!envCfg.isConfigured) {
+        return res.status(503).json({
+          success: false,
+          error: 'JaduPe gateway is not configured on the server yet. Please use COD or Nexa AI Balance.',
+        });
+      }
+      if (totalInr < 10) {
+        return res.status(400).json({
+          success: false,
+          error: 'JaduPe minimum transaction amount is ₹10. Use COD or Nexa AI Balance for orders under ₹10.',
+        });
+      }
+
+      const jadupeOrderId = `JPSHOP${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const placed = placeShopOrderAtomicInSql({
+        orderId: shopOrderId,
+        userId: userRecord.id,
+        userPhone: userRecord.phone || shippingPhone,
+        userNickname: userRecord.nickname || shippingName,
+        items: requestedItems,
+        paymentMethod: 'JADUPE',
+        jadupeOrderId,
+        shippingName,
+        shippingPhone,
+        shippingAddress,
+        shippingCity,
+        shippingPincode,
+      });
+      if (!placed.success || !placed.order) {
+        return res.status(400).json({ success: false, error: placed.error || 'Could not create shop order.' });
+      }
+
+      createJaduPeOrderInSql({
+        orderId: jadupeOrderId,
+        userId: userRecord.id,
+        userPhone: userRecord.phone || shippingPhone,
+        userNickname: userRecord.nickname || shippingName,
+        amountUsd: placed.order.totalUsd,
+        amountInr: Math.round(placed.order.totalInr),
+        autoCredit: false,
+      });
+
+      const publicBase = resolvePublicAppBaseUrl(req);
+      const redirectUrl = `${publicBase}/?jadupe_shop_order_id=${encodeURIComponent(jadupeOrderId)}`;
+      const webhookUrl = `${publicBase}/api/jadupe/webhook`;
+      const gatewayResp = await createJaduPeGatewayOrder(
+        {
+          orderId: jadupeOrderId,
+          amountInr: Math.round(placed.order.totalInr),
+          customerName: shippingName || userRecord.nickname || 'Nexa Shop Customer',
+          customerPhone: shippingPhone || userRecord.phone || '9999999999',
+          customerEmail: `${shippingPhone || userRecord.id}@nexatrad.site`,
+          redirectUrl,
+          webhookUrl,
+          remark1: `Nexa Shop #${shopOrderId}`,
+          remark2: (placed.order.productName || firstProductName).slice(0, 40),
+        },
+        jadupeOverrides
+      );
+
+      if (!gatewayResp.success || !gatewayResp.paymentUrl) {
+        updateJaduPeOrderGatewayDataInSql(jadupeOrderId, {
+          status: 'FAILED',
+          rawResponse: gatewayResp.raw || { message: gatewayResp.message },
+        });
+        updateShopOrderStatusInSql(shopOrderId, {
+          paymentStatus: 'FAILED',
+          orderStatus: 'CANCELLED',
+          adminNote: gatewayResp.message || 'JaduPe order creation failed',
+        });
+        return res.status(502).json({
+          success: false,
+          error: gatewayResp.message || 'Could not initiate JaduPe checkout for this order.',
+        });
+      }
+
+      updateJaduPeOrderGatewayDataInSql(jadupeOrderId, {
+        status: 'PENDING',
+        gatewayPaymentId: gatewayResp.gatewayPaymentId,
+        paymentUrl: gatewayResp.paymentUrl,
+        intentUrl: gatewayResp.intentUrl,
+        qrString: gatewayResp.qrString,
+        qrImageUrl: gatewayResp.qrImageUrl,
+        rawResponse: gatewayResp.raw,
+      });
+      attachJaduPeIdToShopOrderInSql(shopOrderId, jadupeOrderId);
+
+      return res.json({
+        success: true,
+        order: placed.order,
+        jadupeOrderId,
+        paymentUrl: gatewayResp.paymentUrl,
+      });
+    }
+
+    // COD or NEXA_BALANCE
+    const placed = placeShopOrderAtomicInSql({
+      orderId: shopOrderId,
+      userId: userRecord.id,
+      userPhone: userRecord.phone || shippingPhone,
+      userNickname: userRecord.nickname || shippingName,
+      items: requestedItems,
+      paymentMethod,
+      preferredWallet,
+      shippingName,
+      shippingPhone,
+      shippingAddress,
+      shippingCity,
+      shippingPincode,
+    });
+
+    if (!placed.success || !placed.order) {
+      return res.status(400).json({ success: false, error: placed.error || 'Could not place order.' });
+    }
+
+    let safeUser: any = undefined;
+    let shopTx: any = undefined;
+
+    if (paymentMethod === 'NEXA_BALANCE' && placed.updatedUser) {
+      const balNow = new Date().toISOString();
+      const updatedUser = placed.updatedUser;
+      markUserRuntimeMutated(updatedUser.id, updatedUser.phone);
+      try {
+        const currentUsers = getCachedUsersBackup();
+        const idx = currentUsers.findIndex(
+          (u) => u.id === updatedUser.id || u.uid === updatedUser.id || u.phone === updatedUser.phone
+        );
+        if (idx >= 0) {
+          currentUsers[idx].rechargeBalance = Number(updatedUser.rechargeBalance || 0);
+          currentUsers[idx].withdrawalBalance = Number(updatedUser.withdrawalBalance || 0);
+          currentUsers[idx].explicitZeroWallets = updatedUser.explicitZeroWallets || [];
+          currentUsers[idx].balanceUpdatedAt = balNow;
+          currentUsers[idx].updatedAt = balNow;
+          saveUsersBackup(currentUsers);
+        }
+        await upsertUser({
+          uid: updatedUser.id,
+          phone: updatedUser.phone,
+          rechargeBalance: Number(updatedUser.rechargeBalance || 0),
+          withdrawalBalance: Number(updatedUser.withdrawalBalance || 0),
+          explicitZeroWallets: updatedUser.explicitZeroWallets || [],
+          isExplicitZeroReset: false,
+          balanceUpdatedAt: balNow,
+          updatedAt: balNow,
+        });
+      } catch {}
+
+      const nowMs = Date.now();
+      const balSnapshot = buildUserBalanceSnapshot(updatedUser);
+      shopTx = {
+        id: `tx-shop-${nowMs}-${crypto.randomBytes(2).toString('hex')}`,
+        userId: updatedUser.id,
+        type: 'withdraw',
+        amount: placed.order.totalUsd,
+        amountInr: placed.order.totalInr,
+        title: `Shop Order #${placed.order.id}: ${placed.order.productName} (${placed.order.quantity} item${placed.order.quantity > 1 ? 's' : ''}) — Nexa AI Balance`,
+        timestamp: formatISTTimestamp(nowMs),
+        createdAt: nowMs,
+        status: 'completed',
+        referenceNo: placed.order.id,
+        paymentMethod: 'Nexa AI Balance',
+        ...balSnapshot,
+        updatedAt: balNow,
+      };
+      try {
+        upsertTransactionInSql(shopTx);
+        const txs = loadServerTransactions();
+        txs.unshift(shopTx);
+        saveServerTransactions(txs);
+        await createTransaction(shopTx);
+      } catch {}
+
+      const { password: _pwd, ...stripped } = updatedUser;
+      safeUser = stripped;
+    }
+
+    return res.status(201).json({
+      success: true,
+      order: placed.order,
+      user: safeUser,
+      transaction: shopTx,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to place shop order' });
+  }
+});
+
+// 7. User: Verify JaduPe Shop Order Payment
+app.post('/api/shop/orders/verify-jadupe', async (req, res) => {
+  try {
+    const jadupeOrderId = String(req.body?.jadupeOrderId || req.body?.orderId || '').trim();
+    if (!jadupeOrderId) {
+      return res.status(400).json({ success: false, error: 'jadupeOrderId is required.' });
+    }
+    const localJp = getJaduPeOrderByIdFromSql(jadupeOrderId);
+    const localShop = getShopOrderByJaduPeOrderIdFromSql(jadupeOrderId);
+    if (!localJp || !localShop) {
+      return res.status(404).json({ success: false, error: 'Shop payment order not found.' });
+    }
+    if (localShop.paymentStatus === 'PAID') {
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        shopOrder: localShop,
+        message: 'Shop order payment already confirmed!',
+      });
+    }
+
+    const settings = await getEffectivePlatformSettingsServer();
+    const jadupeOverrides = extractJaduPeOverrides(settings);
+    const statusRes = await checkJaduPeGatewayOrderStatus(
+      localJp.gatewayPaymentId || localJp.orderId,
+      jadupeOverrides
+    );
+
+    if (statusRes.success && statusRes.status === 'COMPLETED') {
+      const settled = await settleVerifiedJaduPeOrder(localJp.orderId, {
+        gatewayPaymentId: statusRes.gatewayPaymentId || localJp.gatewayPaymentId,
+        utrNumber: statusRes.utrNumber,
+        paidAmountInr: statusRes.paidAmountInr,
+        rawResponse: statusRes.raw,
+      });
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        shopOrder: settled.shopOrder || getShopOrderByJaduPeOrderIdFromSql(jadupeOrderId),
+        transaction: settled.transaction,
+        message: 'Payment verified & Shop order confirmed!',
+      });
+    }
+
+    if (statusRes.success && (statusRes.status === 'FAILED' || statusRes.status === 'EXPIRED')) {
+      updateJaduPeOrderGatewayDataInSql(localJp.orderId, { status: statusRes.status });
+      const failedShop = updateShopOrderStatusInSql(localShop.id, {
+        paymentStatus: 'FAILED',
+        orderStatus: 'CANCELLED',
+      });
+      return res.json({
+        success: true,
+        status: statusRes.status,
+        shopOrder: failedShop || localShop,
+        message: statusRes.message || 'Payment failed or expired.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      status: 'PENDING',
+      shopOrder: localShop,
+      message: statusRes.message || 'Waiting for JaduPe payment confirmation...',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Verification failed' });
+  }
+});
+
+// 8. Admin: List All Shop Orders
+app.get('/api/admin/shop/orders', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    const orders = listAllShopOrdersFromSql(200);
+    return res.json({ success: true, orders });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load shop orders' });
+  }
+});
+
+// 9. Admin: Update Shop Order Status
+app.put('/api/admin/shop/orders/:id/status', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    const id = String(req.params?.id || '').trim();
+    const allowedOrderStatuses = ['PENDING_PAYMENT', 'PLACED', 'CONFIRMED', 'SHIPPED', 'DELIVERED', 'CANCELLED'];
+    const allowedPaymentStatuses = ['PENDING', 'PAID', 'COD_PENDING', 'FAILED'];
+    const orderStatus = req.body?.orderStatus
+      ? String(req.body.orderStatus).toUpperCase().trim()
+      : undefined;
+    const paymentStatus = req.body?.paymentStatus
+      ? String(req.body.paymentStatus).toUpperCase().trim()
+      : undefined;
+
+    if (orderStatus && !allowedOrderStatuses.includes(orderStatus)) {
+      return res.status(400).json({ success: false, error: 'Invalid orderStatus.' });
+    }
+    if (paymentStatus && !allowedPaymentStatuses.includes(paymentStatus)) {
+      return res.status(400).json({ success: false, error: 'Invalid paymentStatus.' });
+    }
+
+    const updated = updateShopOrderStatusInSql(id, {
+      orderStatus: orderStatus as any,
+      paymentStatus: paymentStatus as any,
+      adminNote: req.body?.adminNote !== undefined ? String(req.body.adminNote) : undefined,
+    });
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Shop order not found.' });
+    }
+    return res.json({ success: true, order: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update shop order' });
+  }
+});
+
+// =========================================================================
+// USER AADHAAR KYC VERIFICATION ROUTES (SQLite Persistent + Admin Review)
+// =========================================================================
+
+function isValidKycImageDataUri(raw: any): boolean {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 2_600_000) return false;
+  return /^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(s);
+}
+
+function isValidDobDate(raw: any): boolean {
+  const s = String(raw || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  if (y < 1920 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return false;
+  }
+  const today = new Date();
+  if (dt.getTime() > today.getTime()) return false;
+  return true;
+}
+
+// 1. User: Fetch own KYC verification status (masked Aadhaar only, no raw ID images exposed publicly)
+app.get('/api/kyc/status', async (req, res) => {
+  try {
+    initSqliteKycTable();
+    const userId = String(req.query?.userId || '').trim();
+    const phone = String(req.query?.phone || '').replace(/\D/g, '').slice(-10);
+    if (!userId && phone.length < 10) {
+      return res.status(400).json({ success: false, error: 'User ID or phone is required.' });
+    }
+    const rec = getKycByUserIdOrPhoneFromSql(userId, phone);
+    if (!rec) {
+      return res.json({
+        success: true,
+        kyc: {
+          userId: userId || '',
+          userPhone: phone,
+          userNickname: '',
+          fullName: '',
+          aadhaarMasked: '',
+          dob: '',
+          hasFrontImage: false,
+          hasBackImage: false,
+          status: 'NOT_SUBMITTED',
+          rejectionReason: '',
+          submittedAt: 0,
+          reviewedAt: 0,
+          updatedAt: '',
+        },
+      });
+    }
+    return res.json({
+      success: true,
+      kyc: {
+        userId: rec.userId,
+        userPhone: rec.userPhone,
+        userNickname: rec.userNickname,
+        fullName: rec.fullName,
+        aadhaarMasked: rec.aadhaarMasked,
+        dob: rec.dob,
+        hasFrontImage: Boolean(rec.aadhaarFrontImage),
+        hasBackImage: Boolean(rec.aadhaarBackImage),
+        status: rec.status,
+        rejectionReason: rec.rejectionReason,
+        submittedAt: rec.submittedAt,
+        reviewedAt: rec.reviewedAt,
+        updatedAt: rec.updatedAt,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load KYC status.' });
+  }
+});
+
+// 2. User: Submit or Re-Submit Aadhaar KYC (Full Name, 12-digit Aadhaar, DOB, Front & Back Photo)
+app.post('/api/kyc/submit', async (req, res) => {
+  try {
+    initSqliteKycTable();
+    const {
+      userId,
+      phone,
+      fullName,
+      aadhaarNumber,
+      dob,
+      aadhaarFrontImage,
+      aadhaarBackImage,
+    } = req.body || {};
+
+    const cleanUserId = String(userId || '').trim();
+    const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+    if (!cleanUserId && cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'User authentication is required.' });
+    }
+
+    let user = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhone);
+    if (!user) {
+      const combined = await getCombinedServerUsers();
+      const matched = combined.find(
+        (u) =>
+          (cleanUserId && String(u.id || '').trim() === cleanUserId) ||
+          (cleanPhone.length === 10 && String(u.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone)
+      );
+      if (matched) user = upsertUserInSql(matched);
+    }
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+
+    const cleanName = String(fullName || '').trim();
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter your full name exactly as printed on your Aadhaar card.',
+      });
+    }
+
+    const cleanAadhaar = String(aadhaarNumber || '').replace(/\D/g, '');
+    if (cleanAadhaar.length !== 12) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid 12-digit Aadhaar number.',
+      });
+    }
+
+    const cleanDob = String(dob || '').trim();
+    if (!isValidDobDate(cleanDob)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please select a valid Date of Birth (DOB).',
+      });
+    }
+
+    if (!isValidKycImageDataUri(aadhaarFrontImage)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please upload a valid Aadhaar Front photo (JPG, PNG, or WEBP).',
+      });
+    }
+    if (!isValidKycImageDataUri(aadhaarBackImage)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please upload a valid Aadhaar Back photo (JPG, PNG, or WEBP).',
+      });
+    }
+
+    const result = submitKycInSql({
+      userId: user.id,
+      userPhone: String(user.phone || cleanPhone || '').replace(/\D/g, '').slice(-10),
+      userNickname: String(user.nickname || ''),
+      fullName: cleanName,
+      aadhaarNumber: cleanAadhaar,
+      dob: cleanDob,
+      aadhaarFrontImage: String(aadhaarFrontImage).trim(),
+      aadhaarBackImage: String(aadhaarBackImage).trim(),
+    });
+
+    if (result.ok === false) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+
+    const rec = result.record;
+    try {
+      const devMeta = extractClientDeviceMeta(req);
+      const ipInfo = extractHardenedClientIp(req);
+      recordSecurityEventInSql({
+        userId: rec.userId,
+        userPhone: rec.userPhone,
+        userNickname: rec.userNickname,
+        eventType: 'kyc_submit',
+        ipAddress: ipInfo.ip,
+        ipSubnet: ipInfo.subnet,
+        isProxySuspected: ipInfo.isProxySuspected,
+        ipSource: ipInfo.source,
+        deviceId: devMeta.deviceId,
+        deviceFingerprint: devMeta.deviceFingerprint,
+        userAgent: devMeta.userAgent,
+        meta: { aadhaarMasked: rec.aadhaarMasked },
+      });
+    } catch {}
+
+    return res.status(201).json({
+      success: true,
+      message: 'KYC submitted successfully! Withdrawal and P2P Transfer will unlock once verified by Admin.',
+      kyc: {
+        userId: rec.userId,
+        userPhone: rec.userPhone,
+        userNickname: rec.userNickname,
+        fullName: rec.fullName,
+        aadhaarMasked: rec.aadhaarMasked,
+        dob: rec.dob,
+        hasFrontImage: true,
+        hasBackImage: true,
+        status: rec.status,
+        rejectionReason: rec.rejectionReason,
+        submittedAt: rec.submittedAt,
+        reviewedAt: rec.reviewedAt,
+        updatedAt: rec.updatedAt,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to submit KYC.' });
+  }
+});
+
+// 3. Admin: List All KYC Submissions (including front/back Aadhaar photos for verification)
+app.get('/api/admin/kyc/list', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteKycTable();
+    const statusFilter = String(req.query?.status || '').trim();
+    const allRecords = listAllKycFromSql();
+    const filteredRecords = statusFilter ? listAllKycFromSql(statusFilter) : allRecords;
+    const stats = {
+      total: allRecords.length,
+      pending: allRecords.filter((r) => r.status === 'PENDING').length,
+      approved: allRecords.filter((r) => r.status === 'APPROVED').length,
+      rejected: allRecords.filter((r) => r.status === 'REJECTED').length,
+    };
+    return res.json({ success: true, records: filteredRecords, stats });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load KYC submissions.' });
+  }
+});
+
+// 4. Admin: Approve or Reject a User's KYC
+app.post('/api/admin/kyc/:userId/action', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteKycTable();
+    const userId = String(req.params?.userId || '').trim();
+    const rawAction = String(req.body?.action || '').trim().toUpperCase();
+    if (rawAction !== 'APPROVE' && rawAction !== 'REJECT') {
+      return res.status(400).json({ success: false, error: 'Action must be APPROVE or REJECT.' });
+    }
+    const rejectionReason = String(req.body?.rejectionReason || '').trim();
+    const updated = reviewKycInSql(userId, rawAction, rejectionReason);
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'KYC submission not found for this user.' });
+    }
+    return res.json({
+      success: true,
+      message:
+        rawAction === 'APPROVE'
+          ? 'User KYC verified & approved! Withdrawal and P2P unlocked.'
+          : 'User KYC rejected. User can re-submit valid Aadhaar details.',
+      record: updated,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update KYC status.' });
+  }
+});
+
+// 5. Admin: Delete/Reset a User's KYC Record
+app.delete('/api/admin/kyc/:userId', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteKycTable();
+    const userId = String(req.params?.userId || '').trim();
+    const ok = deleteKycInSql(userId);
+    return res.json({ success: ok });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete KYC record.' });
+  }
+});
+
+// ==========================================
+// API Routes: Help Desk Tickets, Photo/Video Proof Upload & Admin User Data Collector
+// ==========================================
+const SUPPORT_MEDIA_DIR = path.resolve(process.cwd(), 'src/data/support_media');
+try {
+  fs.mkdirSync(SUPPORT_MEDIA_DIR, { recursive: true });
+} catch {}
+
+const SUPPORT_ALLOWED_MEDIA: Record<string, { ext: string; type: 'image' | 'video'; maxBytes: number }> = {
+  'image/jpeg': { ext: '.jpg', type: 'image', maxBytes: 8 * 1024 * 1024 },
+  'image/jpg': { ext: '.jpg', type: 'image', maxBytes: 8 * 1024 * 1024 },
+  'image/png': { ext: '.png', type: 'image', maxBytes: 8 * 1024 * 1024 },
+  'image/webp': { ext: '.webp', type: 'image', maxBytes: 8 * 1024 * 1024 },
+  'image/gif': { ext: '.gif', type: 'image', maxBytes: 8 * 1024 * 1024 },
+  'video/mp4': { ext: '.mp4', type: 'video', maxBytes: 25 * 1024 * 1024 },
+  'video/webm': { ext: '.webm', type: 'video', maxBytes: 25 * 1024 * 1024 },
+  'video/quicktime': { ext: '.mov', type: 'video', maxBytes: 25 * 1024 * 1024 },
+};
+
+const SUPPORT_EXT_TO_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+};
+
+function verifySupportMediaMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (!buf || buf.length < 8) return false;
+  if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  }
+  if (mimeType === 'image/gif') {
+    return buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38;
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (mimeType === 'video/webm') {
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
+  if (mimeType === 'video/mp4' || mimeType === 'video/quicktime') {
+    // ISO BMFF containers (MP4 / QuickTime MOV) include 'ftyp', 'moov', 'mdat', or 'wide' within header bytes
+    const headerAscii = buf.subarray(0, Math.min(buf.length, 32)).toString('ascii');
+    return (
+      headerAscii.includes('ftyp') ||
+      headerAscii.includes('moov') ||
+      headerAscii.includes('mdat') ||
+      headerAscii.includes('wide')
+    );
+  }
+  return false;
+}
+
+async function collectFullUserDataForSupport(userId: string, phone: string) {
+  const cleanId = String(userId || '').trim();
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+
+  let userRecord = getUserByIdOrPhoneFromSql(cleanId || cleanPhone);
+  if (!userRecord) {
+    const combined = await getCombinedServerUsers();
+    const matched = combined.find(
+      (u) =>
+        (cleanId && String(u.id || '').trim() === cleanId) ||
+        (cleanPhone.length === 10 && String(u.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone)
+    );
+    if (matched) userRecord = matched as any;
+  }
+
+  const finalId = String(userRecord?.id || cleanId || '').trim();
+  const finalPhone = String(userRecord?.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+  const idVariants = Array.from(
+    new Set([finalId, cleanId, finalPhone, cleanPhone, finalPhone ? `usr-${finalPhone}` : ''].filter(Boolean))
+  );
+
+  const kycRecord = getKycByUserIdOrPhoneFromSql(finalId, finalPhone);
+
+  let recentTransactions: any[] = [];
+  try {
+    const sqlTxs = findTransactionsInSqlByIdentifiers(idVariants);
+    const allBackupTxs = loadServerTransactions().filter((t) => {
+      const uid = String(t.userId || '').trim();
+      const uidDigits = uid.replace(/\D/g, '').slice(-10);
+      return idVariants.includes(uid) || (finalPhone.length === 10 && uidDigits === finalPhone);
+    });
+    const txMap = new Map<string, any>();
+    for (const tx of [...sqlTxs, ...allBackupTxs]) {
+      if (tx?.id && !txMap.has(tx.id)) txMap.set(tx.id, tx);
+    }
+    recentTransactions = Array.from(txMap.values())
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+      .slice(0, 20)
+      .map((tx) => ({
+        id: tx.id,
+        type: tx.type,
+        amount: Number(tx.amount) || 0,
+        title: tx.title || '',
+        status: tx.status || '',
+        referenceNo: tx.referenceNo || '',
+        timestamp: tx.timestamp || '',
+        createdAt: Number(tx.createdAt) || 0,
+      }));
+  } catch {}
+
+  let investmentOrders: any[] = [];
+  try {
+    const rawOrders = getOrdersForUserFromSql(idVariants);
+    investmentOrders = rawOrders.slice(0, 15).map((o: any) => ({
+      id: o.id,
+      productName: o.productName,
+      price: Number(o.price) || 0,
+      dailyEarnings: Number(o.dailyEarnings) || 0,
+      status: o.status,
+      purchaseDate: o.purchaseDate || '',
+      daysClaimed: Number(o.daysClaimed) || 0,
+      cycleDays: Number(o.cycleDays) || 0,
+    }));
+  } catch {}
+
+  let shopOrders: any[] = [];
+  try {
+    const rawShop = listShopOrdersForUserFromSql(finalId, 15);
+    shopOrders = rawShop.slice(0, 15).map((o: any) => ({
+      id: o.id,
+      orderNo: o.orderNo,
+      productName: o.productName,
+      quantity: o.quantity,
+      totalAmount: Number(o.totalAmount) || 0,
+      paymentMethod: o.paymentMethod,
+      paymentStatus: o.paymentStatus,
+      orderStatus: o.orderStatus,
+      createdAt: o.createdAt,
+    }));
+  } catch {}
+
+  const userTickets = listSupportTicketsForUserFromSql(finalId, finalPhone);
+
+  return {
+    collectedAt: new Date().toISOString(),
+    profile: userRecord
+      ? {
+          id: userRecord.id,
+          nickname: userRecord.nickname,
+          phone: userRecord.phone,
+          invitationCode: userRecord.invitationCode,
+          invitedBy: userRecord.invitedBy || null,
+          inviterName: userRecord.inviterName || null,
+          status: userRecord.status || 'active',
+          vipLevel: Number(userRecord.vipLevel) || 0,
+          createdAt: userRecord.createdAt || '',
+        }
+      : {
+          id: finalId,
+          nickname: '',
+          phone: finalPhone,
+          invitationCode: '',
+          invitedBy: null,
+          inviterName: null,
+          status: 'unknown',
+          vipLevel: 0,
+          createdAt: '',
+        },
+    wallets: userRecord
+      ? {
+          rechargeBalance: Number(userRecord.rechargeBalance) || 0,
+          withdrawalBalance: Number(userRecord.withdrawalBalance) || 0,
+          productRevenue: Number(userRecord.productRevenue) || 0,
+          totalInvested: Number(userRecord.totalInvested) || 0,
+          totalCommissionEarned: Number(userRecord.totalCommissionEarned) || 0,
+          totalReferrals: Number(userRecord.totalReferrals) || 0,
+          spinChances: Number(userRecord.spinChances) || 0,
+          checkInStreak: Number(userRecord.checkInStreak) || 0,
+        }
+      : null,
+    bankDetails: userRecord?.bankDetails || null,
+    kyc: kycRecord
+      ? {
+          status: kycRecord.status,
+          fullName: kycRecord.fullName,
+          aadhaarMasked: kycRecord.aadhaarMasked,
+          dob: kycRecord.dob,
+          rejectionReason: kycRecord.rejectionReason,
+          submittedAt: kycRecord.submittedAt,
+          reviewedAt: kycRecord.reviewedAt,
+        }
+      : {
+          status: 'NOT_SUBMITTED',
+        },
+    counts: {
+      transactions: recentTransactions.length,
+      investmentOrders: investmentOrders.length,
+      shopOrders: shopOrders.length,
+      supportTickets: userTickets.length,
+    },
+    recentTransactions,
+    investmentOrders,
+    shopOrders,
+  };
+}
+
+// 1. User: Upload Photo or Video Proof for Help Desk Ticket
+app.post('/api/support/upload', async (req, res) => {
+  try {
+    const cleanUserId = String(req.body?.userId || '').trim();
+    const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    if (!cleanUserId && cleanPhone.length < 10) {
+      return res.status(401).json({ success: false, error: 'Please login before uploading proof.' });
+    }
+
+    const rawMime = String(req.body?.mimeType || '').trim().toLowerCase();
+    const rawData = String(req.body?.dataBase64 || '').trim();
+    const rawFileName = String(req.body?.fileName || 'proof').trim();
+
+    if (!rawData) {
+      return res.status(400).json({ success: false, error: 'File data is required.' });
+    }
+
+    let resolvedMime = rawMime;
+    let base64Body = rawData;
+    const dataUrlMatch = rawData.match(/^data:([^;]+);base64,(.+)$/s);
+    if (dataUrlMatch) {
+      if (!resolvedMime) resolvedMime = dataUrlMatch[1].trim().toLowerCase();
+      base64Body = dataUrlMatch[2];
+    }
+
+    const mediaRule = SUPPORT_ALLOWED_MEDIA[resolvedMime];
+    if (!mediaRule) {
+      return res.status(400).json({
+        success: false,
+        error: 'Only JPG, PNG, WEBP, GIF photos or MP4, WEBM, MOV videos are supported.',
+      });
+    }
+
+    const buf = Buffer.from(base64Body, 'base64');
+    if (!buf.length) {
+      return res.status(400).json({ success: false, error: 'Uploaded file is empty.' });
+    }
+    if (buf.length > mediaRule.maxBytes) {
+      const maxMb = Math.round(mediaRule.maxBytes / (1024 * 1024));
+      return res.status(413).json({
+        success: false,
+        error: `${mediaRule.type === 'video' ? 'Video' : 'Photo'} is too large. Maximum allowed size is ${maxMb}MB.`,
+      });
+    }
+
+    if (!verifySupportMediaMagicBytes(buf, resolvedMime)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or corrupted image/video file format.',
+      });
+    }
+
+    fs.mkdirSync(SUPPORT_MEDIA_DIR, { recursive: true });
+    const randomId = crypto.randomBytes(12).toString('hex');
+    const storedName = `${mediaRule.type}_${Date.now()}_${randomId}${mediaRule.ext}`;
+    const targetPath = path.resolve(SUPPORT_MEDIA_DIR, storedName);
+    if (!targetPath.startsWith(SUPPORT_MEDIA_DIR + path.sep)) {
+      return res.status(400).json({ success: false, error: 'Invalid target storage path.' });
+    }
+
+    fs.writeFileSync(targetPath, buf);
+
+    const safeDisplayName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || storedName;
+    const attachment: SupportAttachment = {
+      id: `att-${randomId.slice(0, 12)}`,
+      type: mediaRule.type,
+      url: `/api/support/media/${storedName}`,
+      mimeType: resolvedMime,
+      fileName: safeDisplayName,
+      sizeBytes: buf.length,
+    };
+
+    return res.json({ success: true, attachment });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to upload file.' });
+  }
+});
+
+// 2. Serve Help Desk Photo/Video Attachments Safely (with Range support for Video Playback)
+app.get('/api/support/media/:filename', (req, res) => {
+  try {
+    const filename = String(req.params?.filename || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,96}\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(filename)) {
+      return res.status(400).json({ success: false, error: 'Invalid media filename.' });
+    }
+    const resolved = path.resolve(SUPPORT_MEDIA_DIR, filename);
+    if (!resolved.startsWith(SUPPORT_MEDIA_DIR + path.sep)) {
+      return res.status(403).json({ success: false, error: 'Forbidden path.' });
+    }
+    if (!fs.existsSync(resolved)) {
+      return res.status(404).json({ success: false, error: 'Media file not found.' });
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    const contentType = SUPPORT_EXT_TO_MIME[ext] || 'application/octet-stream';
+    const stat = fs.statSync(resolved);
+    const totalSize = stat.size;
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && contentType.startsWith('video/')) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(parseInt(match[2], 10), totalSize - 1) : totalSize - 1;
+        if (start >= totalSize || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+          return res.end();
+        }
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        res.setHeader('Content-Type', contentType);
+        return fs.createReadStream(resolved, { start, end }).pipe(res);
+      }
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(totalSize));
+    return fs.createReadStream(resolved).pipe(res);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read media.' });
+  }
+});
+
+// 3. User: Submit Help Desk Issue Ticket (with Photo/Video Attachments)
+app.post('/api/support/tickets', async (req, res) => {
+  try {
+    initSqliteSupportTable();
+    const cleanUserId = String(req.body?.userId || '').trim();
+    const cleanPhoneInput = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const category = String(req.body?.category || 'General Issue').trim().slice(0, 60);
+    const subject = String(req.body?.subject || '').trim().slice(0, 140);
+    const message = String(req.body?.message || '').trim().slice(0, 2000);
+    const referenceNo = String(req.body?.referenceNo || '').trim().slice(0, 80);
+
+    if (!cleanUserId && cleanPhoneInput.length < 10) {
+      return res.status(401).json({ success: false, error: 'Please login to submit a Help Desk ticket.' });
+    }
+    if (subject.length < 2) {
+      return res.status(400).json({ success: false, error: 'Please enter a short issue title / subject.' });
+    }
+    if (message.length < 5) {
+      return res.status(400).json({ success: false, error: 'Please describe your issue in detail (minimum 5 characters).' });
+    }
+
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (rawAttachments.length > 5) {
+      return res.status(400).json({ success: false, error: 'Maximum 5 photo/video attachments allowed per ticket.' });
+    }
+    const cleanAttachments: SupportAttachment[] = rawAttachments
+      .filter((a: any) => a && typeof a.url === 'string' && a.url.startsWith('/api/support/media/'))
+      .map((a: any) => ({
+        id: String(a.id || `att-${crypto.randomBytes(4).toString('hex')}`),
+        type: a.type === 'video' ? 'video' : 'image',
+        url: String(a.url),
+        mimeType: String(a.mimeType || ''),
+        fileName: String(a.fileName || 'proof').slice(0, 80),
+        sizeBytes: Number(a.sizeBytes) || 0,
+      }));
+
+    const sqlUser = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhoneInput);
+    const resolvedUserId = String(sqlUser?.id || cleanUserId || `usr-${cleanPhoneInput}`);
+    const resolvedPhone = String(sqlUser?.phone || cleanPhoneInput).replace(/\D/g, '').slice(-10);
+    const resolvedNickname = String(sqlUser?.nickname || req.body?.nickname || 'Member').trim().slice(0, 80);
+
+    let initialSnapshotJson = '';
+    try {
+      const snap = await collectFullUserDataForSupport(resolvedUserId, resolvedPhone);
+      initialSnapshotJson = JSON.stringify(snap);
+    } catch {}
+
+    const id = `tkt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const ticketNo = `HD-${String(Date.now()).slice(-6)}`;
+    const ticket = createSupportTicketInSql({
+      id,
+      ticketNo,
+      userId: resolvedUserId,
+      userPhone: resolvedPhone,
+      userNickname: resolvedNickname,
+      category,
+      subject,
+      message,
+      referenceNo,
+      attachments: cleanAttachments,
+      collectedDataJson: initialSnapshotJson,
+    });
+
+    const { adminInternalNote: _omit, collectedDataJson: _omitSnap, ...userSafeTicket } = ticket;
+    return res.json({ success: true, ticket: userSafeTicket });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to create support ticket.' });
+  }
+});
+
+// 4. User: List Own Help Desk Tickets
+app.get('/api/support/tickets', (req, res) => {
+  try {
+    initSqliteSupportTable();
+    const userId = String(req.query?.userId || '').trim();
+    const phone = String(req.query?.phone || '').replace(/\D/g, '').slice(-10);
+    if (!userId && phone.length < 10) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required.' });
+    }
+    const tickets = listSupportTicketsForUserFromSql(userId, phone).map((t) => {
+      const { adminInternalNote: _omit, collectedDataJson: _omitSnap, ...safe } = t;
+      return safe;
+    });
+    return res.json({ success: true, tickets });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to fetch tickets.' });
+  }
+});
+
+// 5. Admin: List All Help Desk Tickets (Admin PIN Protected)
+app.get('/api/admin/support/tickets', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteSupportTable();
+    const tickets = listAllSupportTicketsFromSql();
+    const counts = {
+      total: tickets.length,
+      open: tickets.filter((t) => t.status === 'OPEN').length,
+      inReview: tickets.filter((t) => t.status === 'IN_REVIEW').length,
+      resolved: tickets.filter((t) => t.status === 'RESOLVED').length,
+      closed: tickets.filter((t) => t.status === 'CLOSED').length,
+    };
+    return res.json({ success: true, tickets, counts });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load support tickets.' });
+  }
+});
+
+// 6. Admin: Collect Live User Data Snapshot for a Ticket to Investigate & Resolve
+app.get('/api/admin/support/tickets/:id/user-data', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteSupportTable();
+    const ticket = getSupportTicketByIdFromSql(String(req.params?.id || '').trim());
+    if (!ticket) {
+      return res.status(404).json({ success: false, error: 'Support ticket not found.' });
+    }
+
+    const userData = await collectFullUserDataForSupport(ticket.userId, ticket.userPhone);
+    updateSupportTicketInSql(ticket.id, {
+      collectedDataJson: JSON.stringify(userData),
+    });
+
+    return res.json({ success: true, ticketId: ticket.id, ticketNo: ticket.ticketNo, userData });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to collect user data.' });
+  }
+});
+
+// 7. Admin: Update Ticket Status, Reply to User & Save Internal Notes
+app.patch('/api/admin/support/tickets/:id', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteSupportTable();
+    const id = String(req.params?.id || '').trim();
+    const rawStatus = req.body?.status ? String(req.body.status).trim().toUpperCase() : undefined;
+    if (rawStatus && !['OPEN', 'IN_REVIEW', 'RESOLVED', 'CLOSED'].includes(rawStatus)) {
+      return res.status(400).json({ success: false, error: 'Invalid status value.' });
+    }
+
+    const updated = updateSupportTicketInSql(id, {
+      status: rawStatus as SupportTicketStatus | undefined,
+      adminReply: req.body?.adminReply !== undefined ? String(req.body.adminReply).slice(0, 2000) : undefined,
+      adminInternalNote:
+        req.body?.adminInternalNote !== undefined ? String(req.body.adminInternalNote).slice(0, 2000) : undefined,
+    });
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Support ticket not found.' });
+    }
+    return res.json({ success: true, ticket: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update ticket.' });
+  }
+});
+
+// 8. Admin: Delete Support Ticket + Attached Media Files
+app.delete('/api/admin/support/tickets/:id', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    }
+    initSqliteSupportTable();
+    const deleted = deleteSupportTicketInSql(String(req.params?.id || '').trim());
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Support ticket not found.' });
+    }
+    for (const att of deleted.attachments || []) {
+      try {
+        const fname = path.basename(String(att.url || ''));
+        if (/^[a-zA-Z0-9_-]{8,96}\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(fname)) {
+          const full = path.resolve(SUPPORT_MEDIA_DIR, fname);
+          if (full.startsWith(SUPPORT_MEDIA_DIR + path.sep) && fs.existsSync(full)) {
+            fs.unlinkSync(full);
+          }
+        }
+      } catch {}
+    }
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete ticket.' });
+  }
+});
 
 // Live PostgreSQL Database Inspector Endpoint: Check tables, record counts, and saved data
 app.get(['/api/admin/sql-inspector', '/api/sql-status', '/api/db-status'], async (req, res) => {
@@ -8571,15 +11266,1591 @@ app.get(['/store', '/shop', '/products'], (req, res) => {
 app.get('/api/compliance/status', (req, res) => {
   res.json({
     status: 'compliant_ecommerce_store',
-    business_legal_name: 'Nexa AI Technologies India Pvt Ltd',
-    store_name: 'Nexa AI Technologies & Smart Electronics Store',
+    business_legal_name: 'Nexa AI Technologies Inc.',
+    store_name: 'Nexa AI Retail Store',
     mcc: '5732',
     category: 'Consumer Electronics & Computer Hardware',
-    accepted_currencies: ['INR'],
-    delivery_terms: 'Doorstep Courier Dispatch (3-5 Business Days)',
+    accepted_currencies: ['USD', 'INR'],
+    delivery_terms: 'Express Courier Dispatch (3-5 Business Days)',
     refund_terms: '7-Day Return & Replacement Policy',
     merchant_active: true,
   });
+});
+
+// ============================================================================
+// ANTI-FRAUD: HARDENED REAL-TIME IP, BLOCKLIST & DEVICE FINGERPRINT ENGINE
+// ============================================================================
+
+const MAX_REGISTRATIONS_PER_PUBLIC_IP_24H = 2;
+const LIVE_ONLINE_WINDOW_MS = 2 * 60 * 1000; // 2 minutes = ONLINE NOW
+const LIVE_RECENT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes = RECENTLY ACTIVE
+
+interface HardenedClientIpInfo {
+  ip: string;
+  subnet: string;
+  isPrivateIp: boolean;
+  isProxySuspected: boolean;
+  source: string;
+  rawChain: string[];
+}
+
+function normalizeValidatedIp(raw: unknown): string {
+  let cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  cleaned = cleaned.replace(/^["']|["']$/g, '').trim();
+  // Strip bracketed IPv6 with optional port: [2001:db8::1]:443
+  const bracketMatch = cleaned.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketMatch) {
+    cleaned = bracketMatch[1];
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(cleaned)) {
+    // Strip IPv4 :port
+    cleaned = cleaned.replace(/:\d+$/, '');
+  }
+  cleaned = cleaned.replace(/^::ffff:/i, '').trim();
+  if (cleaned === '::1') cleaned = '127.0.0.1';
+  if (net.isIP(cleaned) === 0) return '';
+  return cleaned;
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  if (!ip || ip === 'unknown') return true;
+  const v = net.isIP(ip);
+  if (v === 4) {
+    const parts = ip.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    return false;
+  }
+  if (v === 6) {
+    const lower = ip.toLowerCase();
+    return (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80:')
+    );
+  }
+  return true;
+}
+
+function computeIpSubnet(ip: string): string {
+  const v = net.isIP(ip);
+  if (v === 4) {
+    const parts = ip.split('.');
+    return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+  }
+  if (v === 6) {
+    const segs = ip.split(':').filter(Boolean).slice(0, 4);
+    return `${segs.join(':') || '::'}::/64`;
+  }
+  return '';
+}
+
+function extractHardenedClientIp(req: express.Request): HardenedClientIpInfo {
+  const rawChain: string[] = [];
+  let resolvedIp = '';
+  let source = 'socket';
+
+  // 1. Prioritize authoritative single-IP edge proxy headers (cannot be forged past trusted CDN/Cloud edge)
+  const authoritativeHeaders: Array<[string, string]> = [
+    ['cf-connecting-ip', 'cf-connecting-ip'],
+    ['true-client-ip', 'true-client-ip'],
+    ['x-appengine-user-ip', 'x-appengine-user-ip'],
+    ['x-envoy-external-address', 'x-envoy-external-address'],
+    ['fastly-client-ip', 'fastly-client-ip'],
+  ];
+
+  for (const [hdrName, label] of authoritativeHeaders) {
+    const rawVal = req.headers[hdrName];
+    const single = Array.isArray(rawVal) ? rawVal[0] : rawVal;
+    const valid = normalizeValidatedIp(single);
+    if (valid) {
+      resolvedIp = valid;
+      source = label;
+      rawChain.push(valid);
+      break;
+    }
+  }
+
+  // 2. Parse x-forwarded-for safely (rightmost public IP resists client-spoofed leftmost entries)
+  const xffRaw = req.headers['x-forwarded-for'];
+  const xffList = Array.isArray(xffRaw)
+    ? xffRaw.flatMap((s) => String(s || '').split(','))
+    : typeof xffRaw === 'string'
+    ? xffRaw.split(',')
+    : [];
+  const validXffHops: string[] = [];
+  for (const part of xffList) {
+    const valid = normalizeValidatedIp(part);
+    if (valid) validXffHops.push(valid);
+  }
+  for (const hop of validXffHops) {
+    if (!rawChain.includes(hop)) rawChain.push(hop);
+  }
+
+  if (!resolvedIp && validXffHops.length > 0) {
+    const publicHops = validXffHops.filter((ip) => !isPrivateOrLoopbackIp(ip));
+    if (publicHops.length > 0) {
+      // Rightmost public hop is appended by the trusted proxy edge; leftmost hops can be spoofed by attacker
+      resolvedIp = publicHops[publicHops.length - 1];
+      source = 'x-forwarded-for:edge';
+    } else {
+      resolvedIp = validXffHops[validXffHops.length - 1];
+      source = 'x-forwarded-for:private';
+    }
+  }
+
+  // 3. Fallback to x-real-ip
+  if (!resolvedIp) {
+    const xRealRaw = req.headers['x-real-ip'];
+    const validReal = normalizeValidatedIp(Array.isArray(xRealRaw) ? xRealRaw[0] : xRealRaw);
+    if (validReal) {
+      resolvedIp = validReal;
+      source = 'x-real-ip';
+      if (!rawChain.includes(validReal)) rawChain.push(validReal);
+    }
+  }
+
+  // 4. Fallback to TCP socket peer address
+  const socketIp = normalizeValidatedIp(req.socket?.remoteAddress || req.ip || '');
+  if (socketIp && !rawChain.includes(socketIp)) rawChain.push(socketIp);
+  if (!resolvedIp) {
+    resolvedIp = socketIp || 'unknown';
+    source = socketIp ? 'socket' : 'unknown';
+  }
+
+  // 5. Proxy / VPN / Spoofed-Header Detection
+  const distinctPublicXff = new Set(validXffHops.filter((ip) => !isPrivateOrLoopbackIp(ip)));
+  const hasProxyHeader = Boolean(
+    req.headers['via'] ||
+      req.headers['x-proxy-id'] ||
+      req.headers['x-proxyuser-ip'] ||
+      req.headers['forwarded']
+  );
+  const isProxySuspected = hasProxyHeader || distinctPublicXff.size >= 2;
+
+  return {
+    ip: resolvedIp,
+    subnet: computeIpSubnet(resolvedIp),
+    isPrivateIp: isPrivateOrLoopbackIp(resolvedIp),
+    isProxySuspected,
+    source,
+    rawChain: rawChain.slice(0, 8),
+  };
+}
+
+function extractClientIp(req: express.Request): string {
+  return extractHardenedClientIp(req).ip;
+}
+
+function enforceIpSecurityGate(
+  req: express.Request,
+  opts: {
+    action: string;
+    userId?: string;
+    phone?: string;
+    checkRegistrationCap?: boolean;
+  }
+): {
+  blocked: boolean;
+  status?: number;
+  code?: string;
+  error?: string;
+  ipInfo: HardenedClientIpInfo;
+} {
+  initSqliteAntiFraudTable();
+  const ipInfo = extractHardenedClientIp(req);
+  const devMeta = extractClientDeviceMeta(req);
+
+  const blockRec = isIpBlockedInSql(ipInfo.ip);
+  if (blockRec) {
+    try {
+      recordSecurityEventInSql({
+        userId: String(opts.userId || opts.phone || `ip-${ipInfo.ip}`),
+        userPhone: String(opts.phone || '').replace(/\D/g, '').slice(-10),
+        eventType: 'blocked_attempt',
+        ipAddress: ipInfo.ip,
+        ipSubnet: ipInfo.subnet,
+        isProxySuspected: ipInfo.isProxySuspected,
+        ipSource: ipInfo.source,
+        deviceId: devMeta.deviceId,
+        deviceFingerprint: devMeta.deviceFingerprint,
+        userAgent: devMeta.userAgent,
+        meta: { action: opts.action, blockReason: blockRec.reason },
+      });
+    } catch {}
+    return {
+      blocked: true,
+      status: 403,
+      code: 'IP_BLOCKED',
+      error: `Access restricted: Your IP address (${ipInfo.ip}) has been blocked by Platform Security. Reason: ${blockRec.reason}.`,
+      ipInfo,
+    };
+  }
+
+  if (opts.checkRegistrationCap && !ipInfo.isPrivateIp) {
+    const recentRegs = countRecentRegistrationsByIpFromSql(ipInfo.ip, 24 * 60 * 60 * 1000);
+    if (recentRegs >= MAX_REGISTRATIONS_PER_PUBLIC_IP_24H) {
+      try {
+        recordSecurityEventInSql({
+          userId: String(opts.userId || opts.phone || `ip-${ipInfo.ip}`),
+          userPhone: String(opts.phone || '').replace(/\D/g, '').slice(-10),
+          eventType: 'blocked_attempt',
+          ipAddress: ipInfo.ip,
+          ipSubnet: ipInfo.subnet,
+          isProxySuspected: ipInfo.isProxySuspected,
+          ipSource: ipInfo.source,
+          deviceId: devMeta.deviceId,
+          deviceFingerprint: devMeta.deviceFingerprint,
+          userAgent: devMeta.userAgent,
+          meta: { action: opts.action, reason: 'REGISTRATION_IP_CAP_24H', recentRegs },
+        });
+      } catch {}
+      return {
+        blocked: true,
+        status: 429,
+        code: 'IP_REGISTRATION_LIMIT',
+        error: `Security limit reached: Maximum ${MAX_REGISTRATIONS_PER_PUBLIC_IP_24H} accounts can be registered from the same network IP within 24 hours.`,
+        ipInfo,
+      };
+    }
+  }
+
+  return { blocked: false, ipInfo };
+}
+
+function extractClientDeviceMeta(req: express.Request): {
+  deviceId: string;
+  deviceFingerprint: string;
+  userAgent: string;
+} {
+  const deviceId = sanitizeSecurityToken(
+    req.headers['x-device-id'] || req.body?.deviceId || '',
+    80
+  );
+  const deviceFingerprint = sanitizeSecurityToken(
+    req.headers['x-device-fp'] || req.body?.deviceFingerprint || '',
+    80
+  );
+  const userAgent = String(req.headers['user-agent'] || '').trim().slice(0, 240);
+  return { deviceId, deviceFingerprint, userAgent };
+}
+
+function maskAccountNumber(raw: string): string {
+  const clean = String(raw || '').replace(/\s+/g, '');
+  if (clean.length <= 4) return clean;
+  return `${'X'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+// 0. Pre-Action Hardened IP Access Check (called before login & registration)
+app.post('/api/security/check-access', (req, res) => {
+  try {
+    const action = String(req.body?.action || 'login').trim().toLowerCase();
+    const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const gate = enforceIpSecurityGate(req, {
+      action,
+      phone,
+      checkRegistrationCap: action === 'register',
+    });
+    if (gate.blocked) {
+      return res.status(gate.status || 403).json({
+        success: false,
+        allowed: false,
+        code: gate.code,
+        error: gate.error,
+        ipAddress: gate.ipInfo.ip,
+      });
+    }
+    return res.json({
+      success: true,
+      allowed: true,
+      ipAddress: gate.ipInfo.ip,
+      subnet: gate.ipInfo.subnet,
+      isProxySuspected: gate.ipInfo.isProxySuspected,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, allowed: true, error: err?.message || 'Security check error.' });
+  }
+});
+
+// 1A. Real-Time Live IP Presence Heartbeat (pinged every 30s by active user tabs)
+app.post('/api/security/heartbeat', (req, res) => {
+  try {
+    initSqliteAntiFraudTable();
+    const cleanUserId = String(req.body?.userId || '').trim().slice(0, 80);
+    const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const cleanNickname = String(req.body?.nickname || '').trim().slice(0, 80);
+    const activeScreen = String(req.body?.activeScreen || 'home')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 40) || 'home';
+
+    if (!cleanUserId && cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required.' });
+    }
+
+    const sqlUser = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhone);
+    const canonicalUserId = sqlUser?.id || cleanUserId || `phone-${cleanPhone}`;
+    const canonicalPhone = String(sqlUser?.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+    const canonicalNickname = String(sqlUser?.nickname || cleanNickname || '');
+
+    const ipInfo = extractHardenedClientIp(req);
+    const { deviceId, deviceFingerprint, userAgent } = extractClientDeviceMeta(req);
+
+    const presence = upsertLiveUserPresenceInSql({
+      userId: canonicalUserId,
+      userPhone: canonicalPhone,
+      userNickname: canonicalNickname,
+      currentIp: ipInfo.ip,
+      ipSubnet: ipInfo.subnet,
+      isProxySuspected: ipInfo.isProxySuspected,
+      ipSource: ipInfo.source,
+      deviceId,
+      deviceFingerprint,
+      userAgent,
+      activeScreen,
+    });
+
+    // Record an explicit event whenever a user switches IP mid-session (IP hopping audit trail)
+    if (presence.ipChanged) {
+      recordSecurityEventInSql({
+        userId: canonicalUserId,
+        userPhone: canonicalPhone,
+        userNickname: canonicalNickname,
+        eventType: 'heartbeat',
+        ipAddress: ipInfo.ip,
+        ipSubnet: ipInfo.subnet,
+        isProxySuspected: ipInfo.isProxySuspected,
+        ipSource: ipInfo.source,
+        deviceId,
+        deviceFingerprint,
+        userAgent,
+        activeScreen,
+        meta: {
+          ipChangedFrom: presence.previousIp,
+          ipChanges24h: presence.ipChanges24h,
+        },
+      });
+    }
+
+    const blockRec = isIpBlockedInSql(ipInfo.ip);
+
+    return res.json({
+      success: true,
+      serverTime: Date.now(),
+      ipAddress: ipInfo.ip,
+      subnet: ipInfo.subnet,
+      isProxySuspected: ipInfo.isProxySuspected,
+      ipChanged: presence.ipChanged,
+      ipChanges24h: presence.ipChanges24h,
+      ipBlocked: Boolean(blockRec),
+      blockReason: blockRec?.reason || '',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to record live heartbeat.' });
+  }
+});
+
+// Helper: Calculate Haversine distance in meters between two GPS points
+function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// Helper: Server-side Google Geocoding API v4 Reverse Geocoding (avoids client CORS & protects quota)
+async function reverseGeocodeCoordinatesServer(
+  lat: number,
+  lng: number
+): Promise<{ address: string; quotaExceeded: boolean }> {
+  const apiKey = String(process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '').trim();
+  if (!apiKey) {
+    return { address: '', quotaExceeded: false };
+  }
+  try {
+    const url = new URL('https://geocode.googleapis.com/v4/geocode/location');
+    url.searchParams.set('location.latitude', lat.toFixed(6));
+    url.searchParams.set('location.longitude', lng.toFixed(6));
+    url.searchParams.set('languageCode', 'en');
+
+    const response = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'results.placeId,results.formattedAddress',
+        'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+      },
+    });
+
+    if (response.status === 429) {
+      return { address: '', quotaExceeded: true };
+    }
+
+    const data: any = await response.json().catch(() => null);
+    if (data?.error?.status === 'RESOURCE_EXHAUSTED') {
+      return { address: '', quotaExceeded: true };
+    }
+    if (!response.ok || !Array.isArray(data?.results) || data.results.length === 0) {
+      return { address: '', quotaExceeded: false };
+    }
+
+    const formatted = String(data.results[0]?.formattedAddress || '').trim().slice(0, 240);
+    return { address: formatted, quotaExceeded: false };
+  } catch {
+    return { address: '', quotaExceeded: false };
+  }
+}
+
+// 1A-2. Real-Time Live GPS Location Update from Logged-In User's Phone
+app.post('/api/security/location', async (req, res) => {
+  try {
+    initSqliteAntiFraudTable();
+    const cleanUserId = String(req.body?.userId || '').trim().slice(0, 80);
+    const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const cleanNickname = String(req.body?.nickname || '').trim().slice(0, 80);
+    const activeScreen = String(req.body?.activeScreen || 'home')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 40) || 'home';
+    const rawPerm = String(req.body?.permissionStatus || 'unknown').trim().toLowerCase();
+    const permissionStatus = ['granted', 'denied', 'prompt', 'unsupported', 'revoked', 'unknown'].includes(rawPerm)
+      ? rawPerm
+      : 'unknown';
+
+    if (!cleanUserId && cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required.' });
+    }
+
+    const sqlUser = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhone);
+    const canonicalUserId = sqlUser?.id || cleanUserId || `phone-${cleanPhone}`;
+    const canonicalPhone = String(sqlUser?.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+    const canonicalNickname = String(sqlUser?.nickname || cleanNickname || '');
+
+    const rawLat = req.body?.latitude;
+    const rawLng = req.body?.longitude;
+    const rawAcc = req.body?.accuracy;
+
+    const hasRawCoords = rawLat !== undefined && rawLat !== null && rawLng !== undefined && rawLng !== null;
+    const lat = hasRawCoords ? Number(rawLat) : null;
+    const lng = hasRawCoords ? Number(rawLng) : null;
+    const accuracy =
+      rawAcc !== undefined && rawAcc !== null && Number.isFinite(Number(rawAcc)) && Number(rawAcc) >= 0
+        ? Math.round(Number(rawAcc))
+        : null;
+
+    if (
+      hasRawCoords &&
+      (lat === null ||
+        lng === null ||
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180)
+    ) {
+      return res.status(400).json({ success: false, error: 'Invalid GPS coordinates provided.' });
+    }
+
+    const ipInfo = extractHardenedClientIp(req);
+    const { deviceId, deviceFingerprint, userAgent } = extractClientDeviceMeta(req);
+
+    // Throttle server-side reverse geocoding: only call when address is missing or moved > 150m
+    let resolvedAddress = '';
+    let quotaExceeded = false;
+    const existing = getLiveUserPresenceByIdFromSql(canonicalUserId);
+
+    if (permissionStatus === 'granted' && lat !== null && lng !== null) {
+      const movedMeters =
+        existing && existing.latitude !== null && existing.longitude !== null
+          ? haversineMeters(existing.latitude, existing.longitude, lat, lng)
+          : Number.POSITIVE_INFINITY;
+      const shouldGeocode = !existing?.locationAddress || movedMeters >= 150;
+      if (shouldGeocode) {
+        const geo = await reverseGeocodeCoordinatesServer(lat, lng);
+        resolvedAddress = geo.address;
+        quotaExceeded = geo.quotaExceeded;
+      } else {
+        resolvedAddress = existing.locationAddress;
+      }
+    }
+
+    const result = updateLiveUserLocationInSql({
+      userId: canonicalUserId,
+      userPhone: canonicalPhone,
+      userNickname: canonicalNickname,
+      currentIp: ipInfo.ip,
+      ipSubnet: ipInfo.subnet,
+      isProxySuspected: ipInfo.isProxySuspected,
+      ipSource: ipInfo.source,
+      deviceId,
+      deviceFingerprint,
+      userAgent,
+      activeScreen,
+      latitude: permissionStatus === 'granted' ? lat : null,
+      longitude: permissionStatus === 'granted' ? lng : null,
+      locationAccuracy: permissionStatus === 'granted' ? accuracy : null,
+      locationAddress: resolvedAddress,
+      locationPermission: permissionStatus,
+    });
+
+    const rawEventType = String(req.body?.eventType || '').trim().toLowerCase();
+    const finalAddress = resolvedAddress || existing?.locationAddress || '';
+    if (
+      (rawEventType === 'login' || rawEventType === 'register') &&
+      permissionStatus === 'granted' &&
+      lat !== null &&
+      lng !== null
+    ) {
+      recordSecurityEventInSql({
+        userId: canonicalUserId,
+        userPhone: canonicalPhone,
+        userNickname: canonicalNickname,
+        eventType: rawEventType as SecurityEventType,
+        ipAddress: ipInfo.ip,
+        ipSubnet: ipInfo.subnet,
+        isProxySuspected: ipInfo.isProxySuspected,
+        ipSource: ipInfo.source,
+        deviceId,
+        deviceFingerprint,
+        userAgent,
+        activeScreen,
+        meta: {
+          latitude: lat,
+          longitude: lng,
+          accuracy,
+          locationAddress: finalAddress,
+          mandatoryGps: true,
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      serverTime: Date.now(),
+      locationUpdatedAt: result.locationUpdatedAt,
+      locationAddress: finalAddress,
+      locationPermission: permissionStatus,
+      quotaExceeded,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update live location.' });
+  }
+});
+
+// 1B. Client Telemetry Endpoint: Records server-authoritative IP + Device ID / Fingerprint on signup, login, session, bank save
+app.post('/api/security/track', (req, res) => {
+  try {
+    initSqliteAntiFraudTable();
+    const cleanUserId = String(req.body?.userId || '').trim().slice(0, 80);
+    const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+    const cleanNickname = String(req.body?.nickname || '').trim().slice(0, 80);
+    const activeScreen = String(req.body?.activeScreen || 'home')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 40) || 'home';
+    const rawEventType = String(req.body?.eventType || 'session').trim().toLowerCase() as SecurityEventType;
+    const allowed: SecurityEventType[] = [
+      'register',
+      'login',
+      'session',
+      'heartbeat',
+      'bank_save',
+      'kyc_submit',
+      'promo_redeem',
+      'recharge',
+      'withdraw',
+    ];
+    const eventType: SecurityEventType = allowed.includes(rawEventType) ? rawEventType : 'session';
+
+    if (!cleanUserId && cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required.' });
+    }
+
+    const sqlUser = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhone);
+    const canonicalUserId = sqlUser?.id || cleanUserId || `phone-${cleanPhone}`;
+    const canonicalPhone = String(sqlUser?.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+    const canonicalNickname = String(sqlUser?.nickname || cleanNickname || '');
+
+    const ipInfo = extractHardenedClientIp(req);
+    const { deviceId, deviceFingerprint, userAgent } = extractClientDeviceMeta(req);
+
+    const out = recordSecurityEventInSql({
+      userId: canonicalUserId,
+      userPhone: canonicalPhone,
+      userNickname: canonicalNickname,
+      eventType,
+      ipAddress: ipInfo.ip,
+      ipSubnet: ipInfo.subnet,
+      isProxySuspected: ipInfo.isProxySuspected,
+      ipSource: ipInfo.source,
+      deviceId,
+      deviceFingerprint,
+      userAgent,
+      activeScreen,
+    });
+
+    const blockRec = isIpBlockedInSql(ipInfo.ip);
+
+    return res.json({
+      success: true,
+      recorded: out.recorded,
+      deduplicated: Boolean(out.deduplicated),
+      ipAddress: ipInfo.ip,
+      subnet: ipInfo.subnet,
+      isProxySuspected: ipInfo.isProxySuspected,
+      ipBlocked: Boolean(blockRec),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to track security event.' });
+  }
+});
+
+// 2. Admin: Full Fake ID, Shared IP, Shared Device, Duplicate Bank/UPI/Aadhaar & Self-Referral Report
+app.get('/api/admin/antifraud/report', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    initSqliteAntiFraudTable();
+    initSqliteKycTable();
+
+    const allUsers = await getCombinedServerUsers();
+    const allKyc = listAllKycFromSql();
+    const allEvents = getAllSecurityEventsForAnalysisFromSql(5000);
+    const recentEvents = listRecentSecurityEventsFromSql(150);
+    const promoRedemptions = getPromoRedemptionEventsFromSql();
+
+    // Canonical user lookup maps
+    const userById = new Map<string, any>();
+    const userByPhone = new Map<string, any>();
+    const userByInviteCode = new Map<string, any>();
+    const kycByUserId = new Map<string, any>();
+
+    for (const k of allKyc) {
+      if (k.userId) kycByUserId.set(k.userId, k);
+    }
+
+    for (const u of allUsers) {
+      const uid = String(u.id || '').trim();
+      const phone10 = String(u.phone || '').replace(/\D/g, '').slice(-10);
+      const invCode = String(u.invitationCode || '').trim().toUpperCase();
+      if (uid) userById.set(uid, u);
+      if (phone10.length === 10) userByPhone.set(phone10, u);
+      if (invCode) userByInviteCode.set(invCode, u);
+    }
+
+    const resolveCanonicalUser = (rawUserId?: string, rawPhone?: string): any | null => {
+      const cid = String(rawUserId || '').trim();
+      if (cid && userById.has(cid)) return userById.get(cid);
+      const p10 = String(rawPhone || '').replace(/\D/g, '').slice(-10);
+      if (p10.length === 10 && userByPhone.has(p10)) return userByPhone.get(p10);
+      return null;
+    };
+
+    const serializeUserBrief = (u: any) => {
+      const uid = String(u.id || '');
+      const kycRec = kycByUserId.get(uid);
+      return {
+        id: uid,
+        phone: String(u.phone || ''),
+        nickname: String(u.nickname || 'User'),
+        status: String(u.status || 'active'),
+        role: String(u.role || 'user'),
+        rechargeBalance: Number(u.rechargeBalance) || 0,
+        withdrawalBalance: Number(u.withdrawalBalance) || 0,
+        totalInvested: Number(u.totalInvested) || 0,
+        totalReferrals: Number(u.totalReferrals) || 0,
+        invitedBy: String(u.invitedBy || ''),
+        inviterId: String(u.inviterId || ''),
+        invitationCode: String(u.invitationCode || ''),
+        kycStatus: kycRec ? kycRec.status : 'NOT_SUBMITTED',
+        createdAt: String(u.createdAt || ''),
+      };
+    };
+
+    // Per-user telemetry sets
+    const userIps = new Map<string, Set<string>>();
+    const userDeviceIds = new Map<string, Set<string>>();
+    const userDeviceFps = new Map<string, Set<string>>();
+    const userLatestSeen = new Map<string, number>();
+
+    // Cluster maps
+    const ipToUsers = new Map<string, { users: Map<string, any>; latestAt: number; eventCount: number }>();
+    const deviceIdToUsers = new Map<string, { users: Map<string, any>; latestAt: number; eventCount: number }>();
+    const deviceFpToUsers = new Map<string, { users: Map<string, any>; latestAt: number; eventCount: number }>();
+
+    for (const ev of allEvents) {
+      const matchedUser = resolveCanonicalUser(ev.userId, ev.userPhone);
+      if (!matchedUser) continue;
+      const uid = String(matchedUser.id);
+      const evTime = Number(ev.createdAt) || 0;
+      userLatestSeen.set(uid, Math.max(userLatestSeen.get(uid) || 0, evTime));
+
+      const ip = String(ev.ipAddress || '').trim();
+      if (ip && ip !== 'unknown') {
+        if (!userIps.has(uid)) userIps.set(uid, new Set());
+        userIps.get(uid)!.add(ip);
+        if (!ipToUsers.has(ip)) ipToUsers.set(ip, { users: new Map(), latestAt: evTime, eventCount: 0 });
+        const bucket = ipToUsers.get(ip)!;
+        bucket.users.set(uid, matchedUser);
+        bucket.latestAt = Math.max(bucket.latestAt, evTime);
+        bucket.eventCount += 1;
+      }
+
+      const devId = String(ev.deviceId || '').trim();
+      if (devId && devId.length >= 6) {
+        if (!userDeviceIds.has(uid)) userDeviceIds.set(uid, new Set());
+        userDeviceIds.get(uid)!.add(devId);
+        if (!deviceIdToUsers.has(devId)) deviceIdToUsers.set(devId, { users: new Map(), latestAt: evTime, eventCount: 0 });
+        const bucket = deviceIdToUsers.get(devId)!;
+        bucket.users.set(uid, matchedUser);
+        bucket.latestAt = Math.max(bucket.latestAt, evTime);
+        bucket.eventCount += 1;
+      }
+
+      const devFp = String(ev.deviceFingerprint || '').trim();
+      if (devFp && devFp.length >= 6) {
+        if (!userDeviceFps.has(uid)) userDeviceFps.set(uid, new Set());
+        userDeviceFps.get(uid)!.add(devFp);
+        if (!deviceFpToUsers.has(devFp)) deviceFpToUsers.set(devFp, { users: new Map(), latestAt: evTime, eventCount: 0 });
+        const bucket = deviceFpToUsers.get(devFp)!;
+        bucket.users.set(uid, matchedUser);
+        bucket.latestAt = Math.max(bucket.latestAt, evTime);
+        bucket.eventCount += 1;
+      }
+    }
+
+    // Track users who redeemed promo codes
+    const promoRedeemerIds = new Set<string>();
+    const promoCountByUser = new Map<string, number>();
+    for (const pr of promoRedemptions) {
+      const matched = resolveCanonicalUser(pr.userId, pr.userPhone);
+      if (matched) {
+        const uid = String(matched.id);
+        promoRedeemerIds.add(uid);
+        promoCountByUser.set(uid, (promoCountByUser.get(uid) || 0) + 1);
+      }
+    }
+
+    // Detect Duplicate Bank Account Numbers, Duplicate UPI IDs, and Duplicate Aadhaar Numbers
+    const bankAccMap = new Map<string, Map<string, any>>();
+    const upiMap = new Map<string, Map<string, any>>();
+    const aadhaarMap = new Map<string, Map<string, any>>();
+
+    for (const u of allUsers) {
+      const uid = String(u.id || '');
+      const bank = u.bankDetails || {};
+      const accNorm = String(bank.accountNumber || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      if (accNorm.length >= 6) {
+        if (!bankAccMap.has(accNorm)) bankAccMap.set(accNorm, new Map());
+        bankAccMap.get(accNorm)!.set(uid, u);
+      }
+      const upiNorm = String(bank.upiId || '').trim().toLowerCase();
+      if (upiNorm.includes('@') && upiNorm.length >= 5) {
+        if (!upiMap.has(upiNorm)) upiMap.set(upiNorm, new Map());
+        upiMap.get(upiNorm)!.set(uid, u);
+      }
+    }
+
+    for (const k of allKyc) {
+      if (k.status === 'REJECTED') continue;
+      const aadhaarDigits = String(k.aadhaarNumber || '').replace(/\D/g, '');
+      if (aadhaarDigits.length === 12) {
+        const matched = resolveCanonicalUser(k.userId, k.userPhone);
+        if (matched) {
+          if (!aadhaarMap.has(aadhaarDigits)) aadhaarMap.set(aadhaarDigits, new Map());
+          aadhaarMap.get(aadhaarDigits)!.set(String(matched.id), matched);
+        }
+      }
+    }
+
+    const duplicateFinancials: Array<{
+      kind: 'BANK_ACCOUNT' | 'UPI_ID' | 'AADHAAR';
+      identifierMasked: string;
+      identifierKey: string;
+      userCount: number;
+      users: ReturnType<typeof serializeUserBrief>[];
+    }> = [];
+
+    for (const [accKey, uMap] of bankAccMap.entries()) {
+      if (uMap.size >= 2) {
+        duplicateFinancials.push({
+          kind: 'BANK_ACCOUNT',
+          identifierMasked: maskAccountNumber(accKey),
+          identifierKey: `bank:${accKey}`,
+          userCount: uMap.size,
+          users: Array.from(uMap.values()).map(serializeUserBrief),
+        });
+      }
+    }
+    for (const [upiKey, uMap] of upiMap.entries()) {
+      if (uMap.size >= 2) {
+        duplicateFinancials.push({
+          kind: 'UPI_ID',
+          identifierMasked: upiKey,
+          identifierKey: `upi:${upiKey}`,
+          userCount: uMap.size,
+          users: Array.from(uMap.values()).map(serializeUserBrief),
+        });
+      }
+    }
+    for (const [aadhaarKey, uMap] of aadhaarMap.entries()) {
+      if (uMap.size >= 2) {
+        duplicateFinancials.push({
+          kind: 'AADHAAR',
+          identifierMasked: `XXXX-XXXX-${aadhaarKey.slice(-4)}`,
+          identifierKey: `aadhaar:${aadhaarKey.slice(-4)}`,
+          userCount: uMap.size,
+          users: Array.from(uMap.values()).map(serializeUserBrief),
+        });
+      }
+    }
+
+    // Detect Self-Referral Rings (inviter and invitee share same IP or same Device ID / Fingerprint)
+    const selfReferrals: Array<{
+      id: string;
+      inviter: ReturnType<typeof serializeUserBrief>;
+      invitee: ReturnType<typeof serializeUserBrief>;
+      matchType: 'SAME_IP' | 'SAME_DEVICE' | 'BOTH';
+      sharedIps: string[];
+      sharedDevices: string[];
+    }> = [];
+    const selfReferralPairSet = new Set<string>();
+
+    for (const invitee of allUsers) {
+      const inviteeId = String(invitee.id || '');
+      let inviter: any = null;
+      const rawInviterId = String(invitee.inviterId || '').trim();
+      const rawInvitedBy = String(invitee.invitedBy || '').trim().toUpperCase();
+      if (rawInviterId && userById.has(rawInviterId)) {
+        inviter = userById.get(rawInviterId);
+      } else if (rawInvitedBy && userByInviteCode.has(rawInvitedBy)) {
+        inviter = userByInviteCode.get(rawInvitedBy);
+      } else if (rawInvitedBy && userById.has(rawInvitedBy)) {
+        inviter = userById.get(rawInvitedBy);
+      }
+      if (!inviter || String(inviter.id) === inviteeId) continue;
+
+      const inviterId = String(inviter.id);
+      const sharedIps: string[] = [];
+      const sharedDevices: string[] = [];
+
+      const inviterIpSet = userIps.get(inviterId);
+      const inviteeIpSet = userIps.get(inviteeId);
+      if (inviterIpSet && inviteeIpSet) {
+        for (const ip of inviteeIpSet) {
+          if (inviterIpSet.has(ip)) sharedIps.push(ip);
+        }
+      }
+
+      const inviterDevSet = userDeviceIds.get(inviterId);
+      const inviteeDevSet = userDeviceIds.get(inviteeId);
+      if (inviterDevSet && inviteeDevSet) {
+        for (const d of inviteeDevSet) {
+          if (inviterDevSet.has(d)) sharedDevices.push(`ID:${d.slice(0, 12)}`);
+        }
+      }
+
+      const inviterFpSet = userDeviceFps.get(inviterId);
+      const inviteeFpSet = userDeviceFps.get(inviteeId);
+      if (inviterFpSet && inviteeFpSet) {
+        for (const fp of inviteeFpSet) {
+          if (inviterFpSet.has(fp)) sharedDevices.push(`FP:${fp.slice(0, 12)}`);
+        }
+      }
+
+      if (sharedIps.length > 0 || sharedDevices.length > 0) {
+        const pairKey = `${inviterId}->${inviteeId}`;
+        if (!selfReferralPairSet.has(pairKey)) {
+          selfReferralPairSet.add(pairKey);
+          const matchType =
+            sharedIps.length > 0 && sharedDevices.length > 0
+              ? 'BOTH'
+              : sharedDevices.length > 0
+              ? 'SAME_DEVICE'
+              : 'SAME_IP';
+          selfReferrals.push({
+            id: pairKey,
+            inviter: serializeUserBrief(inviter),
+            invitee: serializeUserBrief(invitee),
+            matchType,
+            sharedIps,
+            sharedDevices,
+          });
+        }
+      }
+    }
+
+    // Build Shared IP Clusters (>= 2 distinct users)
+    const sharedIpClusters = Array.from(ipToUsers.entries())
+      .filter(([, bucket]) => bucket.users.size >= 2)
+      .map(([ip, bucket]) => {
+        const usersList = Array.from(bucket.users.values()).map(serializeUserBrief);
+        const userIdSet = new Set(usersList.map((u) => u.id));
+        const hasSelfReferral = selfReferrals.some(
+          (sr) => userIdSet.has(sr.inviter.id) && userIdSet.has(sr.invitee.id)
+        );
+        const promoRedeemersInCluster = usersList.filter((u) => promoRedeemerIds.has(u.id)).length;
+        return {
+          ip,
+          userCount: usersList.length,
+          eventCount: bucket.eventCount,
+          latestAt: bucket.latestAt,
+          hasSelfReferral,
+          hasBonusAbuse: promoRedeemersInCluster >= 2,
+          promoRedeemersInCluster,
+          users: usersList,
+        };
+      })
+      .sort((a, b) => b.userCount - a.userCount || b.latestAt - a.latestAt);
+
+    // Build Shared Device Clusters (both exact Device ID and Browser Fingerprint)
+    const sharedDeviceClusters: Array<{
+      deviceKey: string;
+      kind: 'DEVICE_ID' | 'BROWSER_FINGERPRINT';
+      userCount: number;
+      eventCount: number;
+      latestAt: number;
+      hasBonusAbuse: boolean;
+      users: ReturnType<typeof serializeUserBrief>[];
+    }> = [];
+
+    for (const [devId, bucket] of deviceIdToUsers.entries()) {
+      if (bucket.users.size >= 2) {
+        const usersList = Array.from(bucket.users.values()).map(serializeUserBrief);
+        const redeemers = usersList.filter((u) => promoRedeemerIds.has(u.id)).length;
+        sharedDeviceClusters.push({
+          deviceKey: devId,
+          kind: 'DEVICE_ID',
+          userCount: usersList.length,
+          eventCount: bucket.eventCount,
+          latestAt: bucket.latestAt,
+          hasBonusAbuse: redeemers >= 2,
+          users: usersList,
+        });
+      }
+    }
+    for (const [devFp, bucket] of deviceFpToUsers.entries()) {
+      if (bucket.users.size >= 2) {
+        const usersList = Array.from(bucket.users.values()).map(serializeUserBrief);
+        const redeemers = usersList.filter((u) => promoRedeemerIds.has(u.id)).length;
+        sharedDeviceClusters.push({
+          deviceKey: devFp,
+          kind: 'BROWSER_FINGERPRINT',
+          userCount: usersList.length,
+          eventCount: bucket.eventCount,
+          latestAt: bucket.latestAt,
+          hasBonusAbuse: redeemers >= 2,
+          users: usersList,
+        });
+      }
+    }
+    sharedDeviceClusters.sort((a, b) => b.userCount - a.userCount || b.latestAt - a.latestAt);
+
+    // Score every user who triggers at least one fraud/multi-account signal
+    const riskAccumulator = new Map<
+      string,
+      { score: number; reasons: Set<string>; linkedPeers: Set<string> }
+    >();
+    const addRisk = (uid: string, pts: number, reason: string, peerIds: string[] = []) => {
+      if (!riskAccumulator.has(uid)) {
+        riskAccumulator.set(uid, { score: 0, reasons: new Set(), linkedPeers: new Set() });
+      }
+      const entry = riskAccumulator.get(uid)!;
+      entry.score += pts;
+      entry.reasons.add(reason);
+      for (const pid of peerIds) {
+        if (pid !== uid) entry.linkedPeers.add(pid);
+      }
+    };
+
+    for (const c of sharedIpClusters) {
+      const ids = c.users.map((u) => u.id);
+      for (const u of c.users) {
+        addRisk(u.id, c.userCount >= 3 ? 35 : 25, `Same IP (${c.ip}) with ${c.userCount} IDs`, ids);
+        if (c.hasBonusAbuse && promoRedeemerIds.has(u.id)) {
+          addRisk(u.id, 25, `Multi-ID Gift Code Abuse on IP ${c.ip}`, ids);
+        }
+      }
+    }
+
+    for (const c of sharedDeviceClusters) {
+      const ids = c.users.map((u) => u.id);
+      for (const u of c.users) {
+        addRisk(
+          u.id,
+          c.kind === 'DEVICE_ID' ? 45 : 30,
+          c.kind === 'DEVICE_ID'
+            ? `Same Device ID shared across ${c.userCount} accounts`
+            : `Same Browser/Device Fingerprint across ${c.userCount} accounts`,
+          ids
+        );
+        if (c.hasBonusAbuse && promoRedeemerIds.has(u.id)) {
+          addRisk(u.id, 25, 'Multi-ID Gift Code Abuse on Same Device', ids);
+        }
+      }
+    }
+
+    for (const d of duplicateFinancials) {
+      const ids = d.users.map((u) => u.id);
+      const pts = d.kind === 'AADHAAR' ? 50 : 40;
+      const label =
+        d.kind === 'AADHAAR'
+          ? `Duplicate Aadhaar (${d.identifierMasked})`
+          : d.kind === 'UPI_ID'
+          ? `Duplicate UPI ID (${d.identifierMasked})`
+          : `Duplicate Bank Account (${d.identifierMasked})`;
+      for (const u of d.users) {
+        addRisk(u.id, pts, label, ids);
+      }
+    }
+
+    for (const sr of selfReferrals) {
+      addRisk(
+        sr.inviter.id,
+        35,
+        `Self-Referral detected with invitee ${sr.invitee.nickname} (${sr.matchType})`,
+        [sr.invitee.id]
+      );
+      addRisk(
+        sr.invitee.id,
+        35,
+        `Self-Referral detected with inviter ${sr.inviter.nickname} (${sr.matchType})`,
+        [sr.inviter.id]
+      );
+    }
+
+    const livePresenceRows = listLiveUserPresenceFromSql(500);
+    const blockedIpsList = listBlockedIpsFromSql();
+    const blockedIpSet = new Set(blockedIpsList.map((b) => b.ipAddress));
+    const livePresenceByUser = new Map<string, (typeof livePresenceRows)[number]>();
+    const nowMsReport = Date.now();
+    const last24hMs = nowMsReport - 24 * 60 * 60 * 1000;
+
+    for (const lp of livePresenceRows) {
+      const matched = resolveCanonicalUser(lp.userId, lp.userPhone);
+      if (matched) {
+        livePresenceByUser.set(String(matched.id), lp);
+      }
+    }
+
+    // Track IP hopping (3+ distinct public IPs in last 24h) & Proxy/VPN suspected flags
+    const userIps24h = new Map<string, Set<string>>();
+    const userProxySuspected = new Set<string>();
+    for (const ev of allEvents) {
+      const matched = resolveCanonicalUser(ev.userId, ev.userPhone);
+      if (!matched) continue;
+      const uid = String(matched.id);
+      const ip = String(ev.ipAddress || '').trim();
+      if (ev.createdAt >= last24hMs && ip && ip !== 'unknown' && !isPrivateOrLoopbackIp(ip)) {
+        if (!userIps24h.has(uid)) userIps24h.set(uid, new Set());
+        userIps24h.get(uid)!.add(ip);
+      }
+      if (ev.meta?.proxySuspected === true) {
+        userProxySuspected.add(uid);
+      }
+    }
+    for (const [uid, lp] of livePresenceByUser.entries()) {
+      if (lp.isProxySuspected) userProxySuspected.add(uid);
+      if (lp.ipChanges24h >= 3) {
+        addRisk(uid, 30, `Rapid IP Hopping (${lp.ipChanges24h} IP switches in 24h)`);
+      }
+    }
+    for (const [uid, ipSet24] of userIps24h.entries()) {
+      if (ipSet24.size >= 3) {
+        addRisk(uid, 30, `IP Hopping / VPN Switching (${ipSet24.size} public IPs in 24h)`);
+      }
+    }
+    for (const uid of userProxySuspected) {
+      addRisk(uid, 25, 'Proxy / VPN or Spoofed Network Header Detected');
+    }
+
+    const suspiciousUsers = Array.from(riskAccumulator.entries())
+      .map(([uid, info]) => {
+        const u = userById.get(uid);
+        if (!u) return null;
+        const clampedScore = Math.min(100, info.score);
+        const riskLevel: 'HIGH' | 'MEDIUM' | 'LOW' =
+          clampedScore >= 60 ? 'HIGH' : clampedScore >= 30 ? 'MEDIUM' : 'LOW';
+        const lp = livePresenceByUser.get(uid);
+        const currentIp = lp?.currentIp || Array.from(userIps.get(uid) || [])[0] || '';
+        const lastSeenAt = Math.max(userLatestSeen.get(uid) || 0, lp?.lastSeenAt || 0);
+        return {
+          ...serializeUserBrief(u),
+          riskScore: clampedScore,
+          riskLevel,
+          reasons: Array.from(info.reasons),
+          linkedUserCount: info.linkedPeers.size,
+          linkedUserIds: Array.from(info.linkedPeers),
+          ips: Array.from(userIps.get(uid) || []),
+          liveIp: currentIp,
+          isOnline: Boolean(lp && nowMsReport - lp.lastSeenAt <= LIVE_ONLINE_WINDOW_MS),
+          isProxySuspected: userProxySuspected.has(uid),
+          isIpBlocked: Boolean(currentIp && blockedIpSet.has(currentIp)),
+          ipChanges24h: lp?.ipChanges24h || 0,
+          deviceIds: Array.from(userDeviceIds.get(uid) || []),
+          deviceFingerprints: Array.from(userDeviceFps.get(uid) || []),
+          promoRedemptionsCount: promoCountByUser.get(uid) || 0,
+          lastSeenAt,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => b.riskScore - a.riskScore || b.linkedUserCount - a.linkedUserCount);
+
+    const frozenUsersCount = allUsers.filter(
+      (u) => u.status === 'frozen' || u.status === 'suspended'
+    ).length;
+
+    const onlineUsersCount = livePresenceRows.filter(
+      (lp) => nowMsReport - lp.lastSeenAt <= LIVE_ONLINE_WINDOW_MS
+    ).length;
+
+    return res.json({
+      success: true,
+      generatedAt: nowMsReport,
+      summary: {
+        totalUsers: allUsers.length,
+        trackedEventsCount: allEvents.length,
+        suspiciousUsersCount: suspiciousUsers.length,
+        highRiskUsersCount: suspiciousUsers.filter((u) => u.riskLevel === 'HIGH').length,
+        sharedIpClusterCount: sharedIpClusters.length,
+        sharedDeviceClusterCount: sharedDeviceClusters.length,
+        duplicateBankCount: duplicateFinancials.filter((d) => d.kind === 'BANK_ACCOUNT').length,
+        duplicateUpiCount: duplicateFinancials.filter((d) => d.kind === 'UPI_ID').length,
+        duplicateAadhaarCount: duplicateFinancials.filter((d) => d.kind === 'AADHAAR').length,
+        selfReferralCount: selfReferrals.length,
+        frozenUsersCount,
+        onlineUsersCount,
+        blockedIpsCount: blockedIpsList.length,
+        proxySuspectedCount: userProxySuspected.size,
+      },
+      sharedIpClusters,
+      sharedDeviceClusters,
+      duplicateFinancials,
+      selfReferrals,
+      suspiciousUsers,
+      recentEvents,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to build anti-fraud report.' });
+  }
+});
+
+// 3. Admin: 1-Click Freeze or Unfreeze single or multiple linked fake accounts
+app.post('/api/admin/antifraud/freeze-bulk', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    const rawUserIds = Array.isArray(req.body?.userIds) ? req.body.userIds : [];
+    const uniqueUserIds: string[] = Array.from(
+      new Set(
+        rawUserIds
+          .map((id: any) => String(id || '').trim())
+          .filter((id: string) => id.length > 0 && id.length <= 80)
+      )
+    ).slice(0, 100) as string[];
+
+    if (uniqueUserIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least one userId is required.' });
+    }
+
+    const rawStatus = String(req.body?.status || 'frozen').trim().toLowerCase();
+    const targetStatus: 'frozen' | 'active' = rawStatus === 'active' ? 'active' : 'frozen';
+
+    const combined = await getCombinedServerUsers();
+    const userById = new Map<string, any>();
+    for (const u of combined) {
+      if (u.id) userById.set(String(u.id), u);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedUserIds: string[] = [];
+
+    for (const uid of uniqueUserIds) {
+      const existing = getUserByIdOrPhoneFromSql(uid) || userById.get(uid);
+      if (!existing) continue;
+      // Never accidentally freeze an admin account via bulk cluster freeze
+      if (targetStatus === 'frozen' && String(existing.role || '').toLowerCase() === 'admin') {
+        continue;
+      }
+
+      const updated = upsertUserInSql({
+        ...existing,
+        status: targetStatus,
+        updatedAt: nowIso,
+      });
+      markUserRuntimeMutated(updated.id, updated.phone);
+      upsertUser({
+        uid: updated.id,
+        phone: updated.phone,
+        password: updated.password,
+        nickname: updated.nickname,
+        avatar: updated.avatar,
+        invitationCode: updated.invitationCode,
+        invitedBy: updated.invitedBy || undefined,
+        inviterName: updated.inviterName || undefined,
+        inviterId: updated.inviterId || undefined,
+        rechargeBalance: updated.rechargeBalance,
+        withdrawalBalance: updated.withdrawalBalance,
+        productRevenue: updated.productRevenue,
+        vipLevel: updated.vipLevel,
+        totalInvested: updated.totalInvested,
+        checkInStreak: updated.checkInStreak,
+        lastCheckInDate: updated.lastCheckInDate || undefined,
+        spinChances: updated.spinChances,
+        status: updated.status,
+        role: updated.role,
+        totalReferrals: updated.totalReferrals,
+        totalCommissionEarned: updated.totalCommissionEarned,
+        bankDetails: updated.bankDetails,
+        isExplicitZeroReset: updated.isExplicitZeroReset,
+        explicitZeroWallets: updated.explicitZeroWallets,
+        balanceUpdatedAt: updated.balanceUpdatedAt,
+        updatedAt: updated.updatedAt,
+      }).catch(() => {});
+      updatedUserIds.push(updated.id);
+    }
+
+    return res.json({
+      success: true,
+      status: targetStatus,
+      updatedCount: updatedUserIds.length,
+      updatedUserIds,
+      message:
+        targetStatus === 'frozen'
+          ? `${updatedUserIds.length} suspicious account(s) have been frozen.`
+          : `${updatedUserIds.length} account(s) have been unfrozen and restored to active.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update account statuses.' });
+  }
+});
+
+// 4. Admin: Real-Time Live User IP Monitor (5s polling target)
+app.get('/api/admin/antifraud/live-ips', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    initSqliteAntiFraudTable();
+    const adminIpInfo = extractHardenedClientIp(req);
+    const nowMs = Date.now();
+    const allUsers = await getCombinedServerUsers();
+    const liveRows = listLiveUserPresenceFromSql(400);
+    const blockedIps = listBlockedIpsFromSql();
+    const blockedMap = new Map(blockedIps.map((b) => [b.ipAddress, b]));
+
+    const userById = new Map<string, any>();
+    const userByPhone = new Map<string, any>();
+    for (const u of allUsers) {
+      if (u.id) userById.set(String(u.id), u);
+      const p10 = String(u.phone || '').replace(/\D/g, '').slice(-10);
+      if (p10.length === 10) userByPhone.set(p10, u);
+    }
+
+    // Count how many distinct users currently share each live IP
+    const liveIpCount = new Map<string, number>();
+    for (const row of liveRows) {
+      if (row.currentIp && row.currentIp !== 'unknown') {
+        liveIpCount.set(row.currentIp, (liveIpCount.get(row.currentIp) || 0) + 1);
+      }
+    }
+
+    const liveUsers = liveRows.map((row) => {
+      const p10 = String(row.userPhone || '').replace(/\D/g, '').slice(-10);
+      const matched = userById.get(row.userId) || (p10.length === 10 ? userByPhone.get(p10) : null);
+      const ageMs = Math.max(0, nowMs - row.lastSeenAt);
+      const isOnline = ageMs <= LIVE_ONLINE_WINDOW_MS;
+      const isRecent = !isOnline && ageMs <= LIVE_RECENT_WINDOW_MS;
+      const blockRec = blockedMap.get(row.currentIp) || null;
+      const resolvedUserId = matched ? String(matched.id) : row.userId;
+      const hasLiveLocation = row.latitude !== null && row.longitude !== null;
+      return {
+        userId: resolvedUserId,
+        phone: matched ? String(matched.phone || row.userPhone) : row.userPhone,
+        nickname: matched ? String(matched.nickname || row.userNickname || 'User') : (row.userNickname || 'User'),
+        status: matched ? String(matched.status || 'active') : 'active',
+        role: matched ? String(matched.role || 'user') : 'user',
+        currentIp: row.currentIp,
+        ipSubnet: row.ipSubnet || computeIpSubnet(row.currentIp),
+        previousIp: row.previousIp,
+        isProxySuspected: row.isProxySuspected,
+        ipSource: row.ipSource,
+        deviceId: row.deviceId,
+        deviceFingerprint: row.deviceFingerprint,
+        userAgent: row.userAgent,
+        activeScreen: row.activeScreen || 'home',
+        ipChanges24h: row.ipChanges24h,
+        lastSeenAt: row.lastSeenAt,
+        firstSeenAt: row.firstSeenAt,
+        secondsAgo: Math.floor(ageMs / 1000),
+        isOnline,
+        isRecent,
+        presenceStatus: isOnline ? 'ONLINE' : isRecent ? 'RECENT' : 'OFFLINE',
+        sharedLiveIpCount: liveIpCount.get(row.currentIp) || 1,
+        isBlocked: Boolean(blockRec),
+        blockReason: blockRec?.reason || '',
+        latitude: row.latitude,
+        longitude: row.longitude,
+        locationAccuracy: row.locationAccuracy,
+        locationAddress: row.locationAddress || '',
+        locationPermission: row.locationPermission || 'unknown',
+        locationUpdatedAt: row.locationUpdatedAt || 0,
+        hasLiveLocation,
+        googleMapsUrl: hasLiveLocation ? `https://www.google.com/maps?q=${row.latitude},${row.longitude}` : '',
+        liveTrackPath: `/admin?trackUser=${encodeURIComponent(resolvedUserId)}`,
+      };
+    });
+
+    const onlineUsersCount = liveUsers.filter((u) => u.isOnline).length;
+    const recentUsersCount = liveUsers.filter((u) => u.isRecent).length;
+    const liveLocationsCount = liveUsers.filter((u) => u.hasLiveLocation).length;
+
+    return res.json({
+      success: true,
+      serverTime: nowMs,
+      adminCurrentIp: adminIpInfo.ip,
+      adminIpSubnet: adminIpInfo.subnet,
+      adminIpSource: adminIpInfo.source,
+      adminProxySuspected: adminIpInfo.isProxySuspected,
+      onlineUsersCount,
+      recentUsersCount,
+      liveLocationsCount,
+      totalTrackedUsers: liveUsers.length,
+      blockedIpsCount: blockedIps.length,
+      liveUsers,
+      blockedIps,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to fetch live IP monitor.' });
+  }
+});
+
+// 4B. Admin: On-Demand Reverse Geocoding Refresh for a Tracked User
+app.post('/api/admin/antifraud/reverse-geocode', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+    const cleanUserId = String(req.body?.userId || '').trim().slice(0, 80);
+    if (!cleanUserId) {
+      return res.status(400).json({ success: false, error: 'userId is required.' });
+    }
+    const existing = getLiveUserPresenceByIdFromSql(cleanUserId);
+    if (!existing || existing.latitude === null || existing.longitude === null) {
+      return res.status(404).json({ success: false, error: 'No live GPS coordinates found for this user.' });
+    }
+    const geo = await reverseGeocodeCoordinatesServer(existing.latitude, existing.longitude);
+    if (geo.address) {
+      updateLiveUserLocationInSql({
+        userId: existing.userId,
+        userPhone: existing.userPhone,
+        userNickname: existing.userNickname,
+        currentIp: existing.currentIp,
+        ipSubnet: existing.ipSubnet,
+        isProxySuspected: existing.isProxySuspected,
+        ipSource: existing.ipSource,
+        deviceId: existing.deviceId,
+        deviceFingerprint: existing.deviceFingerprint,
+        userAgent: existing.userAgent,
+        activeScreen: existing.activeScreen,
+        latitude: existing.latitude,
+        longitude: existing.longitude,
+        locationAccuracy: existing.locationAccuracy,
+        locationAddress: geo.address,
+        locationPermission: existing.locationPermission || 'granted',
+      });
+    }
+    return res.json({
+      success: true,
+      userId: existing.userId,
+      locationAddress: geo.address || existing.locationAddress || '',
+      quotaExceeded: geo.quotaExceeded,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to refresh street address.' });
+  }
+});
+
+// 5. Admin: Instant Deep IP or Subnet Lookup
+app.get('/api/admin/antifraud/ip-lookup', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    initSqliteAntiFraudTable();
+    const rawQuery = String(req.query.ip || '').trim().replace(/[^a-fA-F0-9.:/]/g, '').slice(0, 64);
+    if (!rawQuery || rawQuery.length < 3) {
+      return res.status(400).json({ success: false, error: 'Enter a valid IP address or subnet prefix (e.g. 49.36.142.88 or 49.36.142).' });
+    }
+
+    // Strip CIDR suffix if admin entered a /24 subnet
+    const lookupPrefix = rawQuery.replace(/\.0\/24$/, '.').replace(/\/\d+$/, '');
+    const exactValidIp = normalizeValidatedIp(rawQuery);
+    const blockRec = exactValidIp ? isIpBlockedInSql(exactValidIp) : isIpBlockedInSql(rawQuery);
+
+    const allUsers = await getCombinedServerUsers();
+    const userById = new Map<string, any>();
+    const userByPhone = new Map<string, any>();
+    for (const u of allUsers) {
+      if (u.id) userById.set(String(u.id), u);
+      const p10 = String(u.phone || '').replace(/\D/g, '').slice(-10);
+      if (p10.length === 10) userByPhone.set(p10, u);
+    }
+
+    const nowMs = Date.now();
+    const liveRows = listLiveUserPresenceFromSql(500);
+    const liveUsersOnIp = liveRows
+      .filter((r) => r.currentIp === rawQuery || r.currentIp.startsWith(lookupPrefix) || r.ipSubnet === rawQuery)
+      .map((r) => {
+        const p10 = String(r.userPhone || '').replace(/\D/g, '').slice(-10);
+        const matched = userById.get(r.userId) || (p10.length === 10 ? userByPhone.get(p10) : null);
+        return {
+          userId: matched ? String(matched.id) : r.userId,
+          phone: matched ? String(matched.phone || r.userPhone) : r.userPhone,
+          nickname: matched ? String(matched.nickname || r.userNickname || 'User') : (r.userNickname || 'User'),
+          status: matched ? String(matched.status || 'active') : 'active',
+          currentIp: r.currentIp,
+          ipSubnet: r.ipSubnet,
+          isProxySuspected: r.isProxySuspected,
+          activeScreen: r.activeScreen,
+          ipChanges24h: r.ipChanges24h,
+          lastSeenAt: r.lastSeenAt,
+          isOnline: nowMs - r.lastSeenAt <= LIVE_ONLINE_WINDOW_MS,
+        };
+      });
+
+    const events = getEventsByIpOrSubnetFromSql(lookupPrefix, 120);
+    const historicalUserMap = new Map<string, any>();
+    for (const ev of events) {
+      const p10 = String(ev.userPhone || '').replace(/\D/g, '').slice(-10);
+      const matched = userById.get(ev.userId) || (p10.length === 10 ? userByPhone.get(p10) : null);
+      const uid = matched ? String(matched.id) : ev.userId;
+      if (!historicalUserMap.has(uid)) {
+        historicalUserMap.set(uid, {
+          userId: uid,
+          phone: matched ? String(matched.phone || ev.userPhone) : ev.userPhone,
+          nickname: matched ? String(matched.nickname || ev.userNickname || 'User') : (ev.userNickname || 'User'),
+          status: matched ? String(matched.status || 'active') : 'active',
+          ipAddress: ev.ipAddress,
+          eventCount: 1,
+          lastEventAt: ev.createdAt,
+          lastEventType: ev.eventType,
+        });
+      } else {
+        const entry = historicalUserMap.get(uid)!;
+        entry.eventCount += 1;
+        if (ev.createdAt > entry.lastEventAt) {
+          entry.lastEventAt = ev.createdAt;
+          entry.lastEventType = ev.eventType;
+        }
+      }
+    }
+
+    const recentRegistrations24h = exactValidIp
+      ? countRecentRegistrationsByIpFromSql(exactValidIp, 24 * 60 * 60 * 1000)
+      : 0;
+
+    return res.json({
+      success: true,
+      serverTime: nowMs,
+      query: rawQuery,
+      normalizedIp: exactValidIp || rawQuery,
+      subnet: exactValidIp ? computeIpSubnet(exactValidIp) : '',
+      isPrivateIp: exactValidIp ? isPrivateOrLoopbackIp(exactValidIp) : false,
+      isBlocked: Boolean(blockRec),
+      blockInfo: blockRec,
+      recentRegistrations24h,
+      liveUsersOnIp,
+      historicalUsersOnIp: Array.from(historicalUserMap.values()),
+      recentEvents: events.slice(0, 60),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to lookup IP address.' });
+  }
+});
+
+// 6. Admin: Hard-Block an IP Address
+app.post('/api/admin/antifraud/block-ip', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    initSqliteAntiFraudTable();
+    const cleanIp = normalizeValidatedIp(req.body?.ip || req.body?.ipAddress);
+    if (!cleanIp) {
+      return res.status(400).json({ success: false, error: 'Please provide a valid IPv4 or IPv6 address to block.' });
+    }
+
+    const adminIpInfo = extractHardenedClientIp(req);
+    if (cleanIp === adminIpInfo.ip && !req.body?.forceAllowSelf) {
+      return res.status(400).json({
+        success: false,
+        error: `Safety guard: You cannot block your own current Admin IP (${adminIpInfo.ip}).`,
+      });
+    }
+
+    const reason = String(req.body?.reason || 'Blocked by Admin Security Monitor').trim().slice(0, 200);
+    const record = blockIpInSql(cleanIp, reason, 'Admin');
+    const blockedIps = listBlockedIpsFromSql();
+
+    return res.json({
+      success: true,
+      blocked: record,
+      blockedIps,
+      message: `IP ${cleanIp} has been hard-blocked across registration, login, withdrawal, P2P, and promo redemptions.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to block IP address.' });
+  }
+});
+
+// 7. Admin: Unblock an IP Address
+app.post('/api/admin/antifraud/unblock-ip', async (req, res) => {
+  try {
+    if (!(await isValidAdminShopPin(req))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized admin request. Invalid Admin PIN.' });
+    }
+
+    initSqliteAntiFraudTable();
+    const rawIp = String(req.body?.ip || req.body?.ipAddress || '').trim();
+    const cleanIp = normalizeValidatedIp(rawIp) || rawIp.replace(/[^a-fA-F0-9.:]/g, '').slice(0, 64);
+    if (!cleanIp) {
+      return res.status(400).json({ success: false, error: 'IP address is required to unblock.' });
+    }
+
+    const removed = unblockIpInSql(cleanIp);
+    const blockedIps = listBlockedIpsFromSql();
+
+    return res.json({
+      success: true,
+      removed,
+      blockedIps,
+      message: removed
+        ? `IP ${cleanIp} has been unblocked and restored.`
+        : `IP ${cleanIp} was not in the blocklist.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to unblock IP address.' });
+  }
 });
 
 function resolveServerPort(): number {
@@ -8851,16 +13122,16 @@ async function startServer() {
           saveServerOrders(validOrders);
           console.log(`[Cloud SQL] Preserved & synced ${validOrders.length} live persistent orders from database.`);
 
-          // 4. Promo Codes: Cloud SQL is the persistent source of truth
+          // 4. Promo Codes: Cloud SQL is the persistent source of truth + auto-expire any past-midnight codes
           const sqlPromos = await getAllDbPromoCodes();
           if (sqlPromos.length === 0) {
-            const diskPromos = loadServerPromoCodes();
+            const diskPromos = sweepAndExpireAllPromoCodes();
             for (const p of diskPromos) {
               await upsertDbPromoCode(p);
             }
           } else {
-            saveServerPromoCodes(sqlPromos);
-            console.log(`[Cloud SQL] Preserved & synced ${sqlPromos.length} live persistent promo codes from database.`);
+            const expiredChecked = sweepAndExpireAllPromoCodes(sqlPromos);
+            console.log(`[Cloud SQL] Preserved & synced ${expiredChecked.length} live persistent promo codes from database.`);
           }
 
           // 5. Products: Cloud SQL is the persistent source of truth

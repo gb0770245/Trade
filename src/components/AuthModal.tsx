@@ -1,6 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Smartphone, Lock, Eye, EyeOff, User as UserIcon, KeyRound, X, ShieldCheck, ArrowLeft, CheckCircle2, Gift, AlertCircle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import {
+  getLocationPermissionState,
+  isLocationExemptPhone,
+  requestSingleGpsPosition,
+  type AuthGpsLocation,
+} from '../utils/liveLocation';
 
 interface Props {
   initialMode?: 'login' | 'register' | 'forgot';
@@ -70,6 +76,45 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
   const [isLoading, setIsLoading] = useState(false);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [gpsLocation, setGpsLocation] = useState<AuthGpsLocation | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<'idle' | 'requesting' | 'verified' | 'denied'>('idle');
+
+  useEffect(() => {
+    if (isLocationExemptPhone(phone)) return;
+    let active = true;
+    (async () => {
+      const perm = await getLocationPermissionState();
+      if (!active) return;
+      if (perm === 'granted') {
+        try {
+          const pos = await requestSingleGpsPosition();
+          if (active) {
+            setGpsLocation(pos);
+            setGpsStatus('verified');
+          }
+        } catch {}
+      } else if (perm === 'denied') {
+        setGpsStatus('denied');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRequestMandatoryLocation = async (): Promise<AuthGpsLocation | null> => {
+    setGpsStatus('requesting');
+    try {
+      const pos = await requestSingleGpsPosition();
+      setGpsLocation(pos);
+      setGpsStatus('verified');
+      return pos;
+    } catch {
+      setGpsLocation(null);
+      setGpsStatus('denied');
+      return null;
+    }
+  };
 
   // Live lookup of sponsor name based on invite code
   useEffect(() => {
@@ -219,7 +264,19 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
 
       setIsLoading(true);
       try {
-        const ok = await login(cleanPhone, password);
+        const locationExempt = isLocationExemptPhone(cleanPhone);
+        let verifiedLoc: AuthGpsLocation | null = locationExempt ? null : gpsLocation;
+        if (!locationExempt && !verifiedLoc) {
+          verifiedLoc = await handleRequestMandatoryLocation();
+        }
+        if (!locationExempt && !verifiedLoc) {
+          const msg = 'Live GPS location is mandatory to log in. Please allow Location permission on your phone and try again.';
+          setAuthError(msg);
+          showToast(msg, 'error');
+          setIsLoading(false);
+          return;
+        }
+        const ok = await login(cleanPhone, password, verifiedLoc);
         if (ok) {
           setAuthError(null);
           if (onClose) onClose();
@@ -267,6 +324,19 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
 
       setIsLoading(true);
       try {
+        const locationExempt = isLocationExemptPhone(cleanPhone);
+        let verifiedLoc: AuthGpsLocation | null = locationExempt ? null : gpsLocation;
+        if (!locationExempt && !verifiedLoc) {
+          verifiedLoc = await handleRequestMandatoryLocation();
+        }
+        if (!locationExempt && !verifiedLoc) {
+          const msg = 'Live GPS location is mandatory to create an account. Please allow Location permission on your phone and try again.';
+          setAuthError(msg);
+          showToast(msg, 'error');
+          setIsLoading(false);
+          return;
+        }
+
         // Strict verification when SMS OTP is active
         if (isOtpRequired) {
           const verifyRes = await fetch('/api/verify-otp', {
@@ -279,7 +349,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
           });
           const verifyData = await verifyRes.json();
           if (!verifyRes.ok || !verifyData.success) {
-            const msg = verifyData.error || 'Wrong OTP (गलत OTP). Please enter the correct code.';
+            const msg = verifyData.error || 'Wrong OTP. Please enter the correct code.';
             setAuthError(msg);
             showToast(msg, 'error');
             setIsLoading(false);
@@ -287,7 +357,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
           }
         }
 
-        const ok = await register(cleanPhone, password, nickname.trim(), inviteCode.trim().toUpperCase());
+        const ok = await register(cleanPhone, password, nickname.trim(), inviteCode.trim().toUpperCase(), verifiedLoc);
         if (ok) {
           setAuthError(null);
           if (onClose) onClose();
@@ -351,7 +421,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
           setAuthError(null);
           setMode('login');
         } else {
-          const msg = resetData.error || 'Wrong OTP (गलत OTP). Password reset denied.';
+          const msg = resetData.error || 'Wrong OTP. Password reset denied.';
           setAuthError(msg);
           showToast(msg, 'error');
         }
@@ -660,7 +730,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
                         </div>
                         <div>
                           <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 uppercase tracking-wider">
-                            Invited By (रेफरल किसका है)
+                            Invited By
                           </div>
                           <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
                             <span>{sponsorDetails.name}</span>
@@ -683,7 +753,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
                 {sponsorDetails && !sponsorDetails.valid && inviteCode.trim().length >= 3 && !isValidatingSponsor && (
                   <div className="mt-2 p-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-300 text-[11px] flex items-center gap-1.5 animate-in fade-in">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>Referral code <strong>{inviteCode}</strong> ke liye koi user nahi mila. Please check code.</span>
+                    <span>No user found for referral code <strong>{inviteCode}</strong>. Please check the code.</span>
                   </div>
                 )}
               </div>
@@ -842,7 +912,7 @@ export const AuthModal: React.FC<Props> = ({ initialMode = 'login', onClose }) =
           {/* Submit Action Button */}
           <button
             type="submit"
-            disabled={isLoading}
+            disabled={isLoading || gpsStatus === 'requesting'}
             className={`w-full py-3.5 mt-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all active:scale-[0.99] flex items-center justify-center gap-2 ${style.btn}`}
           >
             {isLoading ? (

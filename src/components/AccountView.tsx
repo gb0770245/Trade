@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import {
   ChevronLeft,
-  Settings,
-  Edit3,
   Copy,
   CheckCircle2,
   ChevronRight,
+  Clock,
+  AlertCircle,
   Crown,
   Sparkles,
   Wallet,
@@ -33,6 +33,7 @@ import {
   Calendar,
   Ticket,
   ArrowLeftRight,
+  IdCard,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 import { VIP_TIERS } from '../data/mockData';
@@ -45,19 +46,18 @@ export const AccountView: React.FC = () => {
     openModal,
     openRewardsModal,
     logout,
-    updateNickname,
     goBack,
     showToast,
     theme,
     setIsAdminView,
     platformSettings,
+    userKyc,
   } = useApp();
+  const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
   const [copiedId, setCopiedId] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
-  const [showEditModal, setShowEditModal] = useState(false);
   const [showCompanyModal, setShowCompanyModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
-  const [newNickname, setNewNickname] = useState(user?.nickname || 'gaurav');
 
   const tier1Rate = platformSettings?.tier1Commission ?? 10;
   const tier2Rate = platformSettings?.tier2Commission ?? 3;
@@ -81,35 +81,10 @@ export const AccountView: React.FC = () => {
     ? Math.min(100, Math.round(((user?.totalInvested || 0) / nextTier.minInvestment) * 100))
     : 100;
 
-  const handleOpenEditModal = () => {
-    setShowEditModal(true);
-    if (typeof window !== 'undefined') {
-      window.history.pushState({ appletSubView: 'account-settings' }, '');
-    }
-  };
-
-  const handleCloseEditModal = () => {
-    if (typeof window !== 'undefined' && window.history.state?.appletSubView === 'account-settings') {
-      window.history.back();
-    } else {
-      setShowEditModal(false);
-    }
-  };
-
-  React.useEffect(() => {
-    const handlePop = () => {
-      if (showEditModal) {
-        setShowEditModal(false);
-      }
-    };
-    window.addEventListener('popstate', handlePop);
-    return () => window.removeEventListener('popstate', handlePop);
-  }, [showEditModal]);
-
   // Lock background page scroll when local AccountView modals are open
   React.useEffect(() => {
     if (typeof document === 'undefined') return;
-    if (showEditModal || showCompanyModal || showRulesModal) {
+    if (showCompanyModal || showRulesModal) {
       const scrollY = window.scrollY;
       document.body.style.overflow = 'hidden';
       document.body.style.overscrollBehavior = 'none';
@@ -123,7 +98,7 @@ export const AccountView: React.FC = () => {
         window.scrollTo(0, scrollY);
       };
     }
-  }, [showEditModal, showCompanyModal, showRulesModal]);
+  }, [showCompanyModal, showRulesModal]);
 
   const handleCopyId = () => {
     if (!user) return;
@@ -141,20 +116,14 @@ export const AccountView: React.FC = () => {
     setTimeout(() => setCopiedInvite(false), 2000);
   };
 
-  const handleSaveNickname = (e: React.FormEvent) => {
-    e.preventDefault();
-    updateNickname(newNickname);
-    handleCloseEditModal();
-  };
-
   return (
     <div className="pb-24 animate-in fade-in duration-300">
-      {/* Top Header Bar matching Screenshot 7 */}
+      {/* Top Header Bar */}
       <header className="px-4 py-3.5 flex items-center justify-between border-b border-slate-100 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 backdrop-blur-md sticky top-0 z-30">
         <button
           type="button"
           onClick={goBack}
-          className="p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          className="p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           aria-label="Back to Previous Page"
         >
           <ChevronLeft className="w-6 h-6 text-slate-700 dark:text-slate-200" />
@@ -162,14 +131,7 @@ export const AccountView: React.FC = () => {
 
         <h2 className="text-base font-bold text-slate-800 dark:text-slate-100">My Account</h2>
 
-        <button
-          type="button"
-          onClick={handleOpenEditModal}
-          className="p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-          aria-label="Settings"
-        >
-          <Settings className="w-5 h-5 text-slate-700 dark:text-slate-200" />
-        </button>
+        <div className="w-8" aria-hidden="true" />
       </header>
 
       {/* User Profile Card */}
@@ -204,14 +166,47 @@ export const AccountView: React.FC = () => {
                     className="w-full h-full object-contain select-none"
                   />
                 </div>
-                <div>
-                  <h3 className="text-lg font-extrabold capitalize">{user.nickname}</h3>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-lg font-extrabold capitalize truncate max-w-[175px]">
+                      {user.nickname}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => openModal('kyc')}
+                      className={`inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer hover:underline ${
+                        kycStatus === 'APPROVED'
+                          ? 'text-emerald-300'
+                          : kycStatus === 'PENDING'
+                          ? 'text-amber-300'
+                          : 'text-rose-300'
+                      }`}
+                      title="View or complete Aadhaar KYC"
+                    >
+                      {kycStatus === 'APPROVED' ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Verified</span>
+                        </>
+                      ) : kycStatus === 'PENDING' ? (
+                        <>
+                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          <span>Pending</span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Unverified</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                   <div className="flex items-center gap-1.5 mt-0.5">
                     <span className="text-xs text-teal-200 font-mono">ID {user.id}</span>
                     <button
                       type="button"
                       onClick={handleCopyId}
-                      className="p-1 rounded hover:bg-white/10 text-teal-300"
+                      className="p-1 rounded hover:bg-white/10 text-teal-300 cursor-pointer"
                       title="Copy ID"
                     >
                       {copiedId ? <CheckCircle2 className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
@@ -228,7 +223,7 @@ export const AccountView: React.FC = () => {
                       <button
                         type="button"
                         onClick={handleCopyInvite}
-                        className="p-0.5 rounded hover:bg-white/15 text-amber-300 ml-0.5"
+                        className="p-0.5 rounded hover:bg-white/15 text-amber-300 ml-0.5 cursor-pointer"
                         title="Copy Referral Code"
                       >
                         {copiedInvite ? <CheckCircle2 className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
@@ -245,15 +240,6 @@ export const AccountView: React.FC = () => {
                   </div>
                 </div>
               </div>
-
-              <button
-                type="button"
-                onClick={handleOpenEditModal}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/20 hover:bg-white/30 text-xs font-semibold backdrop-blur-sm transition-colors self-start"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Edit</span>
-              </button>
             </div>
 
             {/* Total Balance + 3 Wallets Strip (Add Money, Withdrawal, Product Income) */}
@@ -425,6 +411,65 @@ export const AccountView: React.FC = () => {
               <ChevronRight className="w-3.5 h-3.5" />
             </span>
           </button>
+
+          {/* Aadhaar KYC Verification Strip */}
+          <button
+            type="button"
+            onClick={() => openModal('kyc')}
+            className="w-full mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 group cursor-pointer active:scale-[0.99] transition-transform"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-2xl text-white flex items-center justify-center shadow-md shrink-0 group-hover:scale-105 transition-transform ${
+                  kycStatus === 'APPROVED'
+                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/20'
+                    : kycStatus === 'PENDING'
+                    ? 'bg-gradient-to-br from-amber-500 to-orange-500 shadow-amber-500/20'
+                    : kycStatus === 'REJECTED'
+                    ? 'bg-gradient-to-br from-rose-500 to-red-600 shadow-rose-500/20'
+                    : 'bg-gradient-to-br from-indigo-500 to-blue-600 shadow-indigo-500/20'
+                }`}
+              >
+                <IdCard className="w-4 h-4" />
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-xs font-extrabold text-slate-800 dark:text-slate-100 truncate">
+                  Aadhaar KYC Verification
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  {kycStatus === 'APPROVED'
+                    ? 'Verified · P2P & Withdrawal Unlocked'
+                    : kycStatus === 'PENDING'
+                    ? 'Submitted · Waiting for Admin Verification'
+                    : kycStatus === 'REJECTED'
+                    ? 'Rejected · Tap to Re-submit Aadhaar Details'
+                    : 'Required for P2P Transfer & Bank Withdrawal'}
+                </div>
+              </div>
+            </div>
+            <span
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 ${
+                kycStatus === 'APPROVED'
+                  ? 'bg-emerald-600 text-white'
+                  : kycStatus === 'PENDING'
+                  ? 'bg-amber-500 text-slate-950'
+                  : kycStatus === 'REJECTED'
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+              }`}
+            >
+              <span>
+                {kycStatus === 'APPROVED'
+                  ? 'Verified'
+                  : kycStatus === 'PENDING'
+                  ? 'Pending'
+                  : kycStatus === 'REJECTED'
+                  ? 'Re-submit'
+                  : 'Complete KYC'}
+              </span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </span>
+          </button>
         </div>
 
         {/* Dedicated Official Gift Card Voucher Banner Strip in Account */}
@@ -468,7 +513,7 @@ export const AccountView: React.FC = () => {
                 <span className="text-[9px] bg-emerald-500 text-white font-bold px-1.5 py-0.2 rounded">Fast</span>
               </div>
               <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                Install on phone · Claim $1.00 App Bonus & zero lag
+                Install on phone for instant access & zero lag
               </div>
             </div>
           </div>
@@ -578,6 +623,53 @@ export const AccountView: React.FC = () => {
         </div>
 
         <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+          {/* KYC Verification */}
+          <button
+            type="button"
+            onClick={() => openModal('kyc')}
+            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                <IdCard className="w-4 h-4" />
+              </div>
+              <div className="text-left">
+                <span className="font-bold text-slate-800 dark:text-slate-200">KYC Verification (Aadhaar)</span>
+                <span className="text-[10px] text-slate-400 block">
+                  {kycStatus === 'APPROVED'
+                    ? 'Verified by Admin'
+                    : kycStatus === 'PENDING'
+                    ? 'Under Admin review'
+                    : kycStatus === 'REJECTED'
+                    ? 'Rejected — tap to re-submit'
+                    : 'Submit Aadhaar front/back, name & DOB'}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 text-slate-400">
+              <span
+                className={`text-[11px] font-bold whitespace-nowrap ${
+                  kycStatus === 'APPROVED'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : kycStatus === 'PENDING'
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : kycStatus === 'REJECTED'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-indigo-600 dark:text-indigo-400'
+                }`}
+              >
+                {kycStatus === 'APPROVED'
+                  ? 'Verified'
+                  : kycStatus === 'PENDING'
+                  ? 'Pending'
+                  : kycStatus === 'REJECTED'
+                  ? 'Re-submit'
+                  : 'Verify Now'}
+              </span>
+              <ChevronRight className="w-4 h-4" />
+            </div>
+          </button>
+
           {/* History */}
           <button
             type="button"
@@ -758,7 +850,7 @@ export const AccountView: React.FC = () => {
                     Official App
                   </span>
                 </div>
-                <p className="text-[10px] text-slate-500 dark:text-slate-400">Install directly onto phone · $1.00 Bonus</p>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">Install directly onto phone</p>
               </div>
             </div>
             <ChevronRight className="w-4 h-4 text-slate-400" />
@@ -780,49 +872,6 @@ export const AccountView: React.FC = () => {
           </button>
         </div>
       </div>
-
-      {/* Edit Profile Modal */}
-      {showEditModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-sm rounded-3xl p-6 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 text-slate-800 dark:text-slate-100 shadow-2xl">
-            <div className="flex justify-between items-center pb-3 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="text-base font-bold">Edit Profile</h3>
-              <button onClick={handleCloseEditModal} className="text-slate-400 hover:text-slate-600">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <form onSubmit={handleSaveNickname} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
-                  Change Nickname
-                </label>
-                <input
-                  type="text"
-                  value={newNickname}
-                  onChange={(e) => setNewNickname(e.target.value)}
-                  placeholder="Enter new nickname"
-                  className="w-full text-xs p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 outline-none"
-                  required
-                />
-              </div>
-
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs space-y-1">
-                <div className="text-slate-400">Mobile Number:</div>
-                <div className="font-mono font-bold text-slate-700 dark:text-slate-300">
-                  {user?.phone ? `+91 ${user.phone}` : '—'}
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-3 rounded-xl bg-teal-700 text-white font-bold text-xs hover:bg-teal-800 transition-colors shadow-md"
-              >
-                Save Changes
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* Rules / Guide Modal */}
       {showRulesModal && (

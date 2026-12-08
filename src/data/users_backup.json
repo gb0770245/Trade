@@ -1,5 +1,169 @@
 [
   {
+    "id": "usr-smoke-fraud-2",
+    "phone": "9000022222",
+    "password": "pass123",
+    "nickname": "Smoke FakeID",
+    "avatar": "HD",
+    "invitationCode": "SMKINV2",
+    "invitedBy": "SMKINV1",
+    "inviterName": "Smoke Inviter",
+    "inviterId": "usr-smoke-fraud-1",
+    "rechargeBalance": 0,
+    "withdrawalBalance": 0,
+    "productRevenue": 0,
+    "vipLevel": 0,
+    "totalInvested": 0,
+    "checkInStreak": 0,
+    "lastCheckInDate": null,
+    "spinChances": 0,
+    "status": "active",
+    "role": "user",
+    "totalReferrals": 0,
+    "totalCommissionEarned": 0,
+    "bankDetails": {
+      "accountHolder": "Fraud Tester",
+      "bankName": "Test Bank",
+      "accountNumber": "998877665544",
+      "ifscCode": "SBIN0001234",
+      "upiId": "smokefraud@upi"
+    },
+    "isDeleted": false,
+    "isExplicitZeroReset": false,
+    "explicitZeroWallets": [],
+    "redeemedCodes": [],
+    "createdAt": "2026-12-07T20:10:38.146Z",
+    "updatedAt": "2026-12-07T20:10:38.146Z"
+  },
+  {
+    "id": "usr-smoke-fraud-1",
+    "phone": "9000011111",
+    "password": "pass123",
+    "nickname": "Smoke Inviter",
+    "avatar": "HD",
+    "invitationCode": "SMKINV1",
+    "invitedBy": null,
+    "inviterName": null,
+    "inviterId": null,
+    "rechargeBalance": 0,
+    "withdrawalBalance": 0,
+    "productRevenue": 0,
+    "vipLevel": 0,
+    "totalInvested": 0,
+    "checkInStreak": 0,
+    "lastCheckInDate": null,
+    "spinChances": 0,
+    "status": "active",
+    "role": "user",
+    "totalReferrals": 1,
+    "totalCommissionEarned": 0,
+    "bankDetails": {
+      "accountHolder": "Fraud Tester",
+      "bankName": "Test Bank",
+      "accountNumber": "998877665544",
+      "ifscCode": "SBIN0001234",
+      "upiId": "smokefraud@upi"
+    },
+    "isDeleted": false,
+    "isExplicitZeroReset": false,
+    "explicitZeroWallets": [],
+    "redeemedCodes": [],
+    "createdAt": "2026-12-07T20:10:38.146Z",
+    "updatedAt": "2026-12-07T20:10:38.146Z"
+  },
+  {
+    "id": "usr-smoke-hd-9999900003",
+    "phone": "9999900003",
+    "password": "password123",
+    "nickname": "SmokeHelpUser",
+    "avatar": "HD",
+    "invitationCode": "SMKHD",
+    "invitedBy": null,
+    "inviterName": null,
+    "inviterId": null,
+    "rechargeBalance": 25,
+    "withdrawalBalance": 40,
+    "productRevenue": 0,
+    "vipLevel": 0,
+    "totalInvested": 0,
+    "checkInStreak": 0,
+    "lastCheckInDate": null,
+    "spinChances": 0,
+    "status": "active",
+    "role": "user",
+    "totalReferrals": 0,
+    "totalCommissionEarned": 0,
+    "bankDetails": null,
+    "isDeleted": false,
+    "isExplicitZeroReset": false,
+    "explicitZeroWallets": [],
+    "balanceUpdatedAt": "2026-12-07T19:19:47.510Z",
+    "createdAt": "2026-12-07T19:19:47.510Z",
+    "updatedAt": "2026-12-07T19:19:47.510Z",
+    "redeemedCodes": []
+  },
+  {
+    "id": "usr-smoke-exp-9999900002",
+    "phone": "9999900002",
+    "password": "password123",
+    "nickname": "SmokeExpTest",
+    "avatar": "HD",
+    "invitationCode": "SMK98",
+    "invitedBy": null,
+    "inviterName": null,
+    "inviterId": null,
+    "rechargeBalance": 0,
+    "withdrawalBalance": 0,
+    "productRevenue": 0,
+    "vipLevel": 0,
+    "totalInvested": 0,
+    "checkInStreak": 0,
+    "lastCheckInDate": null,
+    "spinChances": 0,
+    "status": "active",
+    "role": "user",
+    "totalReferrals": 0,
+    "totalCommissionEarned": 0,
+    "bankDetails": null,
+    "isDeleted": false,
+    "isExplicitZeroReset": false,
+    "explicitZeroWallets": [],
+    "createdAt": "2026-12-05T05:52:31.334Z",
+    "updatedAt": "2026-12-05T05:52:31.334Z",
+    "redeemedCodes": []
+  },
+  {
+    "id": "usr-smoke-daily-9999900001",
+    "phone": "9999900001",
+    "password": "password123",
+    "nickname": "SmokeTestDaily",
+    "avatar": "HD",
+    "invitationCode": "SMK99",
+    "invitedBy": null,
+    "inviterName": null,
+    "inviterId": null,
+    "rechargeBalance": 0,
+    "withdrawalBalance": 10,
+    "productRevenue": 0,
+    "vipLevel": 0,
+    "totalInvested": 0,
+    "checkInStreak": 0,
+    "lastCheckInDate": null,
+    "spinChances": 0,
+    "status": "active",
+    "role": "user",
+    "totalReferrals": 0,
+    "totalCommissionEarned": 0,
+    "bankDetails": null,
+    "isDeleted": false,
+    "isExplicitZeroReset": false,
+    "explicitZeroWallets": [],
+    "balanceUpdatedAt": "2026-12-05T05:39:21.047Z",
+    "createdAt": "2026-12-05T05:39:21.047Z",
+    "updatedAt": "2026-12-05T05:39:21.047Z",
+    "redeemedCodes": []
+  },
+  {
     "id": "104473",
     "phone": "7380848302",
     "password": "kushvaha",
@@ -26,7 +190,8 @@
     "createdAt": "2026-11-03T17:37:51.313Z",
     "updatedAt": "2026-11-16T08:41:19.568Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "283754",
@@ -55,7 +220,8 @@
     "createdAt": "2026-11-03T13:41:33.192Z",
     "updatedAt": "2026-11-16T08:41:19.567Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "612104",
@@ -84,7 +250,8 @@
     "createdAt": "2026-11-03T10:58:03.386Z",
     "updatedAt": "2026-11-16T08:41:19.566Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "618717",
@@ -113,7 +280,8 @@
     "createdAt": "2026-11-03T10:40:27.922Z",
     "updatedAt": "2026-11-16T08:41:19.569Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "684973",
@@ -142,7 +310,8 @@
     "createdAt": "2026-11-03T10:38:02.713Z",
     "updatedAt": "2026-11-16T08:41:19.570Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "959918",
@@ -171,7 +340,8 @@
     "createdAt": "2026-11-03T10:31:25.611Z",
     "updatedAt": "2026-11-16T08:41:19.571Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "142988",
@@ -200,7 +370,8 @@
     "createdAt": "2026-11-03T10:20:53.407Z",
     "updatedAt": "2026-11-16T08:41:19.572Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "787126",
@@ -229,7 +400,8 @@
     "createdAt": "2026-11-03T10:15:56.676Z",
     "updatedAt": "2026-11-16T08:41:19.571Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "109378",
@@ -258,7 +430,8 @@
     "createdAt": "2026-11-03T10:09:36.547Z",
     "updatedAt": "2026-11-16T08:41:19.573Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "300775",
@@ -287,7 +460,8 @@
     "createdAt": "2026-11-03T10:01:42.630Z",
     "updatedAt": "2026-11-16T08:41:19.574Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "569973",
@@ -360,7 +534,8 @@
     "createdAt": "2026-11-02T07:23:13.773Z",
     "updatedAt": "2026-11-16T08:41:19.578Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "962228",
@@ -389,7 +564,8 @@
     "createdAt": "2026-11-02T05:14:28.059Z",
     "updatedAt": "2026-11-16T08:41:19.575Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "833656",
@@ -418,7 +594,8 @@
     "createdAt": "2026-11-02T02:30:01.775Z",
     "updatedAt": "2026-11-16T08:41:19.577Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "876089",
@@ -447,7 +624,8 @@
     "createdAt": "2026-11-02T01:29:31.604Z",
     "updatedAt": "2026-11-16T08:41:19.576Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "935211",
@@ -586,7 +764,8 @@
     "createdAt": "2026-11-01T20:45:33.180Z",
     "updatedAt": "2026-11-16T08:41:19.576Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "406332",
@@ -660,7 +839,8 @@
     "createdAt": "2026-11-01T07:33:04.366Z",
     "updatedAt": "2026-11-17T14:30:23.276Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "644029",
@@ -721,7 +901,8 @@
     "createdAt": "2026-11-01T02:54:15.104Z",
     "updatedAt": "2026-11-16T08:41:19.586Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "812624",
@@ -750,7 +931,8 @@
     "createdAt": "2026-11-01T00:22:37.863Z",
     "updatedAt": "2026-11-16T08:41:19.585Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "752520",
@@ -779,7 +961,8 @@
     "createdAt": "2026-11-01T00:22:37.753Z",
     "updatedAt": "2026-11-17T14:30:23.275Z",
     "isExplicitZeroReset": false,
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "453665",
@@ -815,7 +998,8 @@
     "updatedAt": "2026-11-17T14:40:51.914Z",
     "isExplicitZeroReset": false,
     "balanceUpdatedAt": "2026-11-17T14:40:51.914Z",
-    "explicitZeroWallets": []
+    "explicitZeroWallets": [],
+    "redeemedCodes": []
   },
   {
     "id": "833863",
@@ -828,7 +1012,7 @@
     "inviterName": "gaurav",
     "inviterId": "833863",
     "rechargeBalance": 0,
-    "withdrawalBalance": 1989,
+    "withdrawalBalance": 1987.01,
     "productRevenue": 0,
     "vipLevel": 1,
     "totalInvested": 0,
@@ -849,8 +1033,14 @@
     "isDeleted": false,
     "isExplicitZeroReset": false,
     "createdAt": "2026-10-31T03:08:35.291Z",
-    "updatedAt": "2026-11-17T14:40:51.914Z",
-    "balanceUpdatedAt": "2026-11-17T14:40:51.914Z",
-    "explicitZeroWallets": []
+    "updatedAt": "2026-12-05T04:54:05.958Z",
+    "balanceUpdatedAt": "2026-12-05T04:54:05.958Z",
+    "explicitZeroWallets": [
+      "rechargeBalance",
+      "productRevenue",
+      "totalInvested",
+      "totalCommissionEarned"
+    ],
+    "redeemedCodes": []
   }
 ]

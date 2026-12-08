@@ -212,11 +212,17 @@ export async function initPostgresSchema() {
         title TEXT NOT NULL,
         content TEXT NOT NULL,
         type TEXT DEFAULT 'info',
+        tag TEXT DEFAULT 'Official',
         date TEXT,
+        is_important BOOLEAN DEFAULT FALSE,
+        attachments_json TEXT DEFAULT '[]',
         is_active BOOLEAN DEFAULT TRUE,
         priority INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT NOW()
       );
+      ALTER TABLE notices ADD COLUMN IF NOT EXISTS tag TEXT DEFAULT 'Official';
+      ALTER TABLE notices ADD COLUMN IF NOT EXISTS is_important BOOLEAN DEFAULT FALSE;
+      ALTER TABLE notices ADD COLUMN IF NOT EXISTS attachments_json TEXT DEFAULT '[]';
     `);
     console.log('[PostgreSQL] Database schema tables verified and ready.');
   } catch (err) {

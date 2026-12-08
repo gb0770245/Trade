@@ -6,9 +6,13 @@
     "maxUses": 500,
     "usedCount": 15,
     "usedBy": [],
-    "expiresAt": null,
-    "isActive": true,
-    "createdAt": "2026-10-31T03:08:35.685Z"
+    "expiresAt": "2026-10-31T18:29:59.999Z",
+    "isActive": false,
+    "createdAt": "2026-10-31T03:08:35.685Z",
+    "validDateIST": "2026-10-31",
+    "isExpired": true,
+    "expiredAt": "2026-10-31T18:29:59.999Z",
+    "expiredReason": "AUTO_EXPIRED_MIDNIGHT_IST"
   },
   {
     "id": "promo-nexa2026",
@@ -17,8 +21,12 @@
     "maxUses": 1000,
     "usedCount": 42,
     "usedBy": [],
-    "expiresAt": null,
-    "isActive": true,
-    "createdAt": "2026-10-31T03:08:35.635Z"
+    "expiresAt": "2026-10-31T18:29:59.999Z",
+    "isActive": false,
+    "createdAt": "2026-10-31T03:08:35.635Z",
+    "validDateIST": "2026-10-31",
+    "isExpired": true,
+    "expiredAt": "2026-10-31T18:29:59.999Z",
+    "expiredReason": "AUTO_EXPIRED_MIDNIGHT_IST"
   }
 ]

@@ -98,37 +98,47 @@ export const VIP_TIERS: VIPTier[] = [
   },
 ];
 
-export const INITIAL_NOTICES: NoticeItem[] = [
-  {
-    id: 'n-1',
-    title: 'Dividend Distribution for Clean Hydrogen Alpha Completed',
-    content: 'Today’s daily returns of $240.80 per VIP1 unit have been successfully settled directly into members’ Withdrawal Balance. Check your account records.',
-    date: 'Today, 18:30',
-    tag: 'Financial Settlement',
-    isImportant: true,
-  },
-  {
-    id: 'n-2',
-    title: 'Instant UPI 2.0 Fast Deposit Channel Fully Active',
-    content: 'To enhance deposit speed, members can now use PhonePe, Google Pay, and Paytm via instant automated QR confirmation with zero delay.',
-    date: 'Yesterday, 14:15',
-    tag: 'System Upgrade',
-  },
-  {
-    id: 'n-3',
-    title: 'Team Referral Commission Milestone: 10% Tier-1 Direct Bonus',
-    content: 'Invite colleagues and friends to join Nexa AI clean energy projects. Earn instant 10% from Level 1, 3% from Level 2, and 1% from Level 3 deposits.',
-    date: '23 Oct, 10:00',
-    tag: 'Referral Rewards',
-  },
-  {
-    id: 'n-4',
-    title: 'Security Notice: Official Payment Verification Standards',
-    content: 'Please ensure you always make add money transfers only through the dynamically generated UPI QR and payment links on our official platform.',
-    date: '20 Oct, 09:00',
-    tag: 'Security Alert',
-  },
-];
+const buildRealTimeInitialNotices = (): NoticeItem[] => {
+  const now = Date.now();
+  const formatIso = (offsetMs: number) => new Date(now - offsetMs).toISOString();
+  return [
+    {
+      id: 'n-1',
+      title: 'Dividend Distribution for Clean Hydrogen Alpha Completed',
+      content: 'Today’s daily returns of $240.80 per VIP1 unit have been successfully settled directly into members’ Withdrawal Balance. Check your account records.',
+      date: formatIso(15 * 60 * 1000),
+      createdAt: formatIso(15 * 60 * 1000),
+      tag: 'Financial Settlement',
+      isImportant: true,
+    },
+    {
+      id: 'n-2',
+      title: 'Instant UPI 2.0 Fast Deposit Channel Fully Active',
+      content: 'To enhance deposit speed, members can now use PhonePe, Google Pay, and Paytm via instant automated QR confirmation with zero delay.',
+      date: formatIso(3 * 60 * 60 * 1000),
+      createdAt: formatIso(3 * 60 * 60 * 1000),
+      tag: 'System Upgrade',
+    },
+    {
+      id: 'n-3',
+      title: 'Team Referral Commission Milestone: 10% Tier-1 Direct Bonus',
+      content: 'Invite colleagues and friends to join Nexa AI clean energy projects. Earn instant 10% from Level 1, 3% from Level 2, and 1% from Level 3 deposits.',
+      date: formatIso(24 * 60 * 60 * 1000),
+      createdAt: formatIso(24 * 60 * 60 * 1000),
+      tag: 'Referral Rewards',
+    },
+    {
+      id: 'n-4',
+      title: 'Security Notice: Official Payment Verification Standards',
+      content: 'Please ensure you always make add money transfers only through the dynamically generated UPI QR and payment links on our official platform.',
+      date: formatIso(48 * 60 * 60 * 1000),
+      createdAt: formatIso(48 * 60 * 60 * 1000),
+      tag: 'Security Alert',
+    },
+  ];
+};
+
+export const INITIAL_NOTICES: NoticeItem[] = buildRealTimeInitialNotices();
 
 export const NEWS_ARTICLES: NewsArticle[] = [
   {

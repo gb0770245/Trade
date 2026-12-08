@@ -903,13 +903,16 @@ export const dbService = {
     }
 
     const path = `users/${userId}`;
+    let active = true;
     const unsubscribe = onSnapshot(
       doc(db, 'users', userId),
       (snap) => {
+        if (!active) return;
         if (snap.exists()) {
           const fsUser = snap.data() as User;
           this.getUser(userId)
             .then((sqlUser) => {
+              if (!active) return;
               if (sqlUser) {
                 const isRuntimeMutated = Boolean((sqlUser as any).isRuntimeMutated);
                 if (isRuntimeMutated) {
@@ -941,15 +944,20 @@ export const dbService = {
               }
             })
             .catch(() => {
+              if (!active) return;
               onUpdate(fsUser);
             });
         }
       },
       (error) => {
+        if (!active) return;
         handleFirestoreError(error, OperationType.GET, path);
       }
     );
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   },
 
   // Admin: Get all users permanently (SQLite authoritative, merged cleanly over Firestore-only extras)
@@ -2779,21 +2787,28 @@ export const dbService = {
 
   // Notices CRUD
   async getAllNotices(): Promise<NoticeItem[]> {
-    let cloudSqlList: NoticeItem[] = [];
+    const sortNewestFirst = (items: NoticeItem[]) =>
+      [...items].sort((a, b) => {
+        const tsA = Date.parse(String(a.createdAt || a.date || '')) || Number(String(a.id || '').match(/(\d{13})/)?.[1] || 0);
+        const tsB = Date.parse(String(b.createdAt || b.date || '')) || Number(String(b.id || '').match(/(\d{13})/)?.[1] || 0);
+        return tsB - tsA;
+      });
+
+    let serverList: NoticeItem[] = [];
     try {
       if (typeof window !== 'undefined') {
         const res = await fetch('/api/notices');
         if (res.ok) {
           const json = await res.json();
           if (json.success && Array.isArray(json.notices)) {
-            cloudSqlList = json.notices;
+            serverList = json.notices;
           }
         }
       }
     } catch {}
 
-    if (isProductionHost() && cloudSqlList.length > 0) {
-      return cloudSqlList;
+    if (isProductionHost() && serverList.length > 0) {
+      return sortNewestFirst(serverList);
     }
 
     const path = 'notices';
@@ -2803,37 +2818,52 @@ export const dbService = {
       querySnapshot.forEach((d) => {
         list.push(d.data() as NoticeItem);
       });
-      // Merge Cloud SQL and Firestore
+      // Merge server (SQLite + Cloud SQL) and Firestore; prefer richer attachments & createdAt
       const noticeMap = new Map<string, NoticeItem>();
-      cloudSqlList.forEach((n) => noticeMap.set(n.id, n));
-      list.forEach((n) => noticeMap.set(n.id, { ...noticeMap.get(n.id), ...n }));
-      return Array.from(noticeMap.values());
+      list.forEach((n) => noticeMap.set(n.id, n));
+      serverList.forEach((n) => {
+        const prev = noticeMap.get(n.id);
+        noticeMap.set(n.id, {
+          ...prev,
+          ...n,
+          attachments: n.attachments && n.attachments.length > 0 ? n.attachments : prev?.attachments,
+          createdAt: n.createdAt || prev?.createdAt,
+        });
+      });
+      return sortNewestFirst(Array.from(noticeMap.values()));
     } catch (error) {
-      if (cloudSqlList.length > 0) return cloudSqlList;
+      if (serverList.length > 0) return sortNewestFirst(serverList);
       handleFirestoreError(error, OperationType.LIST, path);
       return [];
     }
   },
 
   async saveNotice(notice: NoticeItem): Promise<void> {
-    // 1. Sync to Cloud SQL PostgreSQL
+    const normalizedNotice: NoticeItem = {
+      ...notice,
+      createdAt: notice.createdAt || new Date().toISOString(),
+      date: notice.createdAt ? String(notice.createdAt) : notice.date || new Date().toISOString(),
+    };
+
+    // 1. Sync to Server (SQLite + Cloud SQL PostgreSQL)
     try {
       if (typeof window !== 'undefined') {
         await fetch('/api/notices', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(notice),
+          body: JSON.stringify(normalizedNotice),
         });
       }
     } catch (e) {
-      console.warn('Cloud SQL save notice warning:', e);
+      console.warn('Server save notice warning:', e);
     }
 
-    // 2. Sync to Firestore (Dev sandbox only)
+    // 2. Sync compact metadata + media URLs to Firestore (never base64 blobs)
     if (!isProductionHost()) {
-      const path = `notices/${notice.id}`;
+      const path = `notices/${normalizedNotice.id}`;
       try {
-        await setDoc(doc(db, 'notices', notice.id), notice, { merge: true });
+        const firestoreSafe = JSON.parse(JSON.stringify(normalizedNotice));
+        await setDoc(doc(db, 'notices', normalizedNotice.id), firestoreSafe, { merge: true });
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, path);
       }
@@ -2942,16 +2972,23 @@ export const dbService = {
         }
       }
 
-      // Merge with server list
+      // Merge with server list (server expiry/active state is authoritative over stale Firestore docs)
       const codeMap = new Map<string, CustomPromoCode>();
-      serverList.forEach((p) => {
-        const key = p.code.trim().toUpperCase();
-        if (!deletedTombstones.has(key)) codeMap.set(key, p);
-      });
       firestoreList.forEach((p) => {
         const key = p.code.trim().toUpperCase();
         if (!deletedTombstones.has(key)) {
-          codeMap.set(key, { ...(codeMap.get(key) || {}), ...p });
+          codeMap.set(key, p);
+        }
+      });
+      serverList.forEach((p) => {
+        const key = p.code.trim().toUpperCase();
+        if (!deletedTombstones.has(key)) {
+          const fsDoc = codeMap.get(key);
+          const merged = { ...(fsDoc || {}), ...p };
+          codeMap.set(key, merged);
+          if (fsDoc && p.isExpired && (!fsDoc.isExpired || fsDoc.isActive !== false)) {
+            setDoc(doc(db, 'promoCodes', p.id), merged, { merge: true }).catch(() => {});
+          }
         }
       });
 
@@ -2989,7 +3026,7 @@ export const dbService = {
     return [];
   },
 
-  async savePromoCode(promo: CustomPromoCode): Promise<void> {
+  async savePromoCode(promo: CustomPromoCode): Promise<{ success: boolean; promoCode?: CustomPromoCode; error?: string }> {
     const cleanId = String(promo.id || '').trim();
     const cleanCode = String(promo.code || '').trim().toUpperCase();
 
@@ -3001,14 +3038,26 @@ export const dbService = {
       this.saveDeletedPromoKeys(deletedTombstones);
     }
 
-    // 1. Sync to server backup
+    let savedPromo: CustomPromoCode = promo;
+
+    // 1. Sync to server backup (authoritative for midnight IST expiry assignment)
     try {
       if (typeof window !== 'undefined') {
-        await fetch('/api/promos', {
+        const res = await fetch('/api/promos', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(promo),
         });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || (data && data.success === false)) {
+          return {
+            success: false,
+            error: data?.error || 'Failed to save promo code.',
+          };
+        }
+        if (data?.promoCode) {
+          savedPromo = data.promoCode as CustomPromoCode;
+        }
       }
     } catch {}
 
@@ -3017,22 +3066,24 @@ export const dbService = {
       try {
         const local = localStorage.getItem('nexa_promo_codes_backup');
         let list: CustomPromoCode[] = local ? JSON.parse(local) : [];
-        const idx = list.findIndex((p) => p.id === promo.id || p.code.toUpperCase() === cleanCode);
-        if (idx >= 0) list[idx] = promo;
-        else list.unshift(promo);
+        const idx = list.findIndex((p) => p.id === savedPromo.id || p.code.toUpperCase() === cleanCode);
+        if (idx >= 0) list[idx] = savedPromo;
+        else list.unshift(savedPromo);
         localStorage.setItem('nexa_promo_codes_backup', JSON.stringify(list));
       } catch {}
     }
 
     // 3. Sync to Cloud Firestore (Dev sandbox only)
     if (!isProductionHost()) {
-      const path = `promoCodes/${promo.id}`;
+      const path = `promoCodes/${savedPromo.id}`;
       try {
-        await setDoc(doc(db, 'promoCodes', promo.id), promo, { merge: true });
+        await setDoc(doc(db, 'promoCodes', savedPromo.id), savedPromo, { merge: true });
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, path);
       }
     }
+
+    return { success: true, promoCode: savedPromo };
   },
 
   async deletePromoCode(promoId: string, promoCode?: string): Promise<void> {

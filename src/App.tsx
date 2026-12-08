@@ -22,12 +22,20 @@ import { RewardsModal } from './components/RewardsModal';
 import { AppDownloadModal } from './components/AppDownloadModal';
 import { EcommercePoliciesModal } from './components/EcommercePoliciesModal';
 import { EcommerceStorefront } from './components/EcommerceStorefront';
+import { EcommerceShopView } from './components/EcommerceShopView';
+import { KycModal } from './components/KycModal';
 import { ProductPurchaseModal } from './components/ProductPurchaseModal';
 import { PaymentFailedModal } from './components/PaymentFailedModal';
 import { OrderSuccessModal } from './components/OrderSuccessModal';
 import { AdminPanel } from './components/AdminPanel';
 import { AdMobBanner, AdMobScreenPlacement } from './components/AdMobBanner';
-import { CheckCircle2, AlertCircle, Info } from 'lucide-react';
+import { LocationPermissionModal } from './components/LocationPermissionModal';
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, BellRing, X } from 'lucide-react';
+import {
+  subscribeToRingingNotice,
+  stopAdminNoticeRing,
+  type RingingNoticeState,
+} from './utils/noticeNotifications';
 
 const MainContent: React.FC = () => {
   const {
@@ -35,6 +43,7 @@ const MainContent: React.FC = () => {
     openModal,
     theme,
     activeTab,
+    setActiveTab,
     activeModal,
     selectedProductForInvest,
     toast,
@@ -43,6 +52,51 @@ const MainContent: React.FC = () => {
     paymentFailedData,
     platformSettings,
   } = useApp();
+
+  const [ringingNotice, setRingingNotice] = React.useState<RingingNoticeState | null>(null);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = React.useState(false);
+
+  React.useEffect(() => {
+    return subscribeToRingingNotice(setRingingNotice);
+  }, []);
+
+  React.useEffect(() => {
+    const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
+
+  const gmpQuotaBanner = gmpQuotaExceeded ? (
+    <div
+      role="alert"
+      className="sticky top-0 z-[100] w-full bg-amber-50 border-b border-amber-300 text-amber-900 px-4 py-2.5 text-xs flex items-center justify-between gap-3 shadow-sm"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+        <p className="leading-snug">
+          <strong className="font-bold">Google Maps free demo quota reached.</strong> Live map tiles or reverse
+          geocoding may be temporarily paused. Connect a Google Cloud billing project in{' '}
+          <a
+            href="https://console.cloud.google.com/google/maps-apis/overview?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline font-bold text-amber-950 hover:text-amber-800"
+          >
+            Google Cloud Console
+          </a>{' '}
+          for higher limits.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={() => setGmpQuotaExceeded(false)}
+        className="p-1 rounded-lg hover:bg-amber-200/70 text-amber-800 shrink-0 cursor-pointer"
+        aria-label="Dismiss Google Maps quota notice"
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  ) : null;
 
   const isAnyModalOpen = Boolean(activeModal || selectedProductForInvest || paymentFailedData);
 
@@ -111,6 +165,7 @@ const MainContent: React.FC = () => {
   if (isAdminView) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100">
+        {gmpQuotaBanner}
         <AdminPanel />
         {toast && (
           <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-slate-900 text-white shadow-2xl border border-slate-700 text-xs font-semibold animate-in fade-in slide-in-from-top-2">
@@ -191,6 +246,7 @@ const MainContent: React.FC = () => {
 
   return (
     <div className={`min-h-screen relative flex flex-col items-center justify-start overflow-x-hidden transition-colors duration-500 ${getRootThemeClasses()}`}>
+      {gmpQuotaBanner}
       {/* Animated Constellation Network Background */}
       <NetworkBackground theme={theme} />
 
@@ -232,9 +288,48 @@ const MainContent: React.FC = () => {
       {activeModal === 'rewards' && <RewardsModal />}
       {activeModal === 'download' && <AppDownloadModal />}
       {activeModal === 'policies' && <EcommercePoliciesModal />}
+      {activeModal === 'shop' && <EcommerceShopView mode="overlay" />}
+      {activeModal === 'kyc' && <KycModal />}
       <ProductPurchaseModal />
       <PaymentFailedModal />
       <OrderSuccessModal />
+      <LocationPermissionModal />
+
+      {/* Ringing Official Admin Notice Alert (Rings 10+ seconds ONLY when Admin posts a new notice) */}
+      {ringingNotice && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-24px)] max-w-md rounded-2xl bg-slate-950 text-white border border-teal-400/60 shadow-2xl shadow-teal-950/60 p-3.5 animate-in fade-in slide-in-from-top-2">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-teal-500/20 border border-teal-400/40 text-teal-300 flex items-center justify-center shrink-0 animate-bounce">
+              <BellRing className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-teal-300">
+                  New Official Notice · Ringing ({ringingNotice.secondsLeft}s)
+                </span>
+              </div>
+              <h4 className="text-xs font-extrabold text-white mt-0.5 line-clamp-1">
+                {ringingNotice.title}
+              </h4>
+              <p className="text-[11px] text-slate-300 mt-0.5 line-clamp-2 leading-snug">
+                {ringingNotice.content}
+              </p>
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopAdminNoticeRing();
+                    setActiveTab('notice');
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  View Notice
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Global Toast Feedback */}
       {toast && (

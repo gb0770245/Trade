@@ -148,8 +148,8 @@ export const RechargeModal: React.FC = () => {
       const data = parsed.data;
       if (!data) {
         const friendlyMsg = parsed.isHtml
-          ? 'JaduPe server abhi restart ho raha hai. Kripya 5 second baad retry karein.'
-          : 'JaduPe server se valid response nahi mila. Kripya thodi der baad retry karein.';
+          ? 'JaduPe server is currently restarting. Please retry after 5 seconds.'
+          : 'Did not receive a valid response from the JaduPe server. Please retry shortly.';
         setJadupeError(friendlyMsg);
         showToast(friendlyMsg, 'error');
         return;
@@ -164,7 +164,7 @@ export const RechargeModal: React.FC = () => {
       const paymentUrl = String(data.order?.paymentUrl || '').trim();
       const orderId = String(data.order?.orderId || '').trim();
       if (!paymentUrl || !isSafeJaduPeRedirectUrl(paymentUrl)) {
-        const msg = 'JaduPe payment link generate nahi ho paya. Kripya dobara try karein.';
+        const msg = 'Could not generate the JaduPe payment link. Please try again.';
         setJadupeError(msg);
         showToast(msg, 'error');
         return;
@@ -383,7 +383,7 @@ export const RechargeModal: React.FC = () => {
               </button>
 
               <p className="text-[10px] text-slate-400 text-center leading-relaxed">
-                PhonePe, Google Pay, Paytm, BHIM aur Navi UPI supported. JaduPe auto-match ke liye kabhi-kabhi amount me ₹0.01–₹0.99 paise jodta hai — wahi exact amount pay karein, aapka pura balance automatically credit ho jayega.
+                PhonePe, Google Pay, Paytm, BHIM, and Navi UPI are supported. For auto-matching, JaduPe may occasionally add ₹0.01–₹0.99 to the payable amount — please pay that exact amount and your full balance will be credited automatically.
               </p>
             </div>
           </div>

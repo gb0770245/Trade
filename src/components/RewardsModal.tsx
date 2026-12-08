@@ -3,8 +3,6 @@ import {
   X,
   Gift,
   ShieldCheck,
-  CheckCircle2,
-  Sparkles,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
@@ -48,7 +46,7 @@ export const RewardsModal: React.FC = () => {
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-black tracking-tight leading-tight">
-                Gift Card Center (गिफ्ट कार्ड केंद्र)
+                Gift Card Center
               </h3>
               <p className="text-[11px] text-slate-400">
                 Redeem promotional gift cards & cash vouchers
@@ -82,7 +80,7 @@ export const RewardsModal: React.FC = () => {
                 </div>
               </div>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                100% Real Payout
+                1 Use / Code
               </span>
             </div>
 
@@ -101,10 +99,12 @@ export const RewardsModal: React.FC = () => {
           </div>
 
           {/* Gift Code Input & Form */}
-          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60">
-            <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5 flex items-center justify-between">
-              <span>Enter Gift Card / Voucher Code (कोड दर्ज करें)</span>
-              <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold">Instant Credit</span>
+          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 space-y-3">
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
+              <span>Enter Gift Card / Voucher Code</span>
+              <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                1 Time Per Code
+              </span>
             </label>
 
             <form onSubmit={(e) => handleRedeem(e)} className="flex gap-2">
@@ -112,13 +112,14 @@ export const RewardsModal: React.FC = () => {
                 type="text"
                 value={giftCode}
                 onChange={(e) => setGiftCode(e.target.value.toUpperCase().trim())}
+                disabled={isSubmitting}
                 placeholder="e.g. WELCOME50, NEXA2026"
-                className="flex-1 text-xs uppercase px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 outline-none font-mono font-bold tracking-wider focus:border-amber-500 text-slate-900 dark:text-white"
+                className="flex-1 text-xs uppercase px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 outline-none font-mono font-bold tracking-wider focus:border-amber-500 text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed"
               />
               <button
                 type="submit"
                 disabled={!giftCode.trim() || isSubmitting}
-                className="px-5 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 transition-all shadow-md active:scale-95 disabled:opacity-50 cursor-pointer"
+                className="px-5 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 transition-all shadow-md active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shrink-0"
               >
                 {isSubmitting ? 'Redeeming...' : 'Redeem'}
               </button>
@@ -134,15 +135,15 @@ export const RewardsModal: React.FC = () => {
             <ul className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1.5">
               <li className="flex items-start gap-1.5">
                 <span className="w-1 h-1 rounded-full bg-amber-500 mt-1.5 shrink-0" />
-                <span><strong>Exclusive Redemption:</strong> Gift cards and promo vouchers are official codes issued by platform management.</span>
+                <span><strong>1 Gift Card = 1 Time Per User:</strong> Each gift card code can be redeemed only once per user. You can redeem different unique gift codes anytime with no 24-hour wait limit.</span>
+              </li>
+              <li className="flex items-start gap-1.5">
+                <span className="w-1 h-1 rounded-full bg-amber-500 mt-1.5 shrink-0" />
+                <span><strong>Same-Day Auto-Expiry:</strong> All gift codes remain valid only until 11:59 PM IST on the same day and automatically expire at 12:00 AM IST even if redemption slots remain.</span>
               </li>
               <li className="flex items-start gap-1.5">
                 <span className="w-1 h-1 rounded-full bg-amber-500 mt-1.5 shrink-0" />
                 <span><strong>Direct Wallet Credit:</strong> The voucher amount is added instantly to your Withdrawal Balance.</span>
-              </li>
-              <li className="flex items-start gap-1.5">
-                <span className="w-1 h-1 rounded-full bg-amber-500 mt-1.5 shrink-0" />
-                <span><strong>Single Use:</strong> Each promotional code can only be redeemed once per account.</span>
               </li>
             </ul>
           </div>

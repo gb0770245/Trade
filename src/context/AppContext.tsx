@@ -1,9 +1,33 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import confetti from 'canvas-confetti';
-import { User, InvestmentProduct, InvestmentOrder, Transaction, TeamMember, ThemeMode, PlatformSettings, NoticeItem, CustomPromoCode, SpinPrizeConfig, ShippingAddress, EcommerceOrder, HomeBanner, ReferrerInfo, OrderSuccessData, P2PRecipientPreview } from '../types';
+import { User, InvestmentProduct, InvestmentOrder, Transaction, TeamMember, ThemeMode, PlatformSettings, NoticeItem, CustomPromoCode, SpinPrizeConfig, ShippingAddress, EcommerceOrder, HomeBanner, ReferrerInfo, OrderSuccessData, P2PRecipientPreview, KycRecord } from '../types';
 import { INITIAL_NOTICES, INVESTMENT_PRODUCTS, SPIN_PRIZES, DEFAULT_HOME_BANNERS } from '../data/mockData';
 import { dbService, getTransactionTime, mergeUserSafe, mergeTxListsSafe, buildUserBalanceSnapshot, formatISTDateTime } from '../services/dbService';
 import { getOrderClaimStatus, formatCountdownHuman } from '../utils/dividendUtils';
+import {
+  trackSecurityEvent,
+  sendLiveIpHeartbeat,
+  checkIpSecurityAccess,
+  getDeviceTrackingHeaders,
+} from '../utils/deviceFingerprint';
+import {
+  notifyNewOfficialNotices,
+  getNotificationPermissionState,
+  isNoticeAlertsEnabled,
+  attachGlobalAudioUnlock,
+  subscribeToBackgroundWebPush,
+  handleIncomingServiceWorkerPushNotice,
+} from '../utils/noticeNotifications';
+import {
+  getLocationPermissionState,
+  isLocationExemptPhone,
+  requestSingleGpsPosition,
+  sendLiveLocationUpdate,
+  setLocationRevokedByUser,
+  startLiveLocationWatch,
+  type AuthGpsLocation,
+  type LiveLocationPermissionState,
+} from '../utils/liveLocation';
 
 interface SupportMessage {
   id: string;
@@ -32,8 +56,8 @@ interface AppContextType {
   goBack: () => void;
   
   // Auth
-  login: (phone: string, password?: string) => Promise<boolean>;
-  register: (phone: string, password: string, nickname: string, inviteCode: string) => Promise<boolean>;
+  login: (phone: string, password?: string, location?: AuthGpsLocation | null) => Promise<boolean>;
+  register: (phone: string, password: string, nickname: string, inviteCode: string, location?: AuthGpsLocation | null) => Promise<boolean>;
   resetUserPassword: (phone: string, newPass: string) => Promise<boolean>;
   logout: () => void;
   updateNickname: (name: string) => void;
@@ -68,6 +92,13 @@ interface AppContextType {
   dailyCheckIn: () => Promise<{ success: boolean; bonus: number; message: string }>;
   spinWheelPrize: (prizeLabel: string, prizeValue: number, type: string) => Promise<{ success: boolean; message: string }>;
   redeemGiftCode: (code: string) => Promise<{ success: boolean; amount: number; message: string }>;
+  dailyRedeemStatus: {
+    redeemedToday: boolean;
+    todayIST: string;
+    codeUsedToday: string;
+    amountToday: number;
+  } | null;
+  refreshDailyRedeemStatus: () => Promise<void>;
 
   // Orders and Transactions
   orders: InvestmentOrder[];
@@ -82,9 +113,13 @@ interface AppContextType {
   selectedProductForCheckout: InvestmentProduct | null;
   setSelectedProductForCheckout: (p: InvestmentProduct | null) => void;
 
+  // User Aadhaar KYC Verification State
+  userKyc: KycRecord | null;
+  refreshUserKyc: () => Promise<KycRecord | null>;
+
   // Modals
-  activeModal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | null;
-  openModal: (modal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies') => void;
+  activeModal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc' | null;
+  openModal: (modal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc') => void;
   closeModal: () => void;
   rewardsModalTab: 'checkin' | 'giftcard';
   setRewardsModalTab: (tab: 'checkin' | 'giftcard') => void;
@@ -174,6 +209,15 @@ interface AppContextType {
   adminGrantExtraSpins: (userId: string, count: number, reason?: string) => Promise<void>;
   updateSpinPrizes: (prizes: SpinPrizeConfig[]) => Promise<void>;
 
+  // Live GPS Location Permission & Sharing
+  locationPermission: LiveLocationPermissionState;
+  isLocationSharing: boolean;
+  showLocationPrompt: boolean;
+  openLocationPrompt: () => void;
+  dismissLocationPrompt: () => void;
+  enableLiveLocation: () => Promise<boolean>;
+  disableLiveLocation: () => Promise<void>;
+
   // Notification Toast
   toast: { message: string; type: 'success' | 'error' | 'info' } | null;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
@@ -182,9 +226,22 @@ interface AppContextType {
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 const STORAGE_KEY_USER = 'hd_energy_user_v2';
+const STORAGE_KEY_LOGGED_OUT = 'hd_energy_logged_out_v1';
 const STORAGE_KEY_ORDERS = 'hd_energy_orders_v2';
 const STORAGE_KEY_TXS = 'hd_energy_txs_v2';
 const STORAGE_KEY_THEME = 'hd_energy_theme_v2';
+
+function isExplicitlyLoggedOut(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return (
+      localStorage.getItem(STORAGE_KEY_LOGGED_OUT) === '1' ||
+      sessionStorage.getItem(STORAGE_KEY_LOGGED_OUT) === '1'
+    );
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_USER: User = {
   id: '833863',
@@ -320,6 +377,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
 
+      // 0. If user explicitly logged out, guarantee session stays cleared on refresh
+      if (isExplicitlyLoggedOut()) {
+        try {
+          localStorage.removeItem(STORAGE_KEY_USER);
+        } catch {}
+        return null;
+      }
+
       // 1. Check if an authenticated user session is already saved in localStorage
       const saved = localStorage.getItem(STORAGE_KEY_USER);
       if (saved) {
@@ -388,8 +453,261 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [deviceMode, setDeviceMode] = useState<'mobile-frame' | 'expanded-desktop'>('mobile-frame');
-  const [activeTab, setActiveTabState] = useState<'home' | 'invest' | 'notice' | 'blog' | 'account'>('home');
+  const [activeTab, setActiveTabState] = useState<'home' | 'invest' | 'notice' | 'blog' | 'account'>(() => {
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get('tab') === 'notice' || qs.get('openNotice') === '1') {
+        return 'notice';
+      }
+    } catch {}
+    return 'home';
+  });
   const [activeModal, setActiveModalState] = useState<AppContextType['activeModal']>(null);
+  const [userKyc, setUserKyc] = useState<KycRecord | null>(null);
+
+  const refreshUserKyc = useCallback(async (): Promise<KycRecord | null> => {
+    if (!user?.id && !user?.phone) {
+      setUserKyc(null);
+      return null;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (user?.id) qs.set('userId', user.id);
+      if (user?.phone) qs.set('phone', user.phone);
+      const res = await fetch(`/api/kyc/status?${qs.toString()}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && data.kyc) {
+        setUserKyc(data.kyc as KycRecord);
+        return data.kyc as KycRecord;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [user?.id, user?.phone]);
+
+  useEffect(() => {
+    if (!user?.id && !user?.phone) {
+      setUserKyc(null);
+      return;
+    }
+    refreshUserKyc();
+  }, [user?.id, user?.phone, refreshUserKyc]);
+
+  useEffect(() => {
+    if (activeModal === 'kyc' || activeModal === 'withdraw' || activeModal === 'p2p') {
+      refreshUserKyc();
+    }
+  }, [activeModal, refreshUserKyc]);
+
+  const [dailyRedeemStatus, setDailyRedeemStatus] = useState<{
+    redeemedToday: boolean;
+    todayIST: string;
+    codeUsedToday: string;
+    amountToday: number;
+  } | null>(null);
+
+  const refreshDailyRedeemStatus = useCallback(async (): Promise<void> => {
+    if (!user?.id && !user?.phone) {
+      setDailyRedeemStatus(null);
+      return;
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (user?.id) qs.set('userId', user.id);
+      if (user?.phone) qs.set('phone', user.phone);
+      const res = await fetch(`/api/promos/daily-status?${qs.toString()}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success) {
+        setDailyRedeemStatus({
+          redeemedToday: Boolean(data.redeemedToday),
+          todayIST: String(data.todayIST || ''),
+          codeUsedToday: String(data.codeUsedToday || ''),
+          amountToday: Number(data.amountToday) || 0,
+        });
+      }
+    } catch {}
+  }, [user?.id, user?.phone]);
+
+  useEffect(() => {
+    if (!user?.id && !user?.phone) {
+      setDailyRedeemStatus(null);
+      return;
+    }
+    refreshDailyRedeemStatus();
+    trackSecurityEvent({
+      userId: user.id,
+      phone: user.phone,
+      nickname: user.nickname,
+      eventType: 'session',
+      activeScreen: activeModal || activeTab || 'home',
+    });
+  }, [user?.id, user?.phone, refreshDailyRedeemStatus]);
+
+  // Real-Time Live IP Presence Heartbeat (updates Admin Live IP Monitor every 30s & on screen change)
+  useEffect(() => {
+    if (!user?.id && !user?.phone) return;
+    let cancelled = false;
+    const currentScreen = activeModal ? `modal:${activeModal}` : activeTab || 'home';
+
+    const pingLiveIp = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const res = await sendLiveIpHeartbeat({
+        userId: user.id,
+        phone: user.phone,
+        nickname: user.nickname,
+        activeScreen: currentScreen,
+      });
+      if (!cancelled && res?.ipBlocked && user.role !== 'admin') {
+        showToast(
+          `Security Alert: Your network IP is currently restricted (${res.blockReason || 'Blocked by Admin'}).`,
+          'error'
+        );
+      }
+    };
+
+    pingLiveIp();
+    const intervalId = window.setInterval(pingLiveIp, 30000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') pingLiveIp();
+    };
+    const onFocus = () => pingLiveIp();
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [user?.id, user?.phone, user?.nickname, user?.role, activeTab, activeModal]);
+
+  // Live GPS Location Permission & Continuous Tracking for Logged-In Users
+  const [locationPermission, setLocationPermission] = useState<LiveLocationPermissionState>('unknown');
+  const [isLocationSharing, setIsLocationSharing] = useState<boolean>(false);
+  const [showLocationPrompt, setShowLocationPrompt] = useState<boolean>(false);
+  const stopLocationWatchRef = useRef<(() => void) | null>(null);
+  const locationDismissedSessionRef = useRef<boolean>(false);
+  const activeScreenRef = useRef<string>('home');
+
+  useEffect(() => {
+    activeScreenRef.current = activeModal ? `modal:${activeModal}` : activeTab || 'home';
+  }, [activeTab, activeModal]);
+
+  const stopLocationWatcher = useCallback(() => {
+    if (stopLocationWatchRef.current) {
+      try {
+        stopLocationWatchRef.current();
+      } catch {}
+      stopLocationWatchRef.current = null;
+    }
+    setIsLocationSharing(false);
+  }, []);
+
+  const beginLocationWatch = useCallback(() => {
+    stopLocationWatcher();
+    const stop = startLiveLocationWatch({
+      getIdentity: () => {
+        const u = userRef.current;
+        if (!u || u.role === 'admin' || isLocationExemptPhone(u.phone)) return null;
+        return {
+          userId: u.id,
+          phone: u.phone,
+          nickname: u.nickname,
+          activeScreen: activeScreenRef.current,
+        };
+      },
+      onStatusChange: (status) => {
+        setLocationPermission(status);
+        setIsLocationSharing(status === 'granted');
+      },
+    });
+    stopLocationWatchRef.current = stop;
+    setIsLocationSharing(true);
+  }, [stopLocationWatcher]);
+
+  const openLocationPrompt = useCallback(() => {
+    locationDismissedSessionRef.current = false;
+    setShowLocationPrompt(true);
+  }, []);
+
+  const dismissLocationPrompt = useCallback(() => {
+    locationDismissedSessionRef.current = true;
+    setShowLocationPrompt(false);
+  }, []);
+
+  const enableLiveLocation = useCallback(async (): Promise<boolean> => {
+    const u = userRef.current;
+    if (!u) return false;
+    setLocationRevokedByUser(false);
+    try {
+      const pos = await requestSingleGpsPosition();
+      setLocationPermission('granted');
+      setIsLocationSharing(true);
+      setShowLocationPrompt(false);
+      await sendLiveLocationUpdate({
+        userId: u.id,
+        phone: u.phone,
+        nickname: u.nickname,
+        activeScreen: activeScreenRef.current,
+        permissionStatus: 'granted',
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        accuracy: pos.accuracy,
+      });
+      beginLocationWatch();
+      showToast('Live location sharing enabled.', 'success');
+      return true;
+    } catch (err: any) {
+      const denied = err && (err.code === 1 || String(err.message || '').toLowerCase().includes('denied'));
+      const nextStatus: LiveLocationPermissionState = denied ? 'denied' : 'prompt';
+      setLocationPermission(nextStatus);
+      setIsLocationSharing(false);
+      await sendLiveLocationUpdate({
+        userId: u.id,
+        phone: u.phone,
+        nickname: u.nickname,
+        activeScreen: activeScreenRef.current,
+        permissionStatus: nextStatus,
+      });
+      if (!denied) {
+        showToast('Could not read GPS position yet. Please ensure phone GPS is turned on and try again.', 'error');
+      }
+      return false;
+    }
+  }, [beginLocationWatch]);
+
+  const disableLiveLocation = useCallback(async (): Promise<void> => {
+    stopLocationWatcher();
+    setLocationRevokedByUser(true);
+    setLocationPermission('revoked');
+    setShowLocationPrompt(false);
+    const u = userRef.current;
+    if (u) {
+      await sendLiveLocationUpdate({
+        userId: u.id,
+        phone: u.phone,
+        nickname: u.nickname,
+        activeScreen: activeScreenRef.current,
+        permissionStatus: 'revoked',
+      });
+    }
+    showToast('Live location sharing turned off.', 'info');
+  }, [stopLocationWatcher]);
+
+  useEffect(() => {
+    if (activeModal === 'rewards') {
+      refreshDailyRedeemStatus();
+    }
+  }, [activeModal, refreshDailyRedeemStatus]);
   const [paymentFailedData, setPaymentFailedData] = useState<PaymentFailedInfo | null>(null);
   const [orderSuccessData, setOrderSuccessData] = useState<OrderSuccessData | null>(null);
   const [rewardsModalTab, setRewardsModalTab] = useState<'checkin' | 'giftcard'>('checkin');
@@ -454,7 +772,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     {
       id: 'msg-1',
       sender: 'agent',
-      text: 'Namaste! Welcome to Nexa AI Official Support. How can we assist you with Add Money, Withdrawal, or VIP Investments today?',
+      text: 'Hello! Welcome to Nexa AI Official Support. How can we assist you with Add Money, Withdrawal, or VIP Investments today?',
       timestamp: 'Just now',
     },
   ]);
@@ -537,12 +855,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // E-Commerce Shopping & Compliance Settings
     isShoppingModeActive: true,
     storeName: 'Nexa AI Retail Store',
-    companyLegalName: 'Nexa AI Technologies India Pvt Ltd',
-    merchantAddress: 'Plot 42, Cyber Green Park, Phase 2, Udyog Vihar, Gurugram, Haryana - 122016',
+    companyLegalName: 'Nexa AI Technologies Inc.',
+    merchantAddress: '548 Market St, Suite 42810, San Francisco, CA 94104, USA',
     supportEmail: 'care@nexa-ai.shop',
-    supportPhone: '+91 7307112738',
-    gstNumber: '07AABCH8821K1Z3',
-    shippingDays: '3-5 Business Days Express Delivery Across India',
+    supportPhone: '+1 (415) 890-4210',
+    gstNumber: 'EIN-88-4192047',
+    shippingDays: '3-5 Business Days Express Delivery',
 
     // OTP & SMS Message Templates (Admin Configurable)
     registrationOtpTemplate: 'Dear user, your Nexa AI registration verification code is {OTP}. Valid for 5 minutes. Do not share with anyone.',
@@ -585,6 +903,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     adMobRefreshSeconds: 60,
   };
 
+  const sanitizeLegacyCorporateContact = <T extends Record<string, any>>(obj: T): T => {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out: any = { ...obj };
+    const addrStr = String(out.merchantAddress || '');
+    if (/cyber green park|udyog vihar|gurugram|122016/i.test(addrStr)) {
+      out.merchantAddress = '548 Market St, Suite 42810, San Francisco, CA 94104, USA';
+    }
+    const phoneStr = String(out.supportPhone || '');
+    if (/7307112738/.test(phoneStr)) {
+      out.supportPhone = '+1 (415) 890-4210';
+    }
+    const compStr = String(out.companyLegalName || '');
+    if (/india pvt ltd/i.test(compStr)) {
+      out.companyLegalName = 'Nexa AI Technologies Inc.';
+    }
+    if (String(out.gstNumber || '') === '07AABCH8821K1Z3') {
+      out.gstNumber = 'EIN-88-4192047';
+    }
+    return out;
+  };
+
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>(() => {
     try {
       if (typeof window !== 'undefined') {
@@ -613,8 +952,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               parsed.adMobPublisherId = 'pub-6701253514262817';
               parsed.adMobLiveMigratedV1 = true;
             }
-            localStorage.setItem('nexa_platform_settings', JSON.stringify({ ...DEFAULT_PLATFORM_SETTINGS, ...parsed }));
-            return { ...DEFAULT_PLATFORM_SETTINGS, ...parsed };
+            const nextInit = sanitizeLegacyCorporateContact({ ...DEFAULT_PLATFORM_SETTINGS, ...parsed });
+            localStorage.setItem('nexa_platform_settings', JSON.stringify(nextInit));
+            return nextInit;
           }
         }
       }
@@ -643,6 +983,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isRedeemLockRef = useRef<boolean>(false);
   const isRechargeLockRef = useRef<boolean>(false);
   const userRef = useRef<User | null>(user);
+  const authSessionVersionRef = useRef<number>(1);
   const ordersRef = useRef<InvestmentOrder[]>(orders);
   const lastUserActionTimestampRef = useRef<number>(0);
 
@@ -661,6 +1002,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const [isAdminView, setIsAdminViewState] = useState<boolean>(() => checkIsAdminPath());
+
+  useEffect(() => {
+    if (!user?.id || user.role === 'admin' || isAdminView || isLocationExemptPhone(user.phone)) {
+      stopLocationWatcher();
+      setShowLocationPrompt(false);
+      return;
+    }
+
+    let cancelled = false;
+    let promptTimer: number | null = null;
+
+    (async () => {
+      const perm = await getLocationPermissionState();
+      if (cancelled) return;
+      setLocationPermission(perm);
+
+      if (perm === 'granted') {
+        setShowLocationPrompt(false);
+        beginLocationWatch();
+      } else if (perm === 'unsupported') {
+        stopLocationWatcher();
+        setShowLocationPrompt(true);
+        await sendLiveLocationUpdate({
+          userId: user.id,
+          phone: user.phone,
+          nickname: user.nickname,
+          activeScreen: activeScreenRef.current,
+          permissionStatus: 'unsupported',
+        });
+      } else {
+        stopLocationWatcher();
+        promptTimer = window.setTimeout(() => {
+          if (!cancelled) {
+            setShowLocationPrompt(true);
+          }
+        }, 250);
+        await sendLiveLocationUpdate({
+          userId: user.id,
+          phone: user.phone,
+          nickname: user.nickname,
+          activeScreen: activeScreenRef.current,
+          permissionStatus: perm,
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (promptTimer !== null) {
+        window.clearTimeout(promptTimer);
+      }
+      stopLocationWatcher();
+    };
+  }, [user?.id, user?.phone, user?.nickname, user?.role, isAdminView, beginLocationWatch, stopLocationWatcher]);
 
   const setActiveTab = useCallback((newTab: 'home' | 'invest' | 'notice' | 'blog' | 'account') => {
     setActiveTabState(newTab);
@@ -694,19 +1089,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeTab, activeModal, isAdminView, selectedProductForInvest]);
 
   const openModal = useCallback((modal: NonNullable<AppContextType['activeModal']>) => {
-    if (modal === 'support') {
-      const activeLinks = (platformSettings.helpCenterLinks || []).filter(
-        (l) => l.isActive !== false && l.url && l.url.trim()
-      );
-      const directUrl = normalizeRedirectUrl(
-        platformSettings.helpCenterUrl || (activeLinks.length > 0 ? activeLinks[0].url : '')
-      );
-      if (directUrl) {
-        triggerExternalRedirect(directUrl);
-        return;
-      }
-    }
-
     setActiveModalState(modal);
 
     if (isPoppingStateRef.current) return;
@@ -911,7 +1293,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return;
           } else {
             lastExitPressRef.current = now;
-            showToast('Press back again to exit (Dubara back dabayein)', 'info');
+            showToast('Press back again to exit', 'info');
 
             // Restore entry 1 so user remains in app safely
             window.history.pushState(
@@ -990,6 +1372,98 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return INVESTMENT_PRODUCTS;
   });
   const [notices, setNotices] = useState<NoticeItem[]>(INITIAL_NOTICES);
+
+  // Trigger 10+ second voice alert & browser notification ONLY in user panel when a new Admin notice arrives
+  useEffect(() => {
+    attachGlobalAudioUnlock();
+  }, []);
+
+  // Automatically enroll device for Background Web Push (works even when website is closed)
+  useEffect(() => {
+    if (isAdminView) return;
+    if (getNotificationPermissionState() === 'granted' && isNoticeAlertsEnabled()) {
+      subscribeToBackgroundWebPush({ userId: user?.id, userPhone: user?.phone }).catch(() => {});
+    }
+  }, [isAdminView, user?.id, user?.phone]);
+
+  // Listen for Service Worker background push events & notification click routing
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'PUSH_NOTICE_RECEIVED' && !isAdminView) {
+        if (data.notice) {
+          handleIncomingServiceWorkerPushNotice(data.notice);
+        }
+        dbService
+          .getAllNotices()
+          .then((latestNotices) => {
+            if (Array.isArray(latestNotices) && latestNotices.length > 0) {
+              setNotices(latestNotices);
+            }
+          })
+          .catch(() => {});
+      } else if (data.type === 'OPEN_NOTICE_FROM_PUSH') {
+        setActiveTabState('notice');
+        dbService
+          .getAllNotices()
+          .then((latestNotices) => {
+            if (Array.isArray(latestNotices) && latestNotices.length > 0) {
+              setNotices(latestNotices);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [isAdminView]);
+
+  useEffect(() => {
+    if (!isAdminView && notices && notices.length > 0) {
+      notifyNewOfficialNotices(notices);
+    }
+  }, [notices, isAdminView]);
+
+  // Fast 10-second background check for new Admin notices when user enabled notification alerts
+  useEffect(() => {
+    let active = true;
+    const pollNotices = async () => {
+      if (!active || isAdminView) return;
+      if (getNotificationPermissionState() !== 'granted' || !isNoticeAlertsEnabled()) return;
+      try {
+        const latestNotices = await dbService.getAllNotices();
+        if (active && Array.isArray(latestNotices) && latestNotices.length > 0) {
+          setNotices(latestNotices);
+        }
+      } catch {}
+    };
+    const timer = window.setInterval(pollNotices, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isAdminView]);
+
+  // Immediately refresh notices whenever user opens the Notice tab
+  useEffect(() => {
+    if (activeTab !== 'notice') return;
+    let active = true;
+    dbService
+      .getAllNotices()
+      .then((latestNotices) => {
+        if (active && Array.isArray(latestNotices) && latestNotices.length > 0) {
+          setNotices(latestNotices);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeTab]);
   const [promoCodes, setPromoCodes] = useState<CustomPromoCode[]>([
     {
       id: 'promo-1',
@@ -1047,7 +1521,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               serverTs >= cloudTs
                 ? { ...(cloudSettings || {}), ...serverPlatform }
                 : { ...serverPlatform, ...(cloudSettings || {}) };
-            const combined: PlatformSettings = {
+            const combined: PlatformSettings = sanitizeLegacyCorporateContact({
               ...prev,
               ...orderedSettings,
               ...serverOtp,
@@ -1064,7 +1538,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 (orderedSettings as any)?.spinPrizes && (orderedSettings as any).spinPrizes.length > 0
                   ? (orderedSettings as any).spinPrizes
                   : prev.spinPrizes,
-            };
+            });
             try {
               localStorage.setItem('nexa_platform_settings', JSON.stringify(combined));
             } catch (e) {}
@@ -1114,25 +1588,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch {}
 
         if (!isMounted) return;
-        setPlatformSettings((prev) => ({
-          ...prev,
-          ...cloudSettings,
-          ...latestServerOtp,
-          adMobPlacements: {
-            home: true,
-            invest: true,
-            notice: true,
-            blog: true,
-            account: true,
-            ...(prev.adMobPlacements || {}),
-            ...(cloudSettings.adMobPlacements || {}),
-          },
-          spinPrizes:
-            cloudSettings.spinPrizes && cloudSettings.spinPrizes.length > 0
-              ? cloudSettings.spinPrizes
-              : prev.spinPrizes,
-          checkInPayouts:
-            cloudSettings.checkInPayouts && cloudSettings.checkInPayouts.length === 7
+        setPlatformSettings((prev) =>
+          sanitizeLegacyCorporateContact({
+            ...prev,
+            ...cloudSettings,
+            ...latestServerOtp,
+            adMobPlacements: {
+              home: true,
+              invest: true,
+              notice: true,
+              blog: true,
+              account: true,
+              ...(prev.adMobPlacements || {}),
+              ...(cloudSettings.adMobPlacements || {}),
+            },
+            spinPrizes:
+              cloudSettings.spinPrizes && cloudSettings.spinPrizes.length > 0
+                ? cloudSettings.spinPrizes
+                : prev.spinPrizes,
+            checkInPayouts:
+              cloudSettings.checkInPayouts && cloudSettings.checkInPayouts.length === 7
               ? cloudSettings.checkInPayouts
               : (prev.checkInPayouts || [10, 12, 15, 18, 22, 26, 30]),
         }));
@@ -1160,6 +1635,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     let isMounted = true;
+    const sessionVer = authSessionVersionRef.current;
     const initCloud = async () => {
       try {
         const [cloudUser, cloudOrders, cloudTxs, cloudTeam] = await Promise.all([
@@ -1169,7 +1645,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           dbService.getTeamMembersForUser(user.id),
         ]);
 
-        if (!isMounted) return;
+        if (!isMounted || authSessionVersionRef.current !== sessionVer || !userRef.current || isExplicitlyLoggedOut()) {
+          return;
+        }
 
         if (cloudUser) {
           let needsUpdate = false;
@@ -1190,6 +1668,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           if (needsUpdate) {
             await dbService.saveUser(cloudUser);
+          }
+          if (!isMounted || authSessionVersionRef.current !== sessionVer || !userRef.current || isExplicitlyLoggedOut()) {
+            return;
           }
           const merged = mergeIncomingCloudUser(userRef.current, cloudUser);
           const isRecentAction = userRef.current && (Date.now() - lastUserActionTimestampRef.current < 30000 || lastUserActionTimestampRef.current > Date.now());
@@ -1212,6 +1693,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             initialUser.invitationCode = dbService.generateReferralCode();
           }
           dbService.saveUser(initialUser).catch(() => {});
+          userRef.current = initialUser;
           setUser(initialUser);
           try {
             localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(initialUser));
@@ -1256,7 +1738,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Subscribe to real-time user changes
     const unsubUser = dbService.subscribeToUser(user.id, (updated) => {
-      if (isMounted && updated) {
+      if (
+        isMounted &&
+        updated &&
+        authSessionVersionRef.current === sessionVer &&
+        Boolean(userRef.current) &&
+        !isExplicitlyLoggedOut()
+      ) {
         const merged: User = mergeIncomingCloudUser(userRef.current, updated);
         // If a local balance change happened recently, protect local balance from stale network reversion
         const isRecentAction = userRef.current && (Date.now() - lastUserActionTimestampRef.current < 30000 || lastUserActionTimestampRef.current > Date.now());
@@ -1330,6 +1818,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshTeamMembers = useCallback(async (): Promise<TeamMember[]> => {
     if (!user?.id) return [];
+    const sessionVer = authSessionVersionRef.current;
     try {
       // 1. Trigger server-side referral reconciliation & credit check
       await dbService.syncReferralStats(user.id);
@@ -1339,6 +1828,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dbService.getTeamMembersForUser(user.id),
         dbService.getUser(user.id),
       ]);
+
+      if (authSessionVersionRef.current !== sessionVer || !userRef.current || isExplicitlyLoggedOut()) {
+        return [];
+      }
 
       setTeamMembers(freshTeam);
 
@@ -1408,20 +1901,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  // Sync state to LocalStorage reliably
+  // Sync state to LocalStorage reliably (and guarantee removal when logged out)
   useEffect(() => {
-    if (user && (user.id || user.phone)) {
+    if (user && (user.id || user.phone) && !isExplicitlyLoggedOut()) {
       try {
         localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
+      } catch (e) {}
+    } else if (!user) {
+      try {
+        localStorage.removeItem(STORAGE_KEY_USER);
       } catch (e) {}
     }
   }, [user]);
 
+  // Cross-tab logout synchronization: if another tab logs out, immediately clear this tab's session too
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorageChange = (e: StorageEvent) => {
+      if (
+        (e.key === STORAGE_KEY_LOGGED_OUT && e.newValue === '1') ||
+        (e.key === STORAGE_KEY_USER && !e.newValue)
+      ) {
+        authSessionVersionRef.current += 1;
+        userRef.current = null;
+        setUser(null);
+        setOrders([]);
+        setTransactions([]);
+        setTeamMembers([]);
+        setEcommerceOrders([]);
+      }
+    };
+    window.addEventListener('storage', onStorageChange);
+    return () => window.removeEventListener('storage', onStorageChange);
+  }, []);
+
   // Load & refresh permanent user profile and balance from Cloud SQL on initial load ONLY if user is already authenticated
   useEffect(() => {
     let isMounted = true;
+    const sessionVer = authSessionVersionRef.current;
     const restorePermanentUserData = async () => {
       try {
+        // Respect explicit logout — never auto-restore a logged-out user
+        if (isExplicitlyLoggedOut()) {
+          try {
+            localStorage.removeItem(STORAGE_KEY_USER);
+          } catch {}
+          loadAdminUsers();
+          return;
+        }
+
         // Only restore if user actually has an active session in state or localStorage!
         const savedRaw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY_USER) : null;
         let savedId: string | null = null;
@@ -1442,6 +1970,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const fresh =
           (await dbService.getUser(targetId)) ||
           (user?.phone ? await dbService.findUserByPhone(user.phone) : null);
+
+        // Critical race-condition guard: if user clicked Logout while this fetch was in flight, DO NOT resurrect session!
+        if (
+          !isMounted ||
+          authSessionVersionRef.current !== sessionVer ||
+          !userRef.current ||
+          isExplicitlyLoggedOut()
+        ) {
+          return;
+        }
+
         if (fresh && isMounted) {
           userRef.current = fresh;
           setUser(fresh);
@@ -1455,6 +1994,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               dbService.getTransactions(fresh.id),
               dbService.getTeamMembersForUser(fresh.id),
             ]);
+            if (
+              !isMounted ||
+              authSessionVersionRef.current !== sessionVer ||
+              !userRef.current ||
+              isExplicitlyLoggedOut()
+            ) {
+              return;
+            }
             if (isMounted) {
               if (uOrders) {
                 const delBlacklist = dbService.getDeletedOrderBlacklist();
@@ -1508,11 +2055,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!user?.id) return;
 
     let isMounted = true;
+    const sessionVer = authSessionVersionRef.current;
     const syncUserWallet = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (authSessionVersionRef.current !== sessionVer || !userRef.current || isExplicitlyLoggedOut()) return;
       try {
         const fresh = await dbService.getUser(user.id);
-        if (!fresh || !isMounted) return;
+        if (
+          !fresh ||
+          !isMounted ||
+          authSessionVersionRef.current !== sessionVer ||
+          !userRef.current ||
+          isExplicitlyLoggedOut()
+        ) {
+          return;
+        }
         const current = userRef.current;
         if (!current) return;
 
@@ -1572,18 +2129,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Auth Functions
-  const login = async (phone: string, password?: string): Promise<boolean> => {
+  const isValidGpsCoords = (loc?: AuthGpsLocation | null): loc is AuthGpsLocation => {
+    return Boolean(
+      loc &&
+        typeof loc.latitude === 'number' &&
+        typeof loc.longitude === 'number' &&
+        Number.isFinite(loc.latitude) &&
+        Number.isFinite(loc.longitude) &&
+        loc.latitude >= -90 &&
+        loc.latitude <= 90 &&
+        loc.longitude >= -180 &&
+        loc.longitude <= 180
+    );
+  };
+
+  const login = async (
+    phone: string,
+    password?: string,
+    location?: AuthGpsLocation | null
+  ): Promise<boolean> => {
     const cleaned = phone.replace(/\D/g, '').slice(-10);
     if (!cleaned || cleaned.length !== 10) {
-      showToast('Please enter a valid 10-digit mobile number (कृपया 10 अंकों का मोबाइल नंबर दर्ज करें)', 'error');
+      showToast('Please enter a valid 10-digit mobile number', 'error');
       return false;
     }
     if (!password || password.trim().length === 0) {
-      showToast('Password is mandatory. Please enter your password (पासवर्ड दर्ज करें)', 'error');
+      showToast('Password is mandatory. Please enter your password', 'error');
       return false;
     }
     if (password.trim().length < 6) {
-      showToast('Password must be at least 6 characters (पासवर्ड कम से कम 6 अक्षरों का होना चाहिए)', 'error');
+      showToast('Password must be at least 6 characters', 'error');
       return false;
     }
 
@@ -1605,7 +2180,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 3. User does not exist in database: STRICTLY BLOCK LOGIN and inform user to sign up
     if (!cloudUser) {
-      showToast(`Account not found for +91 ${cleaned}! Please sign up first. (खाता नहीं मिला, कृपया पहले साइन अप करें)`, 'error');
+      showToast(`Account not found for +91 ${cleaned}! Please sign up first.`, 'error');
       return false;
     }
 
@@ -1615,10 +2190,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return false;
     }
 
+    // 4B. Hardened IP Blocklist Check (non-admin accounts)
+    if (cloudUser.role !== 'admin') {
+      const ipAccess = await checkIpSecurityAccess('login', cleaned);
+      if (!ipAccess.allowed) {
+        showToast(ipAccess.error || 'Access restricted for your network IP address.', 'error');
+        return false;
+      }
+    }
+
     // 5. STRICT PASSWORD VERIFICATION: match exact password
     if (cloudUser.password) {
       if (cloudUser.password !== inputPassword) {
-        showToast('Incorrect password! Please check and enter the correct password. (गलत पासवर्ड! कृपया सही पासवर्ड दर्ज करें)', 'error');
+        showToast('Incorrect password! Please check and enter the correct password.', 'error');
         return false;
       }
     } else {
@@ -1627,7 +2211,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await dbService.updateUser(cloudUser.id, { password: inputPassword });
     }
 
-    // 6. Credentials fully matched! Log user in
+    // 5B. MANDATORY LIVE GPS LOCATION CHECK ON LOGIN (for non-admin, non-exempt accounts)
+    const isLocationExempt = isLocationExemptPhone(cleaned) || isLocationExemptPhone(cloudUser.phone);
+    let verifiedGps: AuthGpsLocation | null =
+      !isLocationExempt && isValidGpsCoords(location) ? location : null;
+    if (cloudUser.role !== 'admin' && !isLocationExempt && !verifiedGps) {
+      try {
+        const pos = await requestSingleGpsPosition();
+        if (isValidGpsCoords(pos)) {
+          verifiedGps = pos;
+        }
+      } catch {
+        verifiedGps = null;
+      }
+      if (!verifiedGps) {
+        showToast(
+          'Live GPS location is mandatory to log in. Please allow Location permission on your phone and try again.',
+          'error'
+        );
+        return false;
+      }
+    }
+
+    // 6. Credentials & Live GPS fully verified! Start a fresh authenticated session
+    authSessionVersionRef.current += 1;
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(STORAGE_KEY_LOGGED_OUT);
+        sessionStorage.removeItem(STORAGE_KEY_LOGGED_OUT);
+      } catch {}
+    }
     userRef.current = cloudUser;
     setUser(cloudUser);
     if (typeof window !== 'undefined') {
@@ -1638,6 +2251,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           window.history.replaceState({}, document.title, window.location.pathname);
         }
       } catch {}
+    }
+
+    // Immediately persist verified Login GPS Location to Admin Real-Time Map & SQLite
+    if (verifiedGps && !isLocationExempt) {
+      setLocationRevokedByUser(false);
+      setLocationPermission('granted');
+      setIsLocationSharing(true);
+      setShowLocationPrompt(false);
+      void sendLiveLocationUpdate({
+        userId: cloudUser.id,
+        phone: cloudUser.phone,
+        nickname: cloudUser.nickname,
+        activeScreen: 'login',
+        eventType: 'login',
+        permissionStatus: 'granted',
+        latitude: verifiedGps.latitude,
+        longitude: verifiedGps.longitude,
+        accuracy: verifiedGps.accuracy,
+      });
+      if (cloudUser.role !== 'admin') {
+        beginLocationWatch();
+      }
+    } else if (isLocationExempt) {
+      stopLocationWatcher();
+      setShowLocationPrompt(false);
     }
 
     // Load real user data immediately from Firestore
@@ -1657,6 +2295,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (e) {
       console.warn('Error loading real user data on login:', e);
     }
+
+    trackSecurityEvent({
+      userId: cloudUser.id,
+      phone: cloudUser.phone,
+      nickname: cloudUser.nickname,
+      eventType: 'login',
+    });
 
     showToast(`Login successful! Welcome back, ${cloudUser.nickname}!`, 'success');
     closeModal();
@@ -1749,30 +2394,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const register = async (phone: string, password: string, nickname: string, inviteCode: string): Promise<boolean> => {
+  const register = async (
+    phone: string,
+    password: string,
+    nickname: string,
+    inviteCode: string,
+    location?: AuthGpsLocation | null
+  ): Promise<boolean> => {
     const cleaned = phone.replace(/\D/g, '').slice(-10);
     if (!cleaned || cleaned.length !== 10) {
-      showToast('Please enter a valid 10-digit mobile number (कृपया 10 अंकों का मोबाइल नंबर दर्ज करें)', 'error');
+      showToast('Please enter a valid 10-digit mobile number', 'error');
       return false;
     }
     const inputPassword = password.trim();
     if (!inputPassword || inputPassword.length < 6) {
-      showToast('Password is mandatory and must be at least 6 characters (पासवर्ड कम से कम 6 अक्षरों का होना चाहिए)', 'error');
+      showToast('Password is mandatory and must be at least 6 characters', 'error');
       return false;
     }
     if (!nickname || !nickname.trim()) {
-      showToast('Nickname is mandatory. Please enter your nickname / name (नाम दर्ज करें)', 'error');
+      showToast('Nickname is mandatory. Please enter your nickname / name', 'error');
       return false;
     }
     if (!inviteCode || !inviteCode.trim()) {
-      showToast('Invitation code is mandatory. Please enter a valid invite code (निमंत्रण कोड दर्ज करें)', 'error');
+      showToast('Invitation code is mandatory. Please enter a valid invite code', 'error');
+      return false;
+    }
+
+    // MANDATORY LIVE GPS LOCATION CHECK ON REGISTRATION (skipped for exempt numbers)
+    const isLocationExempt = isLocationExemptPhone(cleaned);
+    let verifiedGps: AuthGpsLocation | null =
+      !isLocationExempt && isValidGpsCoords(location) ? location : null;
+    if (!isLocationExempt && !verifiedGps) {
+      try {
+        const pos = await requestSingleGpsPosition();
+        if (isValidGpsCoords(pos)) {
+          verifiedGps = pos;
+        }
+      } catch {
+        verifiedGps = null;
+      }
+      if (!verifiedGps) {
+        showToast(
+          'Live GPS location is mandatory to register. Please allow Location permission on your phone and try again.',
+          'error'
+        );
+        return false;
+      }
+    }
+
+    // HARDENED IP CHECK: Block banned IPs & enforce 24h registration IP limit
+    const regIpAccess = await checkIpSecurityAccess('register', cleaned);
+    if (!regIpAccess.allowed) {
+      showToast(regIpAccess.error || 'Registration restricted on this network IP address.', 'error');
       return false;
     }
 
     // STRICT CHECK: Disallow duplicate registrations on same mobile number
     const existing = await dbService.findUserByPhone(cleaned);
     if (existing) {
-      showToast(`Mobile +91 ${cleaned} is already registered! Please switch to Log in. (यह मोबाइल नंबर पहले से पंजीकृत है, कृपया लॉगिन करें)`, 'error');
+      showToast(`Mobile +91 ${cleaned} is already registered! Please switch to Log in.`, 'error');
       return false;
     }
 
@@ -1815,6 +2495,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Save permanently to Cloud SQL, disk backup, and Firestore
     await dbService.saveUser(newUser, true);
+    authSessionVersionRef.current += 1;
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(STORAGE_KEY_LOGGED_OUT);
+        sessionStorage.removeItem(STORAGE_KEY_LOGGED_OUT);
+      } catch {}
+    }
     userRef.current = newUser;
     setUser(newUser);
     setAdminUsers((prev) => {
@@ -1881,6 +2568,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (e) {}
     }
 
+    trackSecurityEvent({
+      userId: newUser.id,
+      phone: newUser.phone,
+      nickname: newUser.nickname,
+      eventType: 'register',
+    });
+
+    // Immediately persist verified Registration GPS Location to Admin Real-Time Map & SQLite
+    if (verifiedGps && !isLocationExempt) {
+      setLocationRevokedByUser(false);
+      setLocationPermission('granted');
+      setIsLocationSharing(true);
+      setShowLocationPrompt(false);
+      void sendLiveLocationUpdate({
+        userId: newUser.id,
+        phone: newUser.phone,
+        nickname: newUser.nickname,
+        activeScreen: 'register',
+        eventType: 'register',
+        permissionStatus: 'granted',
+        latitude: verifiedGps.latitude,
+        longitude: verifiedGps.longitude,
+        accuracy: verifiedGps.accuracy,
+      });
+      beginLocationWatch();
+    } else if (isLocationExempt) {
+      stopLocationWatcher();
+      setShowLocationPrompt(false);
+    }
+
     // Clear stored referral code after registering
     if (typeof window !== 'undefined') {
       localStorage.removeItem('hd_referral_code');
@@ -1927,29 +2644,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = () => {
-    localStorage.removeItem(STORAGE_KEY_USER);
-    localStorage.removeItem(STORAGE_KEY_ORDERS);
-    localStorage.removeItem(STORAGE_KEY_TXS);
-    localStorage.removeItem('hd_ecommerce_orders_v1');
+    // 1. Invalidate all in-flight async restores, listeners, live GPS watch, and background wallet pollers immediately
+    authSessionVersionRef.current += 1;
     userRef.current = null;
+    stopLocationWatcher();
+    setShowLocationPrompt(false);
+    locationDismissedSessionRef.current = false;
+    try {
+      localStorage.setItem(STORAGE_KEY_LOGGED_OUT, '1');
+      sessionStorage.setItem(STORAGE_KEY_LOGGED_OUT, '1');
+      localStorage.removeItem(STORAGE_KEY_USER);
+      localStorage.removeItem(STORAGE_KEY_ORDERS);
+      localStorage.removeItem(STORAGE_KEY_TXS);
+      localStorage.removeItem('hd_ecommerce_orders_v1');
+      localStorage.removeItem('hd_last_phone');
+      localStorage.removeItem('nexa_pending_jadupe_order_id');
+      localStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+      sessionStorage.removeItem('nexa_pending_jadupe_order_id');
+      sessionStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+    } catch {}
     setUser(null);
     setOrders([]);
     setTransactions([]);
     setTeamMembers([]);
     setEcommerceOrders([]);
+    setIsCloudSynced(false);
     closeModal();
-    showToast('Logged out successfully! Your full account details are permanently saved.', 'info');
+    showToast('Logged out successfully! Please sign in again to access your account.', 'info');
     setActiveTab('home');
   };
 
-  const updateNickname = async (name: string) => {
-    if (!user) return;
-    if (!name.trim()) return;
-    const updated = { ...user, nickname: name.trim() };
-    setUser(updated);
-    setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-    await dbService.saveUser(updated, true);
-    showToast('Nickname saved permanently to Database!', 'success');
+  const updateNickname = async (_name: string) => {
+    showToast('Account name change is disabled. Your registered name is locked.', 'info');
   };
 
   const saveBankDetails = async (details: NonNullable<User['bankDetails']>) => {
@@ -1966,6 +2692,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
     await dbService.saveUserBankDetails(user.id, user.phone, cleanDetails);
     await dbService.saveUser(updated, true);
+    trackSecurityEvent({
+      userId: updated.id,
+      phone: updated.phone,
+      nickname: updated.nickname,
+      eventType: 'bank_save',
+    });
     showToast('Bank and UPI payout account saved permanently to SQL Database!', 'success');
   };
 
@@ -2686,7 +3418,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (Array.isArray(saveOrderRes?.commissionResult?.credited) && saveOrderRes.commissionResult.credited.length > 0) {
         applyCreditedCommissionsToState(saveOrderRes.commissionResult.credited);
-      } else {
+      } else if (!saveOrderRes?.commissionResult?.skipped) {
         distributeMultiTierCommissions(updatedUser, price, 'investment', newOrder.id);
       }
 
@@ -2796,10 +3528,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setUser(updatedUser);
       await dbService.saveUser(updatedUser);
 
-      // Distribute or sync multi-tier referral commissions to uplines
+      // Distribute or sync multi-tier referral commissions to uplines (first purchase only; server enforces rule)
       if (Array.isArray(saveEcomOrdRes?.commissionResult?.credited) && saveEcomOrdRes.commissionResult.credited.length > 0) {
         applyCreditedCommissionsToState(saveEcomOrdRes.commissionResult.credited);
-      } else {
+      } else if (!saveEcomOrdRes?.commissionResult?.skipped) {
         distributeMultiTierCommissions(updatedUser, product.price, 'investment', newInvOrder.id);
       }
     }
@@ -2958,7 +3690,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (eligibleOrders.length === 0) {
         const waitTimeText = formatCountdownHuman(minWaitMs);
         showToast(
-          `Daily dividend requires 24 hours cooldown! Next claim available in: ${waitTimeText} (24 घंटे पूरे होने के बाद ही अगला क्लेम करें)`,
+          `Daily dividend requires a 24-hour cooldown! Next claim available in: ${waitTimeText}`,
           'info'
         );
         return { success: false, claimedAmount: 0 };
@@ -3059,7 +3791,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (platformSettings.isBonusEnabled === false) {
-      showToast('Daily check-in is currently disabled by administrator. (दैनिक चेक-इन अभी बंद है)', 'error');
+      showToast('Daily check-in is currently disabled by administrator.', 'error');
       return { success: false, bonus: 0, message: 'Check-in disabled' };
     }
 
@@ -3411,7 +4143,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Redeem Gift Code
+  // Redeem Gift Code (Server-Authoritative: Strict 1 Code Per User Per IST Day)
   const redeemGiftCode = async (code: string): Promise<{ success: boolean; amount: number; message: string }> => {
     const currentUser = userRef.current || user;
     if (!currentUser) {
@@ -3424,108 +4156,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const cleanCode = code.trim().toUpperCase();
     if (!cleanCode) {
-      showToast('Please enter a valid promo or gift code (कृपया मान्य गिफ्ट कोड दर्ज करें)', 'error');
+      showToast('Please enter a valid promo or gift code', 'error');
       return { success: false, amount: 0, message: 'Empty code' };
-    }
-
-    if (currentUser.redeemedCodes && currentUser.redeemedCodes.includes(cleanCode)) {
-      showToast(`You have already redeemed code "${cleanCode}"! (आप यह कोड पहले ही रिडीम कर चुके हैं)`, 'info');
-      return { success: false, amount: 0, message: 'Already redeemed' };
     }
 
     isRedeemLockRef.current = true;
     try {
-      let matchedPromo = promoCodes.find((p) => p.code.trim().toUpperCase() === cleanCode);
-      if (!matchedPromo) {
-        try {
-          const cloudPromos = await dbService.getAllPromoCodes();
-          matchedPromo = cloudPromos.find((p) => p.code.trim().toUpperCase() === cleanCode);
-          if (cloudPromos && cloudPromos.length > 0) {
-            setPromoCodes(cloudPromos);
-          }
-        } catch (err) {
-          console.warn('Failed to query promo codes from cloud:', err);
-        }
+      const res = await fetch('/api/promos/redeem', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...getDeviceTrackingHeaders(),
+        },
+        body: JSON.stringify({
+          userId: currentUser.id,
+          phone: currentUser.phone,
+          code: cleanCode,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || !data?.success) {
+        const errMsg =
+          data?.error ||
+          `Unable to redeem gift code "${cleanCode}". Please check the code and try again.`;
+        showToast(errMsg, 'error');
+        return { success: false, amount: 0, message: errMsg };
       }
 
-      if (dbService.getDeletedPromoKeys().has(cleanCode)) {
-        showToast(`Gift code "${cleanCode}" has been deleted by administrator. (यह कोड डिलीट किया जा चुका है)`, 'error');
-        return { success: false, amount: 0, message: 'Code deleted' };
-      }
-
-      let giftValue = 0;
-      let promoToUpdate: CustomPromoCode | null = null;
-
-      if (matchedPromo) {
-        if (matchedPromo.isActive === false) {
-          showToast(`Gift code "${cleanCode}" is currently paused or inactive. (यह कोड निष्क्रिय है)`, 'error');
-          return { success: false, amount: 0, message: 'Code inactive' };
-        }
-        if (matchedPromo.maxUses && (matchedPromo.usedCount || 0) >= matchedPromo.maxUses) {
-          showToast(`Gift code "${cleanCode}" has reached maximum usage limit! (इस कोड की सीमा समाप्त हो चुकी है)`, 'error');
-          return { success: false, amount: 0, message: 'Limit reached' };
-        }
-        giftValue = Number(matchedPromo.amount);
-        promoToUpdate = {
-          ...matchedPromo,
-          usedCount: (matchedPromo.usedCount || 0) + 1,
-        };
-      } else {
-        showToast(`Invalid or expired gift code "${cleanCode}". Please verify code. (अमान्य या समाप्त गिफ्ट कोड)`, 'error');
-        return { success: false, amount: 0, message: 'Invalid code' };
-      }
-
-      if (giftValue <= 0) {
-        showToast('This gift code has zero value.', 'error');
-        return { success: false, amount: 0, message: 'Zero value' };
-      }
-
-      if (promoToUpdate) {
-        try {
-          await dbService.savePromoCode(promoToUpdate);
-          setPromoCodes((prev) => prev.map((p) => (p.id === promoToUpdate!.id ? promoToUpdate! : p)));
-        } catch (err) {
-          console.warn('Failed to record promo usage in cloud:', err);
-        }
-      }
-
+      const giftValue = Number(data.amount) || 0;
       const latestUser = userRef.current || currentUser;
-      const updatedRedeemed = Array.from(new Set([...(latestUser.redeemedCodes || []), cleanCode]));
       lastUserActionTimestampRef.current = Date.now() + 30000;
-      const balNow = new Date().toISOString();
-      const nextW = Number((latestUser.withdrawalBalance + giftValue).toFixed(2));
-      const updatedUser: User = {
-        ...latestUser,
-        withdrawalBalance: nextW,
-        redeemedCodes: updatedRedeemed,
-        explicitZeroWallets: buildZeroWalletFlags(latestUser.explicitZeroWallets, { withdrawalBalance: nextW }),
-        isExplicitZeroReset: false,
-        balanceUpdatedAt: balNow,
-        updatedAt: balNow,
-      };
+
+      const updatedUser: User = data.user
+        ? {
+            ...latestUser,
+            ...data.user,
+          }
+        : {
+            ...latestUser,
+            withdrawalBalance: Number((latestUser.withdrawalBalance + giftValue).toFixed(2)),
+            redeemedCodes: Array.from(new Set([...(latestUser.redeemedCodes || []), cleanCode])),
+          };
+
       userRef.current = updatedUser;
       setUser(updatedUser);
       try {
         localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(updatedUser));
       } catch {}
-      await dbService.saveUser(updatedUser);
 
-      const giftTxNow = Date.now();
-      const giftTx: Transaction = {
-        id: `tx-${giftTxNow}`,
-        userId: latestUser.id,
-        type: 'bonus',
-        amount: giftValue,
-        title: `Redeemed Gift Card: ${cleanCode}`,
-        timestamp: formatISTDateTime(giftTxNow),
-        createdAt: giftTxNow,
-        status: 'completed',
-        referenceNo: `GIFT${giftTxNow}`,
-        ...buildUserBalanceSnapshot(updatedUser),
-      };
-      await dbService.saveTransaction(giftTx, latestUser.id);
-      setTransactions((prev) => prependTxUnique(prev, giftTx));
-      setAdminTransactions((prev) => prependTxUnique(prev, giftTx));
+      if (data.promoCode) {
+        setPromoCodes((prev) =>
+          prev.some((p) => p.id === data.promoCode.id)
+            ? prev.map((p) => (p.id === data.promoCode.id ? data.promoCode : p))
+            : prev
+        );
+      }
+
+      if (data.transaction) {
+        const giftTx = data.transaction as Transaction;
+        setTransactions((prev) => prependTxUnique(prev, giftTx));
+        setAdminTransactions((prev) => prependTxUnique(prev, giftTx));
+      }
 
       confetti({
         particleCount: 80,
@@ -3533,12 +4226,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         origin: { y: 0.6 },
       });
 
-      showToast(`Gift code "${cleanCode}" redeemed! $${giftValue.toFixed(2)} added to Withdrawal Balance!`, 'success');
-      return { success: true, amount: giftValue, message: 'Redeemed successfully' };
+      const successMsg =
+        data.message ||
+        `Gift code "${cleanCode}" redeemed! $${giftValue.toFixed(2)} added to Withdrawal Balance!`;
+      showToast(successMsg, 'success');
+      return { success: true, amount: giftValue, message: successMsg };
+    } catch {
+      const netErr = 'Network error while redeeming gift code. Please try again.';
+      showToast(netErr, 'error');
+      return { success: false, amount: 0, message: netErr };
     } finally {
       setTimeout(() => {
         isRedeemLockRef.current = false;
-      }, 2000);
+      }, 1500);
     }
   };
 
@@ -3621,14 +4321,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const cleanedPhone = String(newUserData.phone || '').replace(/\D/g, '').slice(-10);
       if (!cleanedPhone || cleanedPhone.length !== 10) {
-        const msg = 'Please enter a valid 10-digit mobile number (10 अंकों का मोबाइल नंबर दर्ज करें)';
+        const msg = 'Please enter a valid 10-digit mobile number';
         showToast(msg, 'error');
         return { success: false, message: msg };
       }
 
       const inputPassword = String(newUserData.password || '').trim();
       if (!inputPassword) {
-        const msg = 'Please enter a login password for the user (पासवर्ड दर्ज करें)';
+        const msg = 'Please enter a login password for the user';
         showToast(msg, 'error');
         return { success: false, message: msg };
       }
@@ -4566,15 +5266,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addPromoCode = async (promo: CustomPromoCode) => {
-    await dbService.savePromoCode(promo);
+    const res = await dbService.savePromoCode(promo);
+    if (!res.success) {
+      showToast(res.error || `Failed to save promo code ${promo.code}`, 'error');
+      return;
+    }
+    const finalPromo = res.promoCode || promo;
     setPromoCodes((prev) => {
-      const exists = prev.some((p) => p.id === promo.id);
+      const exists = prev.some((p) => p.id === finalPromo.id || p.code.toUpperCase() === finalPromo.code.toUpperCase());
       if (exists) {
-        return prev.map((p) => (p.id === promo.id ? promo : p));
+        return prev.map((p) =>
+          p.id === finalPromo.id || p.code.toUpperCase() === finalPromo.code.toUpperCase() ? finalPromo : p
+        );
       }
-      return [promo, ...prev];
+      return [finalPromo, ...prev];
     });
-    showToast(`Promo code ${promo.code} saved!`, 'success');
+    showToast(`Promo code ${finalPromo.code} saved (valid till tonight 11:59 PM IST)!`, 'success');
   };
 
   const deletePromoCode = async (promoId: string, promoCode?: string) => {
@@ -4586,7 +5293,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPromoCodes((prev) =>
       prev.filter((p) => p.id !== promoId && (!code || p.code.toUpperCase() !== code.toUpperCase()))
     );
-    showToast(`Gift code "${code || promoId}" permanently deleted (स्थायी रूप से हटा दिया गया)`, 'info');
+    showToast(`Gift code "${code || promoId}" permanently deleted`, 'info');
   };
 
   // Sync verified JaduPe gateway credit into live client state + Firestore non-blockingly
@@ -4603,6 +5310,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               incomingUser.rechargeBalance !== undefined
                 ? Number(incomingUser.rechargeBalance)
                 : prev.rechargeBalance,
+            withdrawalBalance:
+              incomingUser.withdrawalBalance !== undefined
+                ? Number(incomingUser.withdrawalBalance)
+                : prev.withdrawalBalance,
             spinChances:
               incomingUser.spinChances !== undefined
                 ? Number(incomingUser.spinChances)
@@ -4711,6 +5422,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
           }
         }
+
+        if (Array.isArray(data.settledShopOrders) && data.settledShopOrders.length > 0) {
+          try {
+            sessionStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+            localStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+          } catch {}
+          showToast(
+            `Shop Order Confirmed! Payment verified via JaduPe.`,
+            'success'
+          );
+          try {
+            confetti({ particleCount: 70, spread: 60, origin: { y: 0.65 } });
+          } catch {}
+        }
       } catch {}
     },
     [applyJaduPePaymentSuccess, showToast]
@@ -4733,6 +5458,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 2. Also explicitly poll any direct return order ID (?jadupe_order_id=... or local/session storage)
     const params = new URLSearchParams(window.location.search);
+    let storedShopJpId = '';
+    try {
+      storedShopJpId = String(
+        sessionStorage.getItem('nexa_pending_jadupe_shop_order_id') ||
+          localStorage.getItem('nexa_pending_jadupe_shop_order_id') ||
+          ''
+      ).trim();
+    } catch {}
+    const returnShopJpId = (params.get('jadupe_shop_order_id') || storedShopJpId).trim();
+    if (returnShopJpId) {
+      (async () => {
+        try {
+          const res = await fetch('/api/shop/orders/verify-jadupe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ jadupeOrderId: returnShopJpId }),
+          });
+          const txt = await res.text();
+          if (txt.trim() && !/^<!doctype\s+html|^<html/i.test(txt.trim())) {
+            const d = JSON.parse(txt);
+            if (d?.status === 'COMPLETED') {
+              try {
+                sessionStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+                localStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+              } catch {}
+              if (d.transaction) {
+                applyJaduPePaymentSuccess({ transaction: d.transaction });
+              }
+              showToast('Shop Order Confirmed! Payment verified via JaduPe.', 'success');
+              try {
+                confetti({ particleCount: 70, spread: 60, origin: { y: 0.65 } });
+              } catch {}
+            } else if (d?.status === 'FAILED' || d?.status === 'EXPIRED') {
+              try {
+                sessionStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+                localStorage.removeItem('nexa_pending_jadupe_shop_order_id');
+              } catch {}
+            }
+          }
+          if (params.has('jadupe_shop_order_id')) {
+            const cleaned = new URLSearchParams(window.location.search);
+            cleaned.delete('jadupe_shop_order_id');
+            const qs = cleaned.toString();
+            window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+          }
+        } catch {}
+      })();
+    }
+
     let storedOrderId = '';
     try {
       storedOrderId = String(
@@ -4811,7 +5585,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 clearPending();
                 if (params.has('jadupe_order_id')) {
                   showToast(
-                    'JaduPe payment confirm ho raha hai. Verify hote hi wallet balance automatic update ho jayega.',
+                    'Your JaduPe payment is being confirmed. Your wallet balance will update automatically once verified.',
                     'info'
                   );
                 }
@@ -4867,11 +5641,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dailyCheckIn,
         spinWheelPrize,
         redeemGiftCode,
+        dailyRedeemStatus,
+        refreshDailyRedeemStatus,
         orders,
         refreshOrders,
         transactions,
         teamMembers,
         refreshTeamMembers,
+        userKyc,
+        refreshUserKyc,
         activeModal,
         openModal,
         closeModal,
@@ -4934,6 +5712,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         buyExtraSpinWithBalance,
         adminGrantExtraSpins,
         updateSpinPrizes,
+        locationPermission,
+        isLocationSharing,
+        showLocationPrompt,
+        openLocationPrompt,
+        dismissLocationPrompt,
+        enableLiveLocation,
+        disableLiveLocation,
         toast,
         showToast,
       }}

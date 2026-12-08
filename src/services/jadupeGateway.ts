@@ -454,14 +454,14 @@ export async function createJaduPeGatewayOrder(
           };
         }
         if (resp.status === 404) {
-          lastError = `JaduPe API endpoint route not found (${cfg.hostLabel}${cfg.createOrderPath || '/api/transactions/create'}). Apne JaduPe Merchant Dashboard → API Docs se exact Create Order Path Admin Panel → JaduPe Settings me daalein.`;
+          lastError = `JaduPe API endpoint route not found (${cfg.hostLabel}${cfg.createOrderPath || '/api/transactions/create'}). Enter the exact Create Order Path from your JaduPe Merchant Dashboard → API Docs in Admin Panel → JaduPe Settings.`;
         } else if (extracted.message) {
           lastError = extracted.message;
         }
       } else if (!resp.ok) {
         lastError =
           resp.status === 404
-            ? `JaduPe API endpoint route not found (${cfg.hostLabel}). Apne JaduPe Dashboard → API Docs se exact Create Order Path Admin Panel me set karein.`
+            ? `JaduPe API endpoint route not found (${cfg.hostLabel}). Set the exact Create Order Path from your JaduPe Dashboard → API Docs in the Admin Panel.`
             : `JaduPe gateway returned HTTP ${resp.status}`;
       }
     } catch (err: any) {

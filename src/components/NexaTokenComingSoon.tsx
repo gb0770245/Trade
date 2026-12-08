@@ -41,9 +41,9 @@ export const NexaTokenComingSoon: React.FC = () => {
     } catch {}
 
     if (next) {
-      showToast('Nexa AI Token launch alert enabled! Aapko launch hote hi update mil jayega.', 'success');
+      showToast('Nexa Coin (₹0.35) launch alert enabled! You will be notified as soon as it launches.', 'success');
     } else {
-      showToast('Nexa AI Token launch alert removed.', 'info');
+      showToast('Nexa Coin launch alert removed.', 'info');
     }
   };
 
@@ -54,7 +54,7 @@ export const NexaTokenComingSoon: React.FC = () => {
       {!imageError ? (
         <img
           src={TOKEN_IMAGE_URL}
-          alt="Nexa AI Crypto Token"
+          alt="Nexa Coin"
           referrerPolicy="no-referrer"
           onError={() => setImageError(true)}
           className="w-full h-full object-cover object-[50%_44%] scale-[1.14] select-none pointer-events-none"
@@ -70,8 +70,8 @@ export const NexaTokenComingSoon: React.FC = () => {
 
   return (
     <>
-      {/* Home Page Feature Card — Nexa AI Token Coming Soon */}
-      <section aria-label="Nexa AI Token Coming Soon" className="mt-3">
+      {/* Home Page Feature Card — Nexa Coin ₹0.35 Coming Soon */}
+      <section aria-label="Nexa Coin Coming Soon" className="mt-3">
         <div
           role="button"
           tabIndex={0}
@@ -88,18 +88,18 @@ export const NexaTokenComingSoon: React.FC = () => {
             {renderCoinVisual('w-16 h-16')}
 
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-[11px] font-semibold text-amber-300 tracking-wide">
+              <div className="flex items-center gap-2 text-[11px] font-semibold text-amber-300 tracking-wide flex-wrap">
                 <span>Coming Soon</span>
                 <span aria-hidden="true" className="text-amber-300/50">·</span>
-                <span className="text-sky-300 truncate">Blockchain Token</span>
+                <span className="text-emerald-300 font-bold">₹0.35 INR</span>
               </div>
 
               <h3 className="text-base font-extrabold text-white tracking-tight leading-snug mt-0.5">
-                Nexa AI Crypto Token
+                Nexa Coin <span className="text-amber-300 font-mono text-sm">₹0.35</span>
               </h3>
 
               <p className="text-xs text-slate-300 leading-relaxed mt-0.5 line-clamp-2">
-                Innovate · Earn · Grow — Official ecosystem token with member rewards &amp; staking.
+                Launching at ₹0.35 INR — Official Nexa ecosystem coin with member rewards &amp; staking.
               </p>
             </div>
           </div>
@@ -135,14 +135,14 @@ export const NexaTokenComingSoon: React.FC = () => {
               }}
               className="min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-200 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
             >
-              <span>Token Details</span>
+              <span>Coin Details</span>
               <ChevronRight className="w-3.5 h-3.5 text-amber-300" />
             </button>
           </div>
         </div>
       </section>
 
-      {/* Token Coming Soon Detail Sheet / Modal */}
+      {/* Coin Coming Soon Detail Sheet / Modal */}
       {isModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in p-0 sm:p-4"
@@ -163,13 +163,13 @@ export const NexaTokenComingSoon: React.FC = () => {
                   Official Launch Preview · Coming Soon
                 </p>
                 <h3 className="text-base font-extrabold text-white mt-0.5">
-                  Nexa AI Crypto Token (NXAI)
+                  Nexa Coin (NXAI) · ₹0.35
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setIsModalOpen(false)}
-                aria-label="Close Nexa AI Token Preview"
+                aria-label="Close Nexa Coin Preview"
                 className="min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -181,11 +181,14 @@ export const NexaTokenComingSoon: React.FC = () => {
               {/* Hero Token Artwork */}
               <div className="flex flex-col items-center text-center">
                 {renderCoinVisual('w-36 h-36')}
-                <h4 className="text-lg font-extrabold text-white mt-4 tracking-tight">
-                  Powered by Blockchain Technology
+                <div className="mt-4 px-4 py-1.5 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 text-xs font-extrabold font-mono">
+                  Launch Price: ₹0.35 INR · Coming Soon
+                </div>
+                <h4 className="text-lg font-extrabold text-white mt-3 tracking-tight">
+                  Nexa Coin — Powered by Blockchain
                 </h4>
                 <p className="text-xs text-slate-300 mt-1 max-w-xs leading-relaxed">
-                  Nexa AI Token is preparing for official launch. Active platform members will get priority early access, staking benefits, and ecosystem rewards.
+                  Nexa Coin is preparing for official launch at ₹0.35 INR. Active platform members will get priority early access, staking benefits, and ecosystem rewards.
                 </p>
               </div>
 

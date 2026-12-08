@@ -659,7 +659,7 @@ export const AdminBannerManager: React.FC = () => {
                   />
                 </div>
                 <p className="text-[10.5px] text-slate-400 mt-1">
-                  Admin jis photo ka link yaha daalega, wahi photo banner mein run karegi.
+                  The image URL entered here by the Admin will be displayed on the home banner.
                 </p>
               </div>
 

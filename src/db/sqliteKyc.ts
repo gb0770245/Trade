@@ -1,0 +1,257 @@
+import { getSqliteDb } from './sqliteOrders.ts';
+
+export type KycStatus = 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface SqliteKycRecord {
+  userId: string;
+  userPhone: string;
+  userNickname: string;
+  fullName: string;
+  aadhaarNumber: string;
+  aadhaarMasked: string;
+  dob: string;
+  aadhaarFrontImage: string;
+  aadhaarBackImage: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  rejectionReason: string;
+  submittedAt: number;
+  reviewedAt: number;
+  updatedAt: string;
+}
+
+let kycTableInitialized = false;
+
+export function maskAadhaarNumber(aadhaar: string): string {
+  const digits = String(aadhaar || '').replace(/\D/g, '');
+  if (digits.length < 4) return 'XXXX-XXXX-XXXX';
+  return `XXXX-XXXX-${digits.slice(-4)}`;
+}
+
+export function initSqliteKycTable(): void {
+  if (kycTableInitialized) return;
+  const db = getSqliteDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_kyc (
+      user_id TEXT PRIMARY KEY,
+      user_phone TEXT DEFAULT '',
+      user_nickname TEXT DEFAULT '',
+      full_name TEXT NOT NULL,
+      aadhaar_number TEXT NOT NULL,
+      dob TEXT NOT NULL,
+      aadhaar_front_image TEXT NOT NULL,
+      aadhaar_back_image TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      rejection_reason TEXT DEFAULT '',
+      submitted_at INTEGER NOT NULL,
+      reviewed_at INTEGER DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_kyc_phone ON user_kyc(user_phone);
+    CREATE INDEX IF NOT EXISTS idx_user_kyc_status ON user_kyc(status);
+    CREATE INDEX IF NOT EXISTS idx_user_kyc_submitted ON user_kyc(submitted_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_kyc_aadhaar ON user_kyc(aadhaar_number);
+  `);
+  kycTableInitialized = true;
+}
+
+function mapRowToKyc(row: any): SqliteKycRecord {
+  const aadhaarNumber = String(row.aadhaar_number || '');
+  const rawStatus = String(row.status || 'PENDING').toUpperCase();
+  const status: 'PENDING' | 'APPROVED' | 'REJECTED' =
+    rawStatus === 'APPROVED' ? 'APPROVED' : rawStatus === 'REJECTED' ? 'REJECTED' : 'PENDING';
+
+  return {
+    userId: String(row.user_id || ''),
+    userPhone: String(row.user_phone || ''),
+    userNickname: String(row.user_nickname || ''),
+    fullName: String(row.full_name || ''),
+    aadhaarNumber,
+    aadhaarMasked: maskAadhaarNumber(aadhaarNumber),
+    dob: String(row.dob || ''),
+    aadhaarFrontImage: String(row.aadhaar_front_image || ''),
+    aadhaarBackImage: String(row.aadhaar_back_image || ''),
+    status,
+    rejectionReason: String(row.rejection_reason || ''),
+    submittedAt: Number(row.submitted_at) || Date.now(),
+    reviewedAt: Number(row.reviewed_at) || 0,
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+export function getKycByUserIdOrPhoneFromSql(
+  userId?: string,
+  phone?: string
+): SqliteKycRecord | null {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+  const cleanId = String(userId || '').trim();
+  const cleanPhoneDigits = String(phone || '').replace(/\D/g, '').slice(-10);
+
+  if (cleanId) {
+    const byId = db.prepare('SELECT * FROM user_kyc WHERE user_id = ? LIMIT 1').get(cleanId);
+    if (byId) return mapRowToKyc(byId);
+  }
+  if (cleanPhoneDigits.length === 10) {
+    const byPhone = db
+      .prepare('SELECT * FROM user_kyc WHERE user_phone = ? ORDER BY submitted_at DESC LIMIT 1')
+      .get(cleanPhoneDigits);
+    if (byPhone) return mapRowToKyc(byPhone);
+  }
+  return null;
+}
+
+export function getKycStatusSummaryForUser(
+  userId?: string,
+  phone?: string
+): { kycStatus: KycStatus; kycRejectionReason: string } {
+  const rec = getKycByUserIdOrPhoneFromSql(userId, phone);
+  if (!rec) {
+    return { kycStatus: 'NOT_SUBMITTED', kycRejectionReason: '' };
+  }
+  return {
+    kycStatus: rec.status,
+    kycRejectionReason: rec.status === 'REJECTED' ? rec.rejectionReason : '',
+  };
+}
+
+export function submitKycInSql(input: {
+  userId: string;
+  userPhone: string;
+  userNickname: string;
+  fullName: string;
+  aadhaarNumber: string;
+  dob: string;
+  aadhaarFrontImage: string;
+  aadhaarBackImage: string;
+}): { ok: true; record: SqliteKycRecord } | { ok: false; error: string } {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+
+  const cleanUserId = String(input.userId || '').trim();
+  const cleanPhone = String(input.userPhone || '').replace(/\D/g, '').slice(-10);
+  const existing = getKycByUserIdOrPhoneFromSql(cleanUserId, cleanPhone);
+
+  if (existing && existing.status === 'APPROVED') {
+    return { ok: false, error: 'Your KYC is already verified and approved.' };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const targetUserId = existing ? existing.userId : cleanUserId;
+  const cleanAadhaar = String(input.aadhaarNumber || '').replace(/\D/g, '').slice(0, 12);
+
+  // Anti-fraud check: Prevent 1 Aadhaar card from being used across multiple accounts
+  if (cleanAadhaar.length === 12) {
+    const duplicateOwner = db
+      .prepare(
+        `SELECT user_id, user_phone, status FROM user_kyc
+         WHERE aadhaar_number = ? AND user_id != ? AND status != 'REJECTED'
+         LIMIT 1`
+      )
+      .get(cleanAadhaar, targetUserId) as any;
+    if (duplicateOwner) {
+      return {
+        ok: false,
+        error:
+          'This Aadhaar number is already registered with another account. Only one account can be verified per Aadhaar card.',
+      };
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO user_kyc (
+      user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
+      aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+      submitted_at, reviewed_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '', ?, 0, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      user_phone = excluded.user_phone,
+      user_nickname = excluded.user_nickname,
+      full_name = excluded.full_name,
+      aadhaar_number = excluded.aadhaar_number,
+      dob = excluded.dob,
+      aadhaar_front_image = excluded.aadhaar_front_image,
+      aadhaar_back_image = excluded.aadhaar_back_image,
+      status = 'PENDING',
+      rejection_reason = '',
+      submitted_at = excluded.submitted_at,
+      reviewed_at = 0,
+      updated_at = excluded.updated_at`
+  ).run(
+    targetUserId,
+    cleanPhone,
+    String(input.userNickname || '').trim().slice(0, 80),
+    String(input.fullName || '').trim().slice(0, 120),
+    cleanAadhaar,
+    String(input.dob || '').trim().slice(0, 20),
+    input.aadhaarFrontImage,
+    input.aadhaarBackImage,
+    nowMs,
+    nowIso
+  );
+
+  const saved = getKycByUserIdOrPhoneFromSql(targetUserId, cleanPhone);
+  if (!saved) {
+    return { ok: false, error: 'Failed to persist KYC submission.' };
+  }
+  return { ok: true, record: saved };
+}
+
+export function listAllKycFromSql(statusFilter?: string): SqliteKycRecord[] {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+  const cleanFilter = String(statusFilter || '').trim().toUpperCase();
+
+  let rows: any[];
+  if (cleanFilter === 'PENDING' || cleanFilter === 'APPROVED' || cleanFilter === 'REJECTED') {
+    rows = db
+      .prepare('SELECT * FROM user_kyc WHERE status = ? ORDER BY submitted_at DESC')
+      .all(cleanFilter);
+  } else {
+    rows = db
+      .prepare(
+        `SELECT * FROM user_kyc
+         ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'REJECTED' THEN 1 ELSE 2 END, submitted_at DESC`
+      )
+      .all();
+  }
+  return rows.map(mapRowToKyc);
+}
+
+export function reviewKycInSql(
+  userId: string,
+  action: 'APPROVE' | 'REJECT',
+  rejectionReason = ''
+): SqliteKycRecord | null {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) return null;
+
+  const existing = db.prepare('SELECT * FROM user_kyc WHERE user_id = ? LIMIT 1').get(cleanUserId);
+  if (!existing) return null;
+
+  const nextStatus = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+  const cleanReason =
+    action === 'REJECT'
+      ? String(rejectionReason || 'Documents unclear or details mismatch. Please re-submit valid Aadhaar details.').trim().slice(0, 300)
+      : '';
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  db.prepare(
+    `UPDATE user_kyc
+     SET status = ?, rejection_reason = ?, reviewed_at = ?, updated_at = ?
+     WHERE user_id = ?`
+  ).run(nextStatus, cleanReason, nowMs, nowIso, cleanUserId);
+
+  const updated = db.prepare('SELECT * FROM user_kyc WHERE user_id = ? LIMIT 1').get(cleanUserId);
+  return updated ? mapRowToKyc(updated) : null;
+}
+
+export function deleteKycInSql(userId: string): boolean {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+  const res = db.prepare('DELETE FROM user_kyc WHERE user_id = ?').run(String(userId || '').trim());
+  return Number(res.changes || 0) > 0;
+}

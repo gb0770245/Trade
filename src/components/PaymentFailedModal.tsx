@@ -56,14 +56,14 @@ export const PaymentFailedModal: React.FC = () => {
           </div>
 
           <span className="text-[10px] font-black uppercase tracking-wider bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 px-3 py-1 rounded-full border border-rose-500/30 mb-1.5">
-            Payment Unsuccessful • भुगतान असफल
+            Payment Unsuccessful
           </span>
 
           <h3 className="text-xl font-black tracking-tight text-slate-900 dark:text-white">
             Payment Failed
           </h3>
           <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold mt-0.5">
-            लेनदेन पूरा नहीं हो सका
+            The transaction could not be completed.
           </p>
         </div>
 
@@ -87,7 +87,7 @@ export const PaymentFailedModal: React.FC = () => {
           )}
 
           <div className="pt-2 border-t border-slate-200/60 dark:border-slate-700/60">
-            <div className="text-[11px] text-slate-400 mb-0.5">Failure Reason / कारण:</div>
+            <div className="text-[11px] text-slate-400 mb-0.5">Failure Reason:</div>
             <div className="text-xs font-medium text-rose-600 dark:text-rose-400 flex items-start gap-1.5">
               <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-500" />
               <span>{reason || 'Transaction was declined by the bank or cancelled by user.'}</span>
@@ -100,10 +100,10 @@ export const PaymentFailedModal: React.FC = () => {
           <ShieldCheck className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
           <div>
             <p className="font-bold text-teal-900 dark:text-teal-200">
-              Your money is 100% safe • आपका पैसा सुरक्षित है
+              Your money is 100% safe
             </p>
             <p className="text-[10px] text-teal-700 dark:text-teal-300/90 mt-0.5">
-              यदि आपके खाते से पैसे कट गए हैं, तो वे बैंक नियमानुसार 24–48 घंटे के भीतर स्वतः वापस आ जाएंगे।
+              If any amount was debited from your account, it will be refunded automatically within 24–48 hours per banking guidelines.
             </p>
           </div>
         </div>
@@ -117,7 +117,7 @@ export const PaymentFailedModal: React.FC = () => {
               className="w-full py-3.5 px-4 rounded-2xl font-bold text-xs text-white bg-gradient-to-r from-teal-600 via-teal-700 to-emerald-700 hover:from-teal-500 hover:to-emerald-600 active:scale-[0.98] transition-all shadow-lg shadow-teal-900/30 flex items-center justify-center gap-2"
             >
               <RefreshCw className="w-4 h-4" />
-              <span>Try Again / पुनः प्रयास करें</span>
+              <span>Try Again</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
@@ -137,7 +137,7 @@ export const PaymentFailedModal: React.FC = () => {
               onClick={closePaymentFailedModal}
               className="py-2.5 px-3 rounded-xl font-semibold text-xs text-slate-600 dark:text-slate-400 bg-slate-100/70 dark:bg-slate-800/60 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
             >
-              Cancel / बंद करें
+              Cancel
             </button>
           </div>
         </div>

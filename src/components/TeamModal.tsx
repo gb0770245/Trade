@@ -194,7 +194,7 @@ export const TeamModal: React.FC = () => {
                 </div>
                 <div>
                   <div className="text-[10px] text-teal-700 dark:text-teal-300 font-bold uppercase tracking-wide">
-                    Your Inviter / Sponsor (इन्होंने आमंत्रित किया है)
+                    Your Inviter / Sponsor
                   </div>
                   <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
                     <span>{inviterName || user.inviterName || 'Sponsor'}</span>
@@ -264,7 +264,7 @@ export const TeamModal: React.FC = () => {
             <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 rounded-xl flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
               <span>
-                Aapke link ya code se judne wale user ka record yahan <strong>real-time</strong> automatic update hoga!
+                Members who register using your link or code will automatically update here in <strong>real-time</strong>!
               </span>
             </div>
 
@@ -382,8 +382,8 @@ export const TeamModal: React.FC = () => {
                 </div>
                 <p className="text-[11px] text-slate-400 max-w-xs">
                   {selectedTier === 1
-                    ? 'Aapke direct referral link ya code se register hone wale log yahan dikhenge.'
-                    : `Tier ${selectedTier - 1} ke members dwara invite kiye gaye partners yahan aate hain.`}
+                    ? 'Users who register directly with your referral link or code will appear here.'
+                    : `Partners invited by your Tier ${selectedTier - 1} members will appear here.`}
                 </p>
                 <button
                   type="button"

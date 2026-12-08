@@ -91,7 +91,7 @@ const SAMPLE_CREATIVES = [
     actionModal: 'p2p' as const,
   },
   {
-    headline: 'Official Mobile App Bonus',
+    headline: 'Official Mobile App',
     description: 'Install Nexa AI PWA on your home screen for one-tap access.',
     cta: 'Install',
     actionModal: 'download' as const,
