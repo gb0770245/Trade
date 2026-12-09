@@ -418,9 +418,42 @@ export function deleteKycInSql(userId: string): boolean {
   initSqliteKycTable();
   const db = getSqliteDb();
   const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) return false;
   const res = db.prepare('DELETE FROM user_kyc WHERE user_id = ?').run(cleanUserId);
-  if (cleanUserId) {
-    void deleteKycFromPostgres(cleanUserId);
-  }
+  void deleteKycFromPostgres(cleanUserId);
   return Number(res.changes || 0) > 0;
 }
+
+export async function deleteKycPermanently(userId: string): Promise<{
+  deleted: boolean;
+  deletedLocal: boolean;
+  deletedPostgres: boolean;
+}> {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) {
+    return { deleted: false, deletedLocal: false, deletedPostgres: false };
+  }
+
+  const localRes = db.prepare('DELETE FROM user_kyc WHERE user_id = ?').run(cleanUserId);
+  const deletedLocal = Number(localRes.changes || 0) > 0;
+
+  let deletedPostgres = false;
+  if (isSqlConfigured) {
+    try {
+      const pool = createPool();
+      const pgRes = await pool.query(`DELETE FROM user_kyc WHERE user_id = $1`, [cleanUserId]);
+      deletedPostgres = Number(pgRes.rowCount || 0) > 0;
+    } catch (err: any) {
+      console.warn('[PostgreSQL KYC] Permanent delete warning:', err?.message || err);
+    }
+  }
+
+  return {
+    deleted: deletedLocal || deletedPostgres,
+    deletedLocal,
+    deletedPostgres,
+  };
+}
+

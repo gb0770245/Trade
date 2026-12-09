@@ -11,6 +11,8 @@ import {
   User as UserIcon,
   Calendar,
   Phone,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import { KycRecord } from '../types';
 import { formatISTDateTime } from '../services/dbService';
@@ -35,6 +37,7 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
   const [processingUserId, setProcessingUserId] = useState('');
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
   const [zoomedImage, setZoomedImage] = useState<{ src: string; title: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<KycRecord | null>(null);
 
   const pinHeader = adminPin || '8888';
 
@@ -93,6 +96,35 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
       }
     } catch {
       showToast('Network error while reviewing KYC.', 'error');
+    } finally {
+      setProcessingUserId('');
+    }
+  };
+
+  const handleDeleteKyc = async (rec: KycRecord) => {
+    setProcessingUserId(rec.userId);
+    try {
+      const res = await fetch(`/api/admin/kyc/${encodeURIComponent(rec.userId)}`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          'x-admin-pin': pinHeader,
+        },
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        showToast(
+          `KYC document deleted permanently for ${rec.fullName} (ID: ${rec.userId}).`,
+          'success'
+        );
+        setDeleteTarget(null);
+        setRecords((prev) => prev.filter((item) => item.userId !== rec.userId));
+        await loadKycRecords();
+      } else {
+        showToast(data?.error || 'Failed to delete KYC document.', 'error');
+      }
+    } catch {
+      showToast('Network error while deleting KYC document.', 'error');
     } finally {
       setProcessingUserId('');
     }
@@ -346,14 +378,14 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
                     placeholder="Optional rejection reason (if rejecting)..."
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-rose-500"
                   />
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <button
                       type="button"
                       disabled={isBusy || rec.status === 'APPROVED'}
                       onClick={() => handleReviewAction(rec.userId, 'APPROVE')}
                       className="min-h-[42px] py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer"
                     >
-                      <CheckCircle2 className="w-4 h-4" />
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>{rec.status === 'APPROVED' ? 'Verified' : 'Verify & Approve'}</span>
                     </button>
                     <button
@@ -362,8 +394,18 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
                       onClick={() => handleReviewAction(rec.userId, 'REJECT')}
                       className="min-h-[42px] py-2 px-3 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors"
                     >
-                      <XCircle className="w-4 h-4" />
+                      <XCircle className="w-4 h-4 shrink-0" />
                       <span>Reject KYC</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setDeleteTarget(rec)}
+                      className="min-h-[42px] py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-700 text-slate-300 hover:text-white border border-slate-700 hover:border-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors"
+                      title="Permanently delete this user's KYC record and Aadhaar photos"
+                    >
+                      <Trash2 className="w-4 h-4 shrink-0" />
+                      <span>Delete KYC</span>
                     </button>
                   </div>
                 </div>
@@ -400,6 +442,63 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
             onClick={(e) => e.stopPropagation()}
             className="max-h-[82vh] max-w-full object-contain rounded-xl border border-slate-700"
           />
+        </div>
+      )}
+
+      {/* Delete KYC Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => {
+            if (processingUserId !== deleteTarget.userId) setDeleteTarget(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-slate-900 border border-rose-500/40 shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-black text-white">Delete User KYC Document?</h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Are you sure you want to permanently delete{' '}
+                  <span className="font-bold text-white">{deleteTarget.fullName}</span>{' '}
+                  (ID: <span className="font-mono text-teal-400">{deleteTarget.userId}</span>, Phone:{' '}
+                  <span className="font-mono text-slate-200">{deleteTarget.userPhone || 'N/A'}</span>)?
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300 space-y-1">
+              <div>• Both Aadhaar front &amp; back photos and KYC details will be permanently erased from the database.</div>
+              <div>• The user&apos;s KYC status will reset so they can submit new KYC documents again.</div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={processingUserId === deleteTarget.userId}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={processingUserId === deleteTarget.userId}
+                onClick={() => handleDeleteKyc(deleteTarget)}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>
+                  {processingUserId === deleteTarget.userId ? 'Deleting...' : 'Delete Permanently'}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

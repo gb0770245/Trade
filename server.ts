@@ -98,6 +98,7 @@ import {
   listAllKycFromSql,
   reviewKycInSql,
   deleteKycInSql,
+  deleteKycPermanently,
   syncKycWithPostgres,
 } from './src/db/sqliteKyc.ts';
 import {
@@ -10646,7 +10647,7 @@ app.post('/api/admin/kyc/:userId/action', async (req, res) => {
   }
 });
 
-// 5. Admin: Delete/Reset a User's KYC Record
+// 5. Admin: Permanently Delete/Reset a User's KYC Record & Aadhaar Documents (SQLite + PostgreSQL)
 app.delete('/api/admin/kyc/:userId', async (req, res) => {
   try {
     if (!(await isValidAdminShopPin(req))) {
@@ -10655,8 +10656,18 @@ app.delete('/api/admin/kyc/:userId', async (req, res) => {
     await waitForBootCloudSync();
     initSqliteKycTable();
     const userId = String(req.params?.userId || '').trim();
-    const ok = deleteKycInSql(userId);
-    return res.json({ success: ok });
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'User ID is required.' });
+    }
+    const result = await deleteKycPermanently(userId);
+    if (!result.deleted) {
+      return res.status(404).json({ success: false, error: 'KYC submission not found for this user.' });
+    }
+    return res.json({
+      success: true,
+      message: 'User KYC document permanently deleted from database. User can submit fresh KYC now.',
+      ...result,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete KYC record.' });
   }
