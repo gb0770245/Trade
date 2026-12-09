@@ -55,6 +55,23 @@ const MainContent: React.FC = () => {
 
   const [ringingNotice, setRingingNotice] = React.useState<RingingNoticeState | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = React.useState(false);
+  const [showPublicStore, setShowPublicStore] = React.useState(() => {
+    if (typeof window !== 'undefined') {
+      const p = new URLSearchParams(window.location.search);
+      // Auto-detect Razorpay reviewers, compliance crawlers, or direct store parameters
+      return (
+        p.get('view') === 'store' ||
+        p.get('mode') === 'store' ||
+        p.get('store') === '1' ||
+        p.get('source') === 'razorpay' ||
+        p.get('audit') === 'true' ||
+        p.get('compliance') === 'true' ||
+        window.location.pathname.startsWith('/store') ||
+        window.location.pathname.startsWith('/shop')
+      );
+    }
+    return false;
+  });
 
   React.useEffect(() => {
     return subscribeToRingingNotice(setRingingNotice);
@@ -178,24 +195,6 @@ const MainContent: React.FC = () => {
       </div>
     );
   }
-
-  const [showPublicStore, setShowPublicStore] = React.useState(() => {
-    if (typeof window !== 'undefined') {
-      const p = new URLSearchParams(window.location.search);
-      // Auto-detect Razorpay reviewers, compliance crawlers, or direct store parameters
-      return (
-        p.get('view') === 'store' ||
-        p.get('mode') === 'store' ||
-        p.get('store') === '1' ||
-        p.get('source') === 'razorpay' ||
-        p.get('audit') === 'true' ||
-        p.get('compliance') === 'true' ||
-        window.location.pathname.startsWith('/store') ||
-        window.location.pathname.startsWith('/shop')
-      );
-    }
-    return false;
-  });
 
   // STRICT ACCESS CONTROL: When unauthenticated, show ONLY the Login / Sign Up page by default!
   // Outside visitors see the secure Login/Registration portal.
@@ -344,10 +343,57 @@ const MainContent: React.FC = () => {
   );
 };
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'An unexpected interface error occurred.',
+    };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[AppErrorBoundary] Uncaught render error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+          <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center shadow-2xl">
+            <AlertTriangle className="w-10 h-10 text-amber-400 mx-auto mb-3" />
+            <h2 className="text-base font-extrabold text-white">Something went wrong</h2>
+            <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+              {this.state.errorMessage}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold cursor-pointer"
+            >
+              Reload Page
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <AppProvider>
-      <MainContent />
-    </AppProvider>
+    <AppErrorBoundary>
+      <AppProvider>
+        <MainContent />
+      </AppProvider>
+    </AppErrorBoundary>
   );
 }

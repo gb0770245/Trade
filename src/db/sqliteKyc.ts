@@ -1,4 +1,5 @@
 import { getSqliteDb } from './sqliteOrders.ts';
+import { createPool, isSqlConfigured } from './index.ts';
 
 export type KycStatus = 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
 
@@ -75,6 +76,166 @@ function mapRowToKyc(row: any): SqliteKycRecord {
     submittedAt: Number(row.submitted_at) || Date.now(),
     reviewedAt: Number(row.reviewed_at) || 0,
     updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+async function syncKycRecordToPostgres(rec: SqliteKycRecord): Promise<void> {
+  if (!isSqlConfigured || !rec.userId) return;
+  try {
+    const pool = createPool();
+    await pool.query(
+      `INSERT INTO user_kyc (
+        user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
+        aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+        submitted_at, reviewed_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ON CONFLICT (user_id) DO UPDATE SET
+        user_phone = CASE WHEN EXCLUDED.user_phone != '' THEN EXCLUDED.user_phone ELSE user_kyc.user_phone END,
+        user_nickname = CASE WHEN EXCLUDED.user_nickname != '' THEN EXCLUDED.user_nickname ELSE user_kyc.user_nickname END,
+        full_name = EXCLUDED.full_name,
+        aadhaar_number = EXCLUDED.aadhaar_number,
+        dob = EXCLUDED.dob,
+        aadhaar_front_image = EXCLUDED.aadhaar_front_image,
+        aadhaar_back_image = EXCLUDED.aadhaar_back_image,
+        status = EXCLUDED.status,
+        rejection_reason = EXCLUDED.rejection_reason,
+        submitted_at = EXCLUDED.submitted_at,
+        reviewed_at = EXCLUDED.reviewed_at,
+        updated_at = EXCLUDED.updated_at`,
+      [
+        rec.userId,
+        rec.userPhone,
+        rec.userNickname,
+        rec.fullName,
+        rec.aadhaarNumber,
+        rec.dob,
+        rec.aadhaarFrontImage,
+        rec.aadhaarBackImage,
+        rec.status,
+        rec.rejectionReason,
+        Number(rec.submittedAt) || Date.now(),
+        Number(rec.reviewedAt) || 0,
+        rec.updatedAt || new Date().toISOString(),
+      ]
+    );
+  } catch (err: any) {
+    console.warn('[PostgreSQL KYC] Upsert sync warning:', err?.message || err);
+  }
+}
+
+async function deleteKycFromPostgres(userId: string): Promise<void> {
+  if (!isSqlConfigured || !userId) return;
+  try {
+    const pool = createPool();
+    await pool.query(`DELETE FROM user_kyc WHERE user_id = $1`, [userId]);
+  } catch (err: any) {
+    console.warn('[PostgreSQL KYC] Delete sync warning:', err?.message || err);
+  }
+}
+
+/**
+ * Bidirectional sync between permanent PostgreSQL (DATABASE_URL) and local SQLite
+ * on server boot so every user's KYC details, Aadhaar images, and approval status
+ * remain permanently stored across Render redeploys and container restarts.
+ */
+export async function syncKycWithPostgres(): Promise<{
+  total: number;
+  pending: number;
+  approved: number;
+  rejected: number;
+}> {
+  initSqliteKycTable();
+  const db = getSqliteDb();
+
+  if (isSqlConfigured) {
+    try {
+      const pool = createPool();
+      const pgRes = await pool.query(`SELECT * FROM user_kyc ORDER BY submitted_at DESC`);
+      const pgUserIds = new Set<string>();
+
+      const upsertLocalStmt = db.prepare(
+        `INSERT INTO user_kyc (
+          user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
+          aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+          submitted_at, reviewed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          user_phone = CASE WHEN excluded.user_phone != '' THEN excluded.user_phone ELSE user_kyc.user_phone END,
+          user_nickname = CASE WHEN excluded.user_nickname != '' THEN excluded.user_nickname ELSE user_kyc.user_nickname END,
+          full_name = excluded.full_name,
+          aadhaar_number = excluded.aadhaar_number,
+          dob = excluded.dob,
+          aadhaar_front_image = excluded.aadhaar_front_image,
+          aadhaar_back_image = excluded.aadhaar_back_image,
+          status = excluded.status,
+          rejection_reason = excluded.rejection_reason,
+          submitted_at = excluded.submitted_at,
+          reviewed_at = excluded.reviewed_at,
+          updated_at = excluded.updated_at`
+      );
+
+      for (const row of pgRes.rows) {
+        const mapped = mapRowToKyc(row);
+        if (!mapped.userId) continue;
+        pgUserIds.add(mapped.userId);
+
+        const existingLocal = db
+          .prepare('SELECT submitted_at, reviewed_at, updated_at FROM user_kyc WHERE user_id = ? LIMIT 1')
+          .get(mapped.userId) as any;
+
+        const pgLatestTs = Math.max(
+          mapped.submittedAt || 0,
+          mapped.reviewedAt || 0,
+          Date.parse(mapped.updatedAt || '') || 0
+        );
+        const localLatestTs = existingLocal
+          ? Math.max(
+              Number(existingLocal.submitted_at) || 0,
+              Number(existingLocal.reviewed_at) || 0,
+              Date.parse(String(existingLocal.updated_at || '')) || 0
+            )
+          : 0;
+
+        if (!existingLocal || pgLatestTs >= localLatestTs) {
+          upsertLocalStmt.run(
+            mapped.userId,
+            mapped.userPhone,
+            mapped.userNickname,
+            mapped.fullName,
+            mapped.aadhaarNumber,
+            mapped.dob,
+            mapped.aadhaarFrontImage,
+            mapped.aadhaarBackImage,
+            mapped.status,
+            mapped.rejectionReason,
+            mapped.submittedAt,
+            mapped.reviewedAt,
+            mapped.updatedAt
+          );
+        } else {
+          // Local row is strictly newer: push it up to PostgreSQL
+          const localFull = getKycByUserIdOrPhoneFromSql(mapped.userId);
+          if (localFull) await syncKycRecordToPostgres(localFull);
+        }
+      }
+
+      // Push any local-only SQLite KYC records up to PostgreSQL
+      for (const localRec of listAllKycFromSql()) {
+        if (!pgUserIds.has(localRec.userId)) {
+          await syncKycRecordToPostgres(localRec);
+        }
+      }
+    } catch (err: any) {
+      console.warn('[PostgreSQL KYC] Boot sync note:', err?.message || err);
+    }
+  }
+
+  const all = listAllKycFromSql();
+  return {
+    total: all.length,
+    pending: all.filter((r) => r.status === 'PENDING').length,
+    approved: all.filter((r) => r.status === 'APPROVED').length,
+    rejected: all.filter((r) => r.status === 'REJECTED').length,
   };
 }
 
@@ -194,6 +355,7 @@ export function submitKycInSql(input: {
   if (!saved) {
     return { ok: false, error: 'Failed to persist KYC submission.' };
   }
+  void syncKycRecordToPostgres(saved);
   return { ok: true, record: saved };
 }
 
@@ -246,12 +408,19 @@ export function reviewKycInSql(
   ).run(nextStatus, cleanReason, nowMs, nowIso, cleanUserId);
 
   const updated = db.prepare('SELECT * FROM user_kyc WHERE user_id = ? LIMIT 1').get(cleanUserId);
-  return updated ? mapRowToKyc(updated) : null;
+  if (!updated) return null;
+  const mapped = mapRowToKyc(updated);
+  void syncKycRecordToPostgres(mapped);
+  return mapped;
 }
 
 export function deleteKycInSql(userId: string): boolean {
   initSqliteKycTable();
   const db = getSqliteDb();
-  const res = db.prepare('DELETE FROM user_kyc WHERE user_id = ?').run(String(userId || '').trim());
+  const cleanUserId = String(userId || '').trim();
+  const res = db.prepare('DELETE FROM user_kyc WHERE user_id = ?').run(cleanUserId);
+  if (cleanUserId) {
+    void deleteKycFromPostgres(cleanUserId);
+  }
   return Number(res.changes || 0) > 0;
 }

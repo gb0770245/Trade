@@ -98,6 +98,7 @@ import {
   listAllKycFromSql,
   reviewKycInSql,
   deleteKycInSql,
+  syncKycWithPostgres,
 } from './src/db/sqliteKyc.ts';
 import {
   initSqliteSupportTable,
@@ -107,6 +108,10 @@ import {
   getSupportTicketByIdFromSql,
   updateSupportTicketInSql,
   deleteSupportTicketInSql,
+  syncSupportTicketsWithPostgres,
+  saveSupportMediaToPostgres,
+  getSupportMediaFromPostgres,
+  deleteSupportMediaFromPostgres,
   type SupportAttachment,
   type SupportTicketStatus,
 } from './src/db/sqliteSupport.ts';
@@ -178,6 +183,18 @@ import {
 } from './src/db/sqliteShop.ts';
 
 dotenv.config();
+
+// Prevent transient async/background rejections from crashing the live/dev server process
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (err: any) => {
+  console.error('[Process] Uncaught Exception:', err);
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+    process.exit(1);
+  }
+});
 
 const app = express();
 app.use(
@@ -10393,6 +10410,7 @@ function isValidDobDate(raw: any): boolean {
 // 1. User: Fetch own KYC verification status (masked Aadhaar only, no raw ID images exposed publicly)
 app.get('/api/kyc/status', async (req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteKycTable();
     const userId = String(req.query?.userId || '').trim();
     const phone = String(req.query?.phone || '').replace(/\D/g, '').slice(-10);
@@ -10446,6 +10464,7 @@ app.get('/api/kyc/status', async (req, res) => {
 // 2. User: Submit or Re-Submit Aadhaar KYC (Full Name, 12-digit Aadhaar, DOB, Front & Back Photo)
 app.post('/api/kyc/submit', async (req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteKycTable();
     const {
       userId,
@@ -10579,6 +10598,7 @@ app.get('/api/admin/kyc/list', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteKycTable();
     const statusFilter = String(req.query?.status || '').trim();
     const allRecords = listAllKycFromSql();
@@ -10601,6 +10621,7 @@ app.post('/api/admin/kyc/:userId/action', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteKycTable();
     const userId = String(req.params?.userId || '').trim();
     const rawAction = String(req.body?.action || '').trim().toUpperCase();
@@ -10631,6 +10652,7 @@ app.delete('/api/admin/kyc/:userId', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteKycTable();
     const userId = String(req.params?.userId || '').trim();
     const ok = deleteKycInSql(userId);
@@ -10910,6 +10932,8 @@ app.post('/api/support/upload', async (req, res) => {
     }
 
     fs.writeFileSync(targetPath, buf);
+    // Also persist media proof to PostgreSQL so photos/videos survive Render redeploys
+    await saveSupportMediaToPostgres(storedName, resolvedMime, buf);
 
     const safeDisplayName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || storedName;
     const attachment: SupportAttachment = {
@@ -10927,8 +10951,8 @@ app.post('/api/support/upload', async (req, res) => {
   }
 });
 
-// 2. Serve Help Desk Photo/Video Attachments Safely (with Range support for Video Playback)
-app.get('/api/support/media/:filename', (req, res) => {
+// 2. Serve Help Desk Photo/Video Attachments Safely (with Range support for Video Playback & PostgreSQL fallback)
+app.get('/api/support/media/:filename', async (req, res) => {
   try {
     const filename = String(req.params?.filename || '').trim();
     if (!/^[a-zA-Z0-9_-]{8,96}\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(filename)) {
@@ -10939,7 +10963,17 @@ app.get('/api/support/media/:filename', (req, res) => {
       return res.status(403).json({ success: false, error: 'Forbidden path.' });
     }
     if (!fs.existsSync(resolved)) {
-      return res.status(404).json({ success: false, error: 'Media file not found.' });
+      // Restore attachment from permanent PostgreSQL storage if local disk was reset on redeploy
+      const pgMedia = await getSupportMediaFromPostgres(filename);
+      if (pgMedia && pgMedia.buffer.length > 0) {
+        try {
+          fs.mkdirSync(SUPPORT_MEDIA_DIR, { recursive: true });
+          fs.writeFileSync(resolved, pgMedia.buffer);
+        } catch {}
+      }
+      if (!fs.existsSync(resolved)) {
+        return res.status(404).json({ success: false, error: 'Media file not found.' });
+      }
     }
 
     const ext = path.extname(filename).toLowerCase();
@@ -10981,6 +11015,7 @@ app.get('/api/support/media/:filename', (req, res) => {
 // 3. User: Submit Help Desk Issue Ticket (with Photo/Video Attachments)
 app.post('/api/support/tickets', async (req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const cleanUserId = String(req.body?.userId || '').trim();
     const cleanPhoneInput = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
@@ -11049,8 +11084,9 @@ app.post('/api/support/tickets', async (req, res) => {
 });
 
 // 4. User: List Own Help Desk Tickets
-app.get('/api/support/tickets', (req, res) => {
+app.get('/api/support/tickets', async (req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const userId = String(req.query?.userId || '').trim();
     const phone = String(req.query?.phone || '').replace(/\D/g, '').slice(-10);
@@ -11073,6 +11109,7 @@ app.get('/api/admin/support/tickets', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const tickets = listAllSupportTicketsFromSql();
     const counts = {
@@ -11094,6 +11131,7 @@ app.get('/api/admin/support/tickets/:id/user-data', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const ticket = getSupportTicketByIdFromSql(String(req.params?.id || '').trim());
     if (!ticket) {
@@ -11117,6 +11155,7 @@ app.patch('/api/admin/support/tickets/:id', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const id = String(req.params?.id || '').trim();
     const rawStatus = req.body?.status ? String(req.body.status).trim().toUpperCase() : undefined;
@@ -11145,6 +11184,7 @@ app.delete('/api/admin/support/tickets/:id', async (req, res) => {
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
+    await waitForBootCloudSync();
     initSqliteSupportTable();
     const deleted = deleteSupportTicketInSql(String(req.params?.id || '').trim());
     if (!deleted) {
@@ -11158,6 +11198,7 @@ app.delete('/api/admin/support/tickets/:id', async (req, res) => {
           if (full.startsWith(SUPPORT_MEDIA_DIR + path.sep) && fs.existsSync(full)) {
             fs.unlinkSync(full);
           }
+          void deleteSupportMediaFromPostgres(fname);
         }
       } catch {}
     }
@@ -12895,11 +12936,8 @@ app.use('/api', (req, res) => {
 });
 
 async function startServer() {
-  let viteReady: Promise<any> | null = null;
-  let viteInstance: any = null;
-
   if (process.env.NODE_ENV !== 'production') {
-    viteReady = createViteServer({
+    const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
@@ -12907,25 +12945,8 @@ async function startServer() {
         watch: null,
       },
       appType: 'spa',
-    })
-      .then((v) => {
-        viteInstance = v;
-        return v;
-      })
-      .catch((err) => {
-        console.error('[Vite Dev Middleware] Failed to initialize:', err);
-        throw err;
-      });
-
-    app.use(async (req, res, next) => {
-      try {
-        const vite = viteInstance || (await viteReady);
-        if (!vite) return next();
-        return vite.middlewares(req, res, next);
-      } catch (err) {
-        return next(err);
-      }
     });
+    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     const indexPath = path.join(distPath, 'index.html');
@@ -13197,21 +13218,49 @@ async function startServer() {
             console.warn('[Cloud SQL Anti-Fraud] Boot sync warning:', afErr?.message || afErr);
           }
 
-          console.log('[Cloud SQL] Permanent connection verified. Real website and workspace remain unified.');
-        }
+          // 8. User KYC Submissions & Verification Statuses: Bidirectional PostgreSQL sync
+          try {
+            const kycStats = await syncKycWithPostgres();
+            console.log(
+              `[Cloud SQL KYC] Synced ${kycStats.total} permanent user KYC records (${kycStats.approved} approved, ${kycStats.pending} pending, ${kycStats.rejected} rejected) with PostgreSQL.`
+            );
+          } catch (kycErr: any) {
+            console.warn('[Cloud SQL KYC] Boot sync warning:', kycErr?.message || kycErr);
+          }
 
-        // 7. Run referral reconciliation ONLY AFTER Cloud SQL user/order sync finishes!
-        try {
-          const statsResult = await reconcileAllReferralStatsServer();
-          console.log(`[Referral System] Reconciled referral income and direct member counts for ${statsResult.reconciledCount} user(s).`);
-        } catch (err) {
-          console.warn('[Referral System] Boot reconciliation notice:', err);
+          // 9. Help Support Tickets: Bidirectional PostgreSQL sync
+          try {
+            const supportStats = await syncSupportTicketsWithPostgres();
+            console.log(
+              `[Cloud SQL Support] Synced ${supportStats.total} permanent help support tickets (${supportStats.open} open, ${supportStats.inReview} in review, ${supportStats.resolved} resolved) with PostgreSQL.`
+            );
+          } catch (supportErr: any) {
+            console.warn('[Cloud SQL Support] Boot sync warning:', supportErr?.message || supportErr);
+          }
+
+          console.log('[Cloud SQL] Permanent connection verified. Real website and workspace remain unified.');
         }
       } catch (seedErr) {
         console.warn('[Cloud SQL] Startup persistence check note:', seedErr);
       }
     })();
+
+    // Run referral reconciliation AFTER bootCloudSyncPromise settles to avoid self-deadlocking waitForBootCloudSync()
+    bootCloudSyncPromise.finally(async () => {
+      try {
+        const statsResult = await reconcileAllReferralStatsServer();
+        console.log(`[Referral System] Reconciled referral income and direct member counts for ${statsResult.reconciledCount} user(s).`);
+      } catch (err) {
+        console.warn('[Referral System] Boot reconciliation notice:', err);
+      }
+    });
+  });
+
+  server.on('error', (err: any) => {
+    console.error('[HTTP Server] Error:', err);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server Startup] Fatal startup error:', err);
+});

@@ -283,6 +283,58 @@ export async function initPostgresSchema() {
         created_at BIGINT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_pg_blocked_ips_created ON blocked_ips(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_kyc (
+        user_id TEXT PRIMARY KEY,
+        user_phone TEXT DEFAULT '',
+        user_nickname TEXT DEFAULT '',
+        full_name TEXT NOT NULL,
+        aadhaar_number TEXT NOT NULL,
+        dob TEXT NOT NULL,
+        aadhaar_front_image TEXT NOT NULL,
+        aadhaar_back_image TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        rejection_reason TEXT DEFAULT '',
+        submitted_at BIGINT NOT NULL,
+        reviewed_at BIGINT DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_phone ON user_kyc(user_phone);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_status ON user_kyc(status);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_submitted ON user_kyc(submitted_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_aadhaar ON user_kyc(aadhaar_number);
+
+      CREATE TABLE IF NOT EXISTS support_tickets (
+        id TEXT PRIMARY KEY,
+        ticket_no TEXT UNIQUE NOT NULL,
+        user_id TEXT NOT NULL,
+        user_phone TEXT DEFAULT '',
+        user_nickname TEXT DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'General',
+        subject TEXT NOT NULL,
+        message TEXT NOT NULL,
+        reference_no TEXT DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        admin_reply TEXT DEFAULT '',
+        admin_internal_note TEXT DEFAULT '',
+        collected_data_json TEXT DEFAULT '',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        resolved_at BIGINT DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_pg_support_tickets_user_id ON support_tickets(user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_support_tickets_user_phone ON support_tickets(user_phone);
+      CREATE INDEX IF NOT EXISTS idx_pg_support_tickets_status ON support_tickets(status);
+      CREATE INDEX IF NOT EXISTS idx_pg_support_tickets_created ON support_tickets(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS support_media_files (
+        filename TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        data_base64 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL
+      );
     `);
     console.log('[PostgreSQL] Database schema tables verified and ready.');
   } catch (err) {
