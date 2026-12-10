@@ -17,10 +17,19 @@ import {
   ArrowRight,
   Users,
   Smartphone,
+  QrCode,
+  ScanLine,
+  Download,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { useApp, deduplicateTransactions } from '../context/AppContext';
 import { computeUserTotalBalance, enrichTransactionsWithBalanceAfter, formatTransactionTimeIST } from '../services/dbService';
 import { P2PRecipientPreview, Transaction } from '../types';
+import {
+  P2PQrScannerModal,
+  buildP2PQrPayload,
+  ParsedP2PQr,
+} from './P2PQrScannerModal';
 
 const QUICK_AMOUNTS = [5, 10, 25, 50, 100];
 const USD_TO_INR = 100;
@@ -60,6 +69,9 @@ export const P2PTransferModal: React.FC = () => {
 
   const [activityFilter, setActivityFilter] = useState<'all' | 'sent' | 'received'>('all');
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
+  const [receiveQrAmount, setReceiveQrAmount] = useState('');
+  const [receiveQrDataUrl, setReceiveQrDataUrl] = useState<string>('');
 
   const [receipt, setReceipt] = useState<{
     referenceNo: string;
@@ -79,6 +91,38 @@ export const P2PTransferModal: React.FC = () => {
     const timer = setTimeout(() => setOtpCountdown((prev) => prev - 1), 1000);
     return () => clearTimeout(timer);
   }, [otpCountdown]);
+
+  // Generate personal P2P Receive QR code for the logged-in user
+  useEffect(() => {
+    if (!user?.id) {
+      setReceiveQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    const payload = buildP2PQrPayload({
+      userId: user.id,
+      nickname: user.nickname,
+      amount: receiveQrAmount,
+    });
+    QRCode.toDataURL(payload, {
+      width: 320,
+      margin: 2,
+      errorCorrectionLevel: 'H',
+      color: {
+        dark: '#0f172a',
+        light: '#ffffff',
+      },
+    })
+      .then((url) => {
+        if (!cancelled) setReceiveQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setReceiveQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.nickname, receiveQrAmount]);
 
   const handleSendOtp = async () => {
     if (!senderCleanPhone || senderCleanPhone.length !== 10) {
@@ -198,17 +242,113 @@ export const P2PTransferModal: React.FC = () => {
 
   const handleShareReceiveDetails = async () => {
     if (!user) return;
-    const shareText = `Send P2P funds to ${user.nickname} on Nexa AI\nUser ID: ${user.id}\nMobile: ${user.phone}\nInvite Code: ${user.invitationCode}\n(Funds credit instantly to Charged Balance)`;
+    const reqAmt = parseFloat(receiveQrAmount);
+    const amountLine = Number.isFinite(reqAmt) && reqAmt > 0 ? `\nRequested Amount: $${reqAmt.toFixed(2)}` : '';
+    const shareText = `Send P2P funds to ${user.nickname} on Nexa AI\nUser ID: ${user.id}\nMobile: ${user.phone}\nInvite Code: ${user.invitationCode}${amountLine}\n(Funds credit instantly to Charged Balance)`;
     try {
       if (typeof navigator !== 'undefined' && navigator.share) {
         await navigator.share({
-          title: 'Nexa AI P2P Receive Details',
+          title: 'Nexa AI P2P Receive QR & Details',
           text: shareText,
         });
         return;
       }
     } catch {}
     handleCopyValue(shareText, 'Receive Details');
+  };
+
+  const handleDownloadReceiveQr = () => {
+    if (!user?.id || !receiveQrDataUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 820;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      // Clean dark teal card background
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Header bar
+      ctx.fillStyle = '#0d9488';
+      ctx.fillRect(0, 0, canvas.width, 110);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Nexa AI · P2P Pay', canvas.width / 2, 54);
+      ctx.fillStyle = '#ccfbf1';
+      ctx.font = '600 18px sans-serif';
+      ctx.fillText('Scan to Send Instant P2P Payment (0% Fee)', canvas.width / 2, 86);
+
+      // Crisp white QR frame
+      const frameSize = 420;
+      const frameX = (canvas.width - frameSize) / 2;
+      const frameY = 145;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(frameX, frameY, frameSize, frameSize);
+      ctx.drawImage(img, frameX + 20, frameY + 20, frameSize - 40, frameSize - 40);
+
+      // User Name & ID
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.fillText(user.nickname || 'Nexa AI Member', canvas.width / 2, 622);
+
+      ctx.fillStyle = '#5eead4';
+      ctx.font = 'bold 22px monospace';
+      ctx.fillText(`ID: ${user.id}`, canvas.width / 2, 662);
+
+      const reqAmt = parseFloat(receiveQrAmount);
+      if (Number.isFinite(reqAmt) && reqAmt > 0) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.fillText(`Requested Amount: $${reqAmt.toFixed(2)}`, canvas.width / 2, 712);
+      }
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '500 16px sans-serif';
+      ctx.fillText('Credits directly to Charged Balance', canvas.width / 2, 768);
+
+      const link = document.createElement('a');
+      link.href = canvas.toDataURL('image/png');
+      link.download = `NexaAI-P2P-QR-${user.id}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      showToast('Your P2P Receive QR code has been saved!', 'success');
+    };
+    img.src = receiveQrDataUrl;
+  };
+
+  const handleQrScanned = async (parsed: ParsedP2PQr) => {
+    setIsScannerOpen(false);
+    const scannedTarget = parsed.recipientQuery.trim();
+    const myPhone = String(user?.phone || '').replace(/\D/g, '').slice(-10);
+    const scannedDigits = scannedTarget.replace(/\D/g, '').slice(-10);
+
+    if (
+      user &&
+      (scannedTarget.toLowerCase() === String(user.id || '').toLowerCase() ||
+        (myPhone.length === 10 && scannedDigits === myPhone) ||
+        (user.invitationCode &&
+          scannedTarget.toLowerCase() === user.invitationCode.toLowerCase()))
+    ) {
+      showToast('You cannot scan your own P2P QR code to pay yourself.', 'error');
+      return;
+    }
+
+    setActiveMode('send');
+    setReceipt(null);
+    if (parsed.amount) {
+      setAmount(parsed.amount);
+    }
+    if (parsed.note) {
+      setNote(parsed.note);
+    }
+    showToast('QR code scanned! Verifying recipient...', 'info');
+    await handleVerifyRecipient(scannedTarget);
   };
 
   const handleRecipientInputChange = (val: string) => {
@@ -643,10 +783,32 @@ export const P2PTransferModal: React.FC = () => {
                   </div>
                 )}
 
+                {/* Scan QR Quick Pay Banner */}
+                <button
+                  type="button"
+                  onClick={() => setIsScannerOpen(true)}
+                  className="w-full p-3 rounded-2xl bg-gradient-to-r from-teal-600/15 via-emerald-600/15 to-cyan-600/15 hover:from-teal-600/25 hover:to-cyan-600/25 border border-teal-500/35 flex items-center justify-between gap-3 transition-all active:scale-[0.99] cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shadow-sm shrink-0">
+                      <ScanLine className="w-5 h-5" />
+                    </div>
+                    <div className="text-left min-w-0">
+                      <div className="text-xs font-extrabold truncate">Scan QR Code to Pay</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        Scan any member's P2P QR via camera or gallery image
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-3 py-1.5 rounded-xl bg-teal-600 text-white text-[11px] font-extrabold whitespace-nowrap shrink-0">
+                    Scan QR
+                  </span>
+                </button>
+
                 {/* 1. Recipient Lookup */}
                 <div>
                   <label className="block text-xs font-bold mb-1.5">
-                    1. Recipient Details (User ID / Mobile / Invite Code)
+                    1. Recipient Details (Scan QR / User ID / Mobile / Code)
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -659,10 +821,23 @@ export const P2PTransferModal: React.FC = () => {
                           handleVerifyRecipient();
                         }
                       }}
-                      placeholder="Enter User ID, Mobile or Code"
+                      placeholder="Enter User ID, Mobile or Scan QR"
                       className={`flex-1 min-h-[44px] text-xs px-3.5 rounded-xl border outline-none transition-colors font-mono ${inputClasses}`}
                       required
                     />
+                    <button
+                      type="button"
+                      onClick={() => setIsScannerOpen(true)}
+                      title="Scan Recipient P2P QR"
+                      aria-label="Scan Recipient P2P QR"
+                      className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                        isDarkTheme
+                          ? 'bg-slate-800 border-slate-700 hover:border-teal-500 text-teal-400'
+                          : 'bg-teal-50 border-teal-200 hover:bg-teal-100 text-teal-700'
+                      }`}
+                    >
+                      <QrCode className="w-4 h-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleVerifyRecipient()}
@@ -963,22 +1138,109 @@ export const P2PTransferModal: React.FC = () => {
         {/* MODE 2: RECEIVE MONEY */}
         {activeMode === 'receive' && (
           <div className="mt-4 space-y-4 animate-in fade-in">
-            <div className={`p-4 rounded-2xl border space-y-3 ${subtleSurface}`}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-extrabold">My P2P Receive Details</div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    Share any ID below to receive funds in your Charged Balance
+            {/* Personal P2P Receive QR Code Card */}
+            <div className={`p-4 rounded-2xl border space-y-3.5 text-center ${subtleSurface}`}>
+              <div className="flex items-center justify-between gap-2 text-left">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <QrCode className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold truncate">My Payment Receive QR</div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      Others can scan this QR to pay you instantly
+                    </div>
                   </div>
                 </div>
+                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-extrabold shrink-0">
+                  0% Fee
+                </span>
+              </div>
+
+              {/* Crisp White High-Contrast QR Box */}
+              <div className="mx-auto w-56 rounded-2xl bg-white p-3 shadow-md border border-slate-200 flex flex-col items-center">
+                {receiveQrDataUrl ? (
+                  <img
+                    src={receiveQrDataUrl}
+                    alt={`P2P Receive QR for ${user?.nickname || user?.id || 'Member'}`}
+                    className="w-48 h-48 object-contain"
+                  />
+                ) : (
+                  <div className="w-48 h-48 flex items-center justify-center text-xs text-slate-400">
+                    Generating QR...
+                  </div>
+                )}
+                <div className="mt-1.5 text-center">
+                  <div className="text-xs font-extrabold text-slate-900 truncate max-w-[190px]">
+                    {user?.nickname || 'Nexa AI Member'}
+                  </div>
+                  <div className="text-[10px] font-mono font-bold text-teal-700">
+                    ID {user?.id || '—'}
+                  </div>
+                  {parseFloat(receiveQrAmount) > 0 && (
+                    <div className="mt-1 inline-block px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-extrabold tabular-nums">
+                      Amount: ${parseFloat(receiveQrAmount).toFixed(2)}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Optional Request Specific Amount */}
+              <div className="text-left">
+                <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Set Specific Receive Amount (Optional)
+                </label>
+                <div className={`flex items-center rounded-xl border px-3 min-h-[40px] ${inputClasses}`}>
+                  <span className="text-sm font-black text-teal-600 dark:text-teal-400 mr-1.5">$</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={receiveQrAmount}
+                    onChange={(e) => setReceiveQrAmount(e.target.value)}
+                    placeholder="Any amount (leave blank)"
+                    className="w-full text-xs font-bold bg-transparent outline-none tabular-nums"
+                  />
+                  {receiveQrAmount && (
+                    <button
+                      type="button"
+                      onClick={() => setReceiveQrAmount('')}
+                      className="text-[10px] font-bold text-slate-400 hover:text-rose-500 ml-2 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Download QR & Share Actions */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadReceiveQr}
+                  disabled={!receiveQrDataUrl}
+                  className="min-h-[42px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download QR</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleShareReceiveDetails}
-                  className="min-h-[40px] px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="min-h-[42px] px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Share2 className="w-3.5 h-3.5" />
-                  <span>Share</span>
+                  <span>Share Details</span>
                 </button>
+              </div>
+            </div>
+
+            <div className={`p-4 rounded-2xl border space-y-3 ${subtleSurface}`}>
+              <div>
+                <div className="text-xs font-extrabold">My P2P Receive IDs</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Or share any ID below to receive funds in your Charged Balance
+                </div>
               </div>
 
               <div className="space-y-2">
@@ -1148,6 +1410,14 @@ export const P2PTransferModal: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Live P2P QR Code Scanner Overlay */}
+      {isScannerOpen && (
+        <P2PQrScannerModal
+          onClose={() => setIsScannerOpen(false)}
+          onDecoded={handleQrScanned}
+        />
+      )}
     </div>
   );
 };

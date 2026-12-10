@@ -54,13 +54,32 @@ class PWAService {
   public get isIOSDevice(): boolean {
     if (typeof window === 'undefined') return false;
     const ua = window.navigator.userAgent.toLowerCase();
-    return /iphone|ipad|ipod/.test(ua);
+    const isClassicIOS = /iphone|ipad|ipod/.test(ua);
+    const isIPadOS =
+      window.navigator.platform === 'MacIntel' && (window.navigator.maxTouchPoints || 0) > 1;
+    return isClassicIOS || isIPadOS;
+  }
+
+  public get isIOSSafari(): boolean {
+    if (!this.isIOSDevice || typeof window === 'undefined') return false;
+    const ua = window.navigator.userAgent.toLowerCase();
+    const isOtherBrowser = /crios|fxios|edgios|opios|fban|fbav|instagram|whatsapp/.test(ua);
+    return /safari/.test(ua) && !isOtherBrowser;
   }
 
   public get isAndroidDevice(): boolean {
     if (typeof window === 'undefined') return false;
     const ua = window.navigator.userAgent.toLowerCase();
     return /android/.test(ua);
+  }
+
+  /**
+   * Triggers native Apple iOS Web Clip (.mobileconfig) profile download
+   * so iPhone users can install the full-screen Nexa AI app directly onto their Home Screen.
+   */
+  public downloadIOSAppProfile(): void {
+    if (typeof window === 'undefined') return;
+    window.location.href = '/api/ios/download-app';
   }
 
   public async triggerInstall(): Promise<'accepted' | 'dismissed' | 'unsupported'> {

@@ -800,29 +800,99 @@ export const dbService = {
     }
   },
 
-  // Dedicated permanent bank details save to SQLite SQL
-  async saveUserBankDetails(userId: string, phone: string, bankDetails: any): Promise<void> {
+  // Dedicated permanent bank details save to SQLite + PostgreSQL (with OTP verification)
+  async saveUserBankDetails(
+    userId: string,
+    phone: string,
+    bankDetails: any,
+    otp?: string
+  ): Promise<{ success: boolean; error?: string; user?: any }> {
     try {
       if (typeof window !== 'undefined') {
-        await fetch('/api/user/bank-details', {
+        const res = await fetch('/api/user/bank-details', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId, phone, bankDetails }),
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ userId, phone, bankDetails, otp }),
         });
-      }
-    } catch (err) {
-      console.warn('Backend bank-details save warning:', err);
-    }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          return {
+            success: false,
+            error: data?.error || 'Could not save bank details. Please verify OTP and try again.',
+          };
+        }
 
-    if (!isProductionHost()) {
-      try {
-        await setDoc(doc(db, 'users', userId), {
-          bankDetails,
-          updatedAt: new Date().toISOString(),
-        }, { merge: true });
-      } catch (fsErr) {
-        handleFirestoreError(fsErr, OperationType.WRITE, `users/${userId}`);
+        if (!isProductionHost()) {
+          try {
+            await setDoc(
+              doc(db, 'users', userId),
+              {
+                bankDetails: data.bankDetails || bankDetails,
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            );
+          } catch (fsErr) {
+            handleFirestoreError(fsErr, OperationType.WRITE, `users/${userId}`);
+          }
+        }
+
+        return { success: true, user: data.user };
       }
+      return { success: false, error: 'Browser environment required.' };
+    } catch (err: any) {
+      console.warn('Backend bank-details save warning:', err);
+      return {
+        success: false,
+        error: err?.message || 'Network error while saving bank details.',
+      };
+    }
+  },
+
+  async deleteUserBankDetails(
+    userId: string,
+    phone: string,
+    otp?: string
+  ): Promise<{ success: boolean; error?: string; user?: any }> {
+    try {
+      if (typeof window !== 'undefined') {
+        const res = await fetch('/api/user/bank-details/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ userId, phone, otp }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          return {
+            success: false,
+            error: data?.error || 'Could not delete bank account. Please verify OTP and try again.',
+          };
+        }
+
+        if (!isProductionHost()) {
+          try {
+            await setDoc(
+              doc(db, 'users', userId),
+              {
+                bankDetails: null,
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            );
+          } catch (fsErr) {
+            handleFirestoreError(fsErr, OperationType.WRITE, `users/${userId}`);
+          }
+        }
+
+        return { success: true, user: data.user };
+      }
+      return { success: false, error: 'Browser environment required.' };
+    } catch (err: any) {
+      console.warn('Backend bank-details delete warning:', err);
+      return {
+        success: false,
+        error: err?.message || 'Network error while deleting bank account.',
+      };
     }
   },
 

@@ -71,8 +71,71 @@ import {
   Loader2,
   MapPin,
   Navigation,
+  Camera,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl, deduplicateTransactions } from '../context/AppContext';
+
+const isCustomAvatarImage = (avatar?: string): boolean =>
+  typeof avatar === 'string' &&
+  /^data:image\/(jpeg|jpg|png|webp);base64,/.test(avatar);
+
+const compressAdminAvatarFile = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read selected image.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.onload = () => {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Image processing unavailable.'));
+          return;
+        }
+        const minSide = Math.min(img.width, img.height);
+        const sx = Math.max(0, (img.width - minSide) / 2);
+        const sy = Math.max(0, (img.height - minSide) / 2);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+
+const triggerDataUrlDownload = async (dataUrl: string, baseFileName: string) => {
+  const safeBase = baseFileName.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'photo';
+  const extMatch = dataUrl.match(/^data:image\/(png|webp|jpeg|jpg);base64,/i);
+  const rawExt = (extMatch?.[1] || 'jpg').toLowerCase();
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+  const filename = `${safeBase}.${ext}`;
+
+  try {
+    const resp = await fetch(dataUrl);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+};
 import { dbService, formatTransactionTimeIST, formatISTDateTime } from '../services/dbService';
 import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, NoticeMediaAttachment, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem } from '../types';
 import { getOrderClaimStatus, formatCountdown, formatCountdownHuman } from '../utils/dividendUtils';
@@ -638,6 +701,10 @@ export const AdminPanel: React.FC = () => {
   const [isDeletingOrder, setIsDeletingOrder] = useState(false);
 
   const [editNickname, setEditNickname] = useState<string>('');
+  const [editAvatar, setEditAvatar] = useState<string>('HD');
+  const [isUpdatingUserAvatar, setIsUpdatingUserAvatar] = useState<boolean>(false);
+  const [previewUserAvatar, setPreviewUserAvatar] = useState<User | null>(null);
+  const adminAvatarInputRef = useRef<HTMLInputElement | null>(null);
   const [editPhone, setEditPhone] = useState<string>('');
   const [editPassword, setEditPassword] = useState<string>('');
   const [editInvitedBy, setEditInvitedBy] = useState<string>('');
@@ -1014,6 +1081,7 @@ export const AdminPanel: React.FC = () => {
   const openEditUser = (user: User) => {
     setSelectedUserForEdit(user);
     setEditNickname(user.nickname || '');
+    setEditAvatar(user.avatar || 'HD');
     setEditPhone(user.phone || '');
     setEditPassword(user.password || 'password123');
     setEditInvitedBy(user.invitedBy || '');
@@ -1029,6 +1097,56 @@ export const AdminPanel: React.FC = () => {
     setEditBankAccount(user.bankDetails?.accountNumber || '');
     setEditBankIfsc(user.bankDetails?.ifscCode || '');
     setEditBankUpi(user.bankDetails?.upiId || '');
+  };
+
+  const handleAdminUpdateUserAvatar = async (targetUser: User, nextAvatar: string) => {
+    setIsUpdatingUserAvatar(true);
+    try {
+      const resp = await fetch(`/api/admin/user/${encodeURIComponent(targetUser.id)}/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: nextAvatar }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.success) {
+        showToast(data.error || 'Failed to update user profile photo.', 'error');
+        return;
+      }
+      await adminUpdateUser(targetUser.id, { avatar: nextAvatar });
+      setEditAvatar(nextAvatar);
+      setSelectedUserForEdit((prev) => (prev && prev.id === targetUser.id ? { ...prev, avatar: nextAvatar } : prev));
+      setPreviewUserAvatar((prev) => (prev && prev.id === targetUser.id ? { ...prev, avatar: nextAvatar } : prev));
+      showToast(
+        nextAvatar === 'HD'
+          ? `Profile photo reset to default for ${targetUser.nickname || targetUser.phone}.`
+          : `Profile photo updated permanently for ${targetUser.nickname || targetUser.phone}!`,
+        'success'
+      );
+      await loadAdminUsers();
+    } catch {
+      showToast('Network error updating user profile photo.', 'error');
+    } finally {
+      setIsUpdatingUserAvatar(false);
+    }
+  };
+
+  const handleAdminAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const targetUser = selectedUserForEdit || previewUserAvatar;
+    if (!file || !targetUser) return;
+    if (!file.type.startsWith('image/')) {
+      showToast('Please select a valid JPG, PNG, or WEBP image.', 'error');
+      return;
+    }
+    setIsUpdatingUserAvatar(true);
+    try {
+      const compressed = await compressAdminAvatarFile(file);
+      await handleAdminUpdateUserAvatar(targetUser, compressed);
+    } catch (err: any) {
+      showToast(err?.message || 'Could not process selected photo.', 'error');
+      setIsUpdatingUserAvatar(false);
+    }
   };
 
   const handleSaveUserBalances = async () => {
@@ -1066,6 +1184,7 @@ export const AdminPanel: React.FC = () => {
 
       const updatedPayload: Partial<User> = {
         nickname: editNickname.trim() || selectedUserForEdit.nickname,
+        avatar: editAvatar || 'HD',
         phone: editPhone.replace(/\D/g, '').slice(-10) || selectedUserForEdit.phone,
         password: cleanPass,
         invitedBy: cleanInvitedBy || undefined,
@@ -2667,9 +2786,28 @@ export const AdminPanel: React.FC = () => {
                             </td>
                             <td className="py-3 px-4">
                               <div className="flex items-start gap-3">
-                                <div className="w-8 h-8 rounded-xl bg-teal-800/40 border border-teal-600/40 text-teal-300 font-bold flex items-center justify-center text-xs shrink-0 mt-0.5">
-                                  {u.avatar || 'HD'}
-                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isCustomAvatarImage(u.avatar) ? setPreviewUserAvatar(u) : openEditUser(u)
+                                  }
+                                  className="relative w-10 h-10 rounded-xl bg-teal-800/40 border border-teal-600/40 hover:border-amber-400 text-teal-300 font-bold flex items-center justify-center text-xs shrink-0 mt-0.5 overflow-hidden group cursor-pointer transition-colors"
+                                  title={
+                                    isCustomAvatarImage(u.avatar)
+                                      ? 'Click to view or change user profile photo'
+                                      : 'Click to upload profile photo for this user'
+                                  }
+                                >
+                                  {isCustomAvatarImage(u.avatar) ? (
+                                    <img
+                                      src={u.avatar}
+                                      alt={`${u.nickname || 'User'} Profile`}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <span>{u.avatar || 'HD'}</span>
+                                  )}
+                                </button>
                                 <div className="space-y-0.5">
                                   <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
                                     <span>{u.nickname || 'Member'}</span>
@@ -6947,6 +7085,100 @@ Contact & Grievance: ${domain}/?policy=contact`;
         </div>
       )}
 
+      {/* Hidden shared file input for Admin User Profile Photo changes */}
+      <input
+        ref={adminAvatarInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        onChange={handleAdminAvatarFileChange}
+        className="hidden"
+      />
+
+      {/* Quick User Profile Photo Preview & Change Lightbox */}
+      {previewUserAvatar && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-in fade-in"
+          onClick={() => setPreviewUserAvatar(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-slate-900 border border-teal-500/40 p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-white truncate">
+                  {previewUserAvatar.nickname || 'Member'} — Profile Photo
+                </h3>
+                <p className="text-[11px] font-mono text-slate-400">
+                  ID: {previewUserAvatar.id} • +91 {previewUserAvatar.phone}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewUserAvatar(null)}
+                className="p-1.5 rounded-full text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                aria-label="Close photo preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="w-full aspect-square max-h-72 mx-auto rounded-2xl overflow-hidden border border-slate-700 bg-slate-950 flex items-center justify-center">
+              {isCustomAvatarImage(previewUserAvatar.avatar) ? (
+                <img
+                  src={previewUserAvatar.avatar}
+                  alt={`${previewUserAvatar.nickname || 'User'} Profile`}
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <span className="text-3xl font-black text-teal-400">
+                  {previewUserAvatar.avatar || 'HD'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isUpdatingUserAvatar}
+                onClick={() => adminAvatarInputRef.current?.click()}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{isUpdatingUserAvatar ? 'Saving...' : 'Change Photo'}</span>
+              </button>
+              {isCustomAvatarImage(previewUserAvatar.avatar) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerDataUrlDownload(
+                        previewUserAvatar.avatar!,
+                        `Profile_${previewUserAvatar.nickname || 'User'}_${previewUserAvatar.id}`
+                      )
+                    }
+                    className="py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="Download Profile Photo"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isUpdatingUserAvatar}
+                    onClick={() => handleAdminUpdateUserAvatar(previewUserAvatar, 'HD')}
+                    className="py-2.5 px-3 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                    title="Reset to Default Avatar"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ========================================================= */}
       {/* MODAL 1: USER FULL DETAILS, PASSWORD & BALANCES EDITOR */}
       {/* ========================================================= */}
@@ -6975,6 +7207,72 @@ Contact & Grievance: ${domain}/?policy=contact`;
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            {/* Section 0: User Profile Photo Viewer & Admin Editor */}
+            <div className="p-4 rounded-2xl bg-slate-950/80 border border-teal-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-16 h-16 rounded-2xl overflow-hidden border-2 border-teal-500/50 bg-slate-900 flex items-center justify-center shrink-0 shadow-md">
+                  {isCustomAvatarImage(editAvatar) ? (
+                    <img
+                      src={editAvatar}
+                      alt={`${selectedUserForEdit.nickname || 'User'} Profile`}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <span className="text-sm font-black text-teal-300">{editAvatar || 'HD'}</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold text-white flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-teal-400" />
+                    <span>User Profile Photo</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {isCustomAvatarImage(editAvatar)
+                      ? 'Custom profile photo uploaded. Admin can replace, download, or reset it.'
+                      : 'No custom photo uploaded yet. Admin can upload a photo for this user.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isUpdatingUserAvatar}
+                  onClick={() => adminAvatarInputRef.current?.click()}
+                  className="px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{isUpdatingUserAvatar ? 'Saving...' : isCustomAvatarImage(editAvatar) ? 'Change Photo' : 'Upload Photo'}</span>
+                </button>
+                {isCustomAvatarImage(editAvatar) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        triggerDataUrlDownload(
+                          editAvatar,
+                          `Profile_${selectedUserForEdit.nickname || 'User'}_${selectedUserForEdit.id}`
+                        )
+                      }
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Download</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isUpdatingUserAvatar}
+                      onClick={() => handleAdminUpdateUserAvatar(selectedUserForEdit, 'HD')}
+                      className="px-3 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Reset</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             {/* Section 1: Account Credentials & Visible Password */}
@@ -7769,9 +8067,9 @@ Contact & Grievance: ${domain}/?policy=contact`;
                     onChange={(e) => setProdForm({ ...prodForm, category: e.target.value as any })}
                     className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white focus:outline-none"
                   >
-                    <option value="steady">Steady Yield</option>
-                    <option value="benefits">Fast Benefits</option>
-                    <option value="event">Limited Event</option>
+                    <option value="steady">Small</option>
+                    <option value="benefits">Medium</option>
+                    <option value="event">High</option>
                   </select>
                 </div>
 

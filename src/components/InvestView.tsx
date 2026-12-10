@@ -121,7 +121,7 @@ export const InvestView: React.FC = () => {
         </div>
       </div>
 
-      {/* Subtabs Filter: Steady | Benefits | Event [Hot] */}
+      {/* Subtabs Filter: Small | Medium | High [Hot] */}
       <div className="px-4 mt-3">
         <div className="flex items-center p-1 rounded-2xl bg-slate-100 dark:bg-slate-800/80">
           <button
@@ -133,7 +133,7 @@ export const InvestView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            Steady Commercial
+            Small
           </button>
 
           <button
@@ -145,7 +145,7 @@ export const InvestView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            Express Modular
+            Medium
           </button>
 
           <button
@@ -157,7 +157,7 @@ export const InvestView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            <span>Flagship Grid</span>
+            <span>High</span>
             <span className="absolute -top-1 -right-1 text-[9px] bg-rose-500 text-white px-1.5 py-0.2 rounded-full font-bold shadow-sm">
               HOT
             </span>
@@ -172,10 +172,10 @@ export const InvestView: React.FC = () => {
               {viewMode === 'store'
                 ? 'Verified Clean Tech Hardware & Solar Equipment'
                 : activeCategory === 'steady'
-                ? 'Steady High-Yield Assets'
+                ? 'Small Plans'
                 : activeCategory === 'benefits'
-                ? 'Short-Cycle Flash Tankers'
-                : 'Limited Event Allocations'}
+                ? 'Medium Plans'
+                : 'High Plans'}
             </span>
           </div>
 

@@ -17,7 +17,6 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Hourglass,
-  Crown,
   Calendar,
   Ticket,
   FileText,
@@ -299,37 +298,37 @@ export const HomeView: React.FC = () => {
         </div>
       </div>
 
-      {/* Quick Action Buttons Grid (9 Core Feature Icons in 3x3 Grid) */}
+      {/* Quick Action Buttons Grid (8 Core Feature Icons in 4x2 Grid) */}
       <div className="px-4 mt-3">
-        {/* Core Financial & Platform Quick Actions (3x3 Grid) */}
-        <div className="grid grid-cols-3 gap-2">
+        {/* Core Financial & Platform Quick Actions (4x2 Grid) */}
+        <div className="grid grid-cols-4 gap-2">
           {/* Row 1 */}
           <button
             type="button"
             onClick={() => openModal('recharge')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-blue-500/10 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 flex items-center justify-center">
               <Wallet className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">Add Money</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">Add Money</span>
           </button>
 
           <button
             type="button"
             onClick={() => openModal('withdraw')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-emerald-500/10 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
               <ArrowUpRight className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">Withdraw</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">Withdraw</span>
           </button>
 
           <button
             type="button"
             onClick={() => openModal('shop')}
-            className="p-3 rounded-2xl bg-gradient-to-br from-teal-50 to-emerald-50 dark:from-teal-950/40 dark:to-emerald-950/30 border border-teal-200/80 dark:border-teal-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
+            className="p-2.5 rounded-2xl bg-gradient-to-br from-teal-50 to-emerald-50 dark:from-teal-950/40 dark:to-emerald-950/30 border border-teal-200/80 dark:border-teal-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
           >
             <span className="absolute -top-1 -right-1 bg-amber-500 text-slate-950 font-black text-[8px] px-1.5 py-0.2 rounded-full uppercase shadow-sm">
               Soon
@@ -337,14 +336,13 @@ export const HomeView: React.FC = () => {
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-600 text-white flex items-center justify-center shadow-sm">
               <ShoppingBag className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-teal-800 dark:text-teal-300">Shop</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-teal-800 dark:text-teal-300 whitespace-nowrap">Shop</span>
           </button>
 
-          {/* Row 2 */}
           <button
             type="button"
             onClick={() => openRewardsModal('giftcard')}
-            className="p-3 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/40 dark:to-orange-950/30 border border-amber-200/80 dark:border-amber-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
+            className="p-2.5 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/40 dark:to-orange-950/30 border border-amber-200/80 dark:border-amber-500/30 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 relative cursor-pointer"
           >
             <span className="absolute -top-1 -right-1 bg-amber-500 text-slate-950 font-black text-[8px] px-1.5 py-0.2 rounded-full uppercase shadow-sm">
               Bonus
@@ -352,41 +350,30 @@ export const HomeView: React.FC = () => {
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-slate-950 flex items-center justify-center shadow-sm">
               <Gift className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">Gift Card</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-amber-700 dark:text-amber-300 whitespace-nowrap">Gift Card</span>
           </button>
 
+          {/* Row 2 */}
           <button
             type="button"
             onClick={() => openModal('orders')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-cyan-500/10 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400 flex items-center justify-center">
               <FileText className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">My Orders</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">My Orders</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => openModal('vip')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
-          >
-            <div className="w-9 h-9 rounded-xl bg-amber-500/10 dark:bg-amber-900/30 text-amber-500 flex items-center justify-center">
-              <Crown className="w-5 h-5" />
-            </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">VIP Plans</span>
-          </button>
-
-          {/* Row 3 */}
           <button
             type="button"
             onClick={() => openModal('team')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-purple-500/10 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400 flex items-center justify-center">
               <Users className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
               Invite {platformSettings?.tier1Commission ?? 10}%
             </span>
           </button>
@@ -394,23 +381,23 @@ export const HomeView: React.FC = () => {
           <button
             type="button"
             onClick={() => openModal('support')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-teal-500/10 dark:bg-teal-900/30 text-teal-600 dark:text-teal-400 flex items-center justify-center">
               <Headphones className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">Help Desk</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">Help Desk</span>
           </button>
 
           <button
             type="button"
             onClick={() => openModal('download')}
-            className="p-3 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
+            className="p-2.5 rounded-2xl bg-white dark:bg-slate-800/90 border border-slate-200/70 dark:border-slate-700/60 shadow-sm flex flex-col items-center justify-center gap-1.5 hover:shadow-md transition-all active:scale-95 cursor-pointer"
           >
             <div className="w-9 h-9 rounded-xl bg-indigo-500/10 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
               <Ticket className="w-5 h-5" />
             </div>
-            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200">Get App</span>
+            <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">Get App</span>
           </button>
         </div>
 
@@ -520,7 +507,7 @@ export const HomeView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            Steady Commercial
+            Small
           </button>
 
           <button
@@ -532,7 +519,7 @@ export const HomeView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            Express Modular
+            Medium
           </button>
 
           <button
@@ -544,7 +531,7 @@ export const HomeView: React.FC = () => {
                 : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            <span>Flagship Grid</span>
+            <span>High</span>
             <span className="absolute -top-1 -right-1 text-[9px] bg-rose-500 text-white px-1.5 py-0.2 rounded-full font-bold shadow-sm">
               HOT
             </span>

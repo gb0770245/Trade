@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { ChevronLeft, ChevronRight, ArrowRight, Sparkles, ExternalLink, ShieldCheck, Flame, Gift, Users } from 'lucide-react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { HomeBanner, BannerActionType } from '../types';
+import { HomeBanner } from '../types';
 import { DEFAULT_HOME_BANNERS } from '../data/mockData';
 
 export const HomeBannerSlider: React.FC = () => {
@@ -65,10 +65,8 @@ export const HomeBannerSlider: React.FC = () => {
     const minSwipeDistance = 45;
 
     if (distance > minSwipeDistance) {
-      // Swiped left -> next
       nextSlide();
     } else if (distance < -minSwipeDistance) {
-      // Swiped right -> prev
       prevSlide();
     }
 
@@ -120,109 +118,37 @@ export const HomeBannerSlider: React.FC = () => {
 
   const currentBanner = banners[currentIndex] || banners[0];
 
-  const getActionIcon = (actionType: BannerActionType) => {
-    switch (actionType) {
-      case 'invest':
-        return <ArrowRight className="w-3 h-3" />;
-      case 'recharge':
-        return <Flame className="w-3 h-3" />;
-      case 'spin':
-        return <Gift className="w-3 h-3" />;
-      case 'team':
-        return <Users className="w-3 h-3" />;
-      case 'url':
-        return <ExternalLink className="w-3 h-3" />;
-      default:
-        return <ArrowRight className="w-3 h-3" />;
-    }
-  };
-
   return (
     <div
-      className="relative w-full rounded-2xl overflow-hidden shadow-xl border border-teal-600/30 bg-slate-900 select-none group"
+      className="relative w-full aspect-[16/8] min-h-[190px] rounded-2xl overflow-hidden shadow-xl border border-teal-600/30 bg-slate-900 select-none group cursor-pointer"
       onMouseEnter={() => setIsPaused(true)}
       onMouseLeave={() => setIsPaused(false)}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      style={{ minHeight: '190px' }}
+      onClick={() => handleBannerAction(currentBanner)}
     >
-      {/* Background Slides */}
+      {/* Clean Full-Clarity Banner Images (No Text or Dark Overlay) */}
       {banners.map((banner, index) => {
         const isCurrent = index === currentIndex;
         return (
           <div
             key={banner.id || index}
-            className={`absolute inset-0 transition-opacity duration-700 ease-in-out ${
+            className={`absolute inset-0 transition-opacity duration-500 ease-in-out ${
               isCurrent ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none'
             }`}
           >
-            {/* Background Image with Ken Burns zoom on active slide */}
-            <div
-              className={`absolute inset-0 bg-cover bg-center transition-transform duration-7000 ease-out ${
-                isCurrent ? 'scale-105' : 'scale-100'
-              }`}
-              style={{
-                backgroundImage: `url("${banner.imageUrl}")`,
-              }}
+            <img
+              src={banner.imageUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
             />
-
-            {/* Deep dark & emerald gradient overlay to make text crystal clear */}
-            <div className="absolute inset-0 bg-gradient-to-t from-teal-950 via-teal-950/60 to-black/35" />
-            <div className="absolute inset-0 bg-gradient-to-r from-teal-950/80 via-transparent to-black/40" />
           </div>
         );
       })}
 
-      {/* Slide Content Layer */}
-      <div
-        className="relative z-20 h-full p-4 flex flex-col justify-between cursor-pointer min-h-[190px]"
-        onClick={() => handleBannerAction(currentBanner)}
-      >
-        {/* Top Row: Badge & Slide Index Pill */}
-        <div className="flex items-center justify-between gap-2">
-          {currentBanner.badge && (
-            <span className="text-[10.5px] font-extrabold uppercase tracking-wider bg-black/50 backdrop-blur-md px-2.5 py-1 rounded-lg border border-white/20 text-white flex items-center gap-1.5 shadow-sm">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              {currentBanner.badge}
-            </span>
-          )}
-
-          <div className="flex items-center gap-1.5 ml-auto">
-            {banners.length > 1 && (
-              <span className="text-[10px] font-mono font-bold bg-black/40 backdrop-blur-md text-teal-200/90 px-2 py-0.5 rounded-full border border-white/10">
-                {currentIndex + 1} / {banners.length}
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Bottom Row: Text Content & Action Button */}
-        <div className="mt-auto pt-4 flex items-end justify-between gap-3">
-          <div className="max-w-[70%] sm:max-w-[75%] space-y-1">
-            <h3 className="text-sm sm:text-base font-extrabold text-white leading-tight drop-shadow-md line-clamp-2">
-              {currentBanner.title}
-            </h3>
-            {currentBanner.subtitle && (
-              <p className="text-[10.5px] sm:text-xs text-teal-200/90 font-medium leading-tight line-clamp-2 drop-shadow-sm">
-                {currentBanner.subtitle}
-              </p>
-            )}
-          </div>
-
-          {/* Action Button */}
-          <button
-            type="button"
-            onClick={(e) => handleBannerAction(currentBanner, e)}
-            className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-slate-950 font-black text-[11px] shadow-lg shadow-emerald-950/40 hover:scale-105 active:scale-95 transition-all shrink-0 flex items-center gap-1 border border-white/30"
-          >
-            <span>{currentBanner.buttonText || 'Explore'}</span>
-            {getActionIcon(currentBanner.actionType)}
-          </button>
-        </div>
-      </div>
-
-      {/* Left/Right Navigation Arrows (Visible on hover on desktop, subtle on mobile) */}
+      {/* Left/Right Navigation Arrows & Dots */}
       {banners.length > 1 && (
         <>
           <button
@@ -231,7 +157,7 @@ export const HomeBannerSlider: React.FC = () => {
               e.stopPropagation();
               prevSlide();
             }}
-            className="absolute left-2 top-1/2 -translate-y-1/2 z-30 w-7 h-7 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-70 hover:opacity-100 transition-all shadow-md"
+            className="absolute left-2 top-1/2 -translate-y-1/2 z-30 w-7 h-7 rounded-full bg-black/35 hover:bg-black/65 backdrop-blur-sm border border-white/25 text-white flex items-center justify-center opacity-75 hover:opacity-100 transition-all shadow-md cursor-pointer"
             aria-label="Previous Slide"
           >
             <ChevronLeft className="w-4 h-4" />
@@ -243,7 +169,7 @@ export const HomeBannerSlider: React.FC = () => {
               e.stopPropagation();
               nextSlide();
             }}
-            className="absolute right-2 top-1/2 -translate-y-1/2 z-30 w-7 h-7 rounded-full bg-black/40 hover:bg-black/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center opacity-70 hover:opacity-100 transition-all shadow-md"
+            className="absolute right-2 top-1/2 -translate-y-1/2 z-30 w-7 h-7 rounded-full bg-black/35 hover:bg-black/65 backdrop-blur-sm border border-white/25 text-white flex items-center justify-center opacity-75 hover:opacity-100 transition-all shadow-md cursor-pointer"
             aria-label="Next Slide"
           >
             <ChevronRight className="w-4 h-4" />
@@ -259,10 +185,10 @@ export const HomeBannerSlider: React.FC = () => {
                   e.stopPropagation();
                   goToSlide(idx);
                 }}
-                className={`pointer-events-auto h-1.5 rounded-full transition-all duration-300 ${
+                className={`pointer-events-auto h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
                   idx === currentIndex
-                    ? 'w-5 bg-emerald-400 shadow-sm shadow-emerald-400/50'
-                    : 'w-1.5 bg-white/40 hover:bg-white/70'
+                    ? 'w-5 bg-emerald-400 shadow-sm shadow-black/40'
+                    : 'w-1.5 bg-white/55 hover:bg-white/80'
                 }`}
                 aria-label={`Go to slide ${idx + 1}`}
               />

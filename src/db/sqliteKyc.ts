@@ -13,6 +13,7 @@ export interface SqliteKycRecord {
   dob: string;
   aadhaarFrontImage: string;
   aadhaarBackImage: string;
+  liveSelfieImage: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   rejectionReason: string;
   submittedAt: number;
@@ -41,6 +42,7 @@ export function initSqliteKycTable(): void {
       dob TEXT NOT NULL,
       aadhaar_front_image TEXT NOT NULL,
       aadhaar_back_image TEXT NOT NULL,
+      live_selfie_image TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'PENDING',
       rejection_reason TEXT DEFAULT '',
       submitted_at INTEGER NOT NULL,
@@ -52,6 +54,16 @@ export function initSqliteKycTable(): void {
     CREATE INDEX IF NOT EXISTS idx_user_kyc_submitted ON user_kyc(submitted_at DESC);
     CREATE INDEX IF NOT EXISTS idx_user_kyc_aadhaar ON user_kyc(aadhaar_number);
   `);
+  // Safe SQLite migration for existing databases lacking live_selfie_image column
+  try {
+    const cols = db.prepare(`PRAGMA table_info(user_kyc)`).all() as Array<{ name?: string }>;
+    const hasLiveSelfieCol = cols.some((c) => String(c.name || '').toLowerCase() === 'live_selfie_image');
+    if (!hasLiveSelfieCol) {
+      db.exec(`ALTER TABLE user_kyc ADD COLUMN live_selfie_image TEXT DEFAULT ''`);
+    }
+  } catch (migErr) {
+    console.warn('[SQLite KYC] live_selfie_image migration note:', migErr);
+  }
   kycTableInitialized = true;
 }
 
@@ -71,6 +83,7 @@ function mapRowToKyc(row: any): SqliteKycRecord {
     dob: String(row.dob || ''),
     aadhaarFrontImage: String(row.aadhaar_front_image || ''),
     aadhaarBackImage: String(row.aadhaar_back_image || ''),
+    liveSelfieImage: String(row.live_selfie_image || ''),
     status,
     rejectionReason: String(row.rejection_reason || ''),
     submittedAt: Number(row.submitted_at) || Date.now(),
@@ -86,9 +99,9 @@ async function syncKycRecordToPostgres(rec: SqliteKycRecord): Promise<void> {
     await pool.query(
       `INSERT INTO user_kyc (
         user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
-        aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+        aadhaar_front_image, aadhaar_back_image, live_selfie_image, status, rejection_reason,
         submitted_at, reviewed_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       ON CONFLICT (user_id) DO UPDATE SET
         user_phone = CASE WHEN EXCLUDED.user_phone != '' THEN EXCLUDED.user_phone ELSE user_kyc.user_phone END,
         user_nickname = CASE WHEN EXCLUDED.user_nickname != '' THEN EXCLUDED.user_nickname ELSE user_kyc.user_nickname END,
@@ -97,6 +110,7 @@ async function syncKycRecordToPostgres(rec: SqliteKycRecord): Promise<void> {
         dob = EXCLUDED.dob,
         aadhaar_front_image = EXCLUDED.aadhaar_front_image,
         aadhaar_back_image = EXCLUDED.aadhaar_back_image,
+        live_selfie_image = CASE WHEN EXCLUDED.live_selfie_image != '' THEN EXCLUDED.live_selfie_image ELSE user_kyc.live_selfie_image END,
         status = EXCLUDED.status,
         rejection_reason = EXCLUDED.rejection_reason,
         submitted_at = EXCLUDED.submitted_at,
@@ -111,6 +125,7 @@ async function syncKycRecordToPostgres(rec: SqliteKycRecord): Promise<void> {
         rec.dob,
         rec.aadhaarFrontImage,
         rec.aadhaarBackImage,
+        rec.liveSelfieImage || '',
         rec.status,
         rec.rejectionReason,
         Number(rec.submittedAt) || Date.now(),
@@ -156,9 +171,9 @@ export async function syncKycWithPostgres(): Promise<{
       const upsertLocalStmt = db.prepare(
         `INSERT INTO user_kyc (
           user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
-          aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+          aadhaar_front_image, aadhaar_back_image, live_selfie_image, status, rejection_reason,
           submitted_at, reviewed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           user_phone = CASE WHEN excluded.user_phone != '' THEN excluded.user_phone ELSE user_kyc.user_phone END,
           user_nickname = CASE WHEN excluded.user_nickname != '' THEN excluded.user_nickname ELSE user_kyc.user_nickname END,
@@ -167,6 +182,7 @@ export async function syncKycWithPostgres(): Promise<{
           dob = excluded.dob,
           aadhaar_front_image = excluded.aadhaar_front_image,
           aadhaar_back_image = excluded.aadhaar_back_image,
+          live_selfie_image = CASE WHEN excluded.live_selfie_image != '' THEN excluded.live_selfie_image ELSE user_kyc.live_selfie_image END,
           status = excluded.status,
           rejection_reason = excluded.rejection_reason,
           submitted_at = excluded.submitted_at,
@@ -206,6 +222,7 @@ export async function syncKycWithPostgres(): Promise<{
             mapped.dob,
             mapped.aadhaarFrontImage,
             mapped.aadhaarBackImage,
+            mapped.liveSelfieImage || '',
             mapped.status,
             mapped.rejectionReason,
             mapped.submittedAt,
@@ -284,6 +301,7 @@ export function submitKycInSql(input: {
   dob: string;
   aadhaarFrontImage: string;
   aadhaarBackImage: string;
+  liveSelfieImage?: string;
 }): { ok: true; record: SqliteKycRecord } | { ok: false; error: string } {
   initSqliteKycTable();
   const db = getSqliteDb();
@@ -322,9 +340,9 @@ export function submitKycInSql(input: {
   db.prepare(
     `INSERT INTO user_kyc (
       user_id, user_phone, user_nickname, full_name, aadhaar_number, dob,
-      aadhaar_front_image, aadhaar_back_image, status, rejection_reason,
+      aadhaar_front_image, aadhaar_back_image, live_selfie_image, status, rejection_reason,
       submitted_at, reviewed_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '', ?, 0, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '', ?, 0, ?)
     ON CONFLICT(user_id) DO UPDATE SET
       user_phone = excluded.user_phone,
       user_nickname = excluded.user_nickname,
@@ -333,6 +351,7 @@ export function submitKycInSql(input: {
       dob = excluded.dob,
       aadhaar_front_image = excluded.aadhaar_front_image,
       aadhaar_back_image = excluded.aadhaar_back_image,
+      live_selfie_image = excluded.live_selfie_image,
       status = 'PENDING',
       rejection_reason = '',
       submitted_at = excluded.submitted_at,
@@ -347,6 +366,7 @@ export function submitKycInSql(input: {
     String(input.dob || '').trim().slice(0, 20),
     input.aadhaarFrontImage,
     input.aadhaarBackImage,
+    String(input.liveSelfieImage || '').trim(),
     nowMs,
     nowIso
   );

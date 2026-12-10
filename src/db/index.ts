@@ -293,12 +293,14 @@ export async function initPostgresSchema() {
         dob TEXT NOT NULL,
         aadhaar_front_image TEXT NOT NULL,
         aadhaar_back_image TEXT NOT NULL,
+        live_selfie_image TEXT DEFAULT '',
         status TEXT NOT NULL DEFAULT 'PENDING',
         rejection_reason TEXT DEFAULT '',
         submitted_at BIGINT NOT NULL,
         reviewed_at BIGINT DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+      ALTER TABLE user_kyc ADD COLUMN IF NOT EXISTS live_selfie_image TEXT DEFAULT '';
       CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_phone ON user_kyc(user_phone);
       CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_status ON user_kyc(status);
       CREATE INDEX IF NOT EXISTS idx_pg_user_kyc_submitted ON user_kyc(submitted_at DESC);

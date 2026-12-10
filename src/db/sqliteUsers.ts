@@ -392,11 +392,12 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     totalCommissionEarned > 0;
   const finalIsExplicitZeroReset = Boolean(user.isExplicitZeroReset) && !anyPositiveFinal;
 
-  // Resolve Bank Details: NEVER clear existing valid bank details with null or blank
+  // Resolve Bank Details: preserve existing valid bank details unless explicitly cleared by user
   const existingBank = existingRow ? parseBankDetails(existingRow) : null;
   const incomingBank = user.bankDetails && typeof user.bankDetails === 'object' ? user.bankDetails : null;
+  const explicitClearBank = Boolean(user.clearBankDetails) && !incomingBank;
 
-  let finalBank = existingBank;
+  let finalBank = explicitClearBank ? null : existingBank;
   if (incomingBank) {
     finalBank = {
       accountHolder: incomingBank.accountHolder?.trim() || existingBank?.accountHolder || '',

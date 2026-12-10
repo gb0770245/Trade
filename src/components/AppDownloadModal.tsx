@@ -17,11 +17,15 @@ import {
 } from 'lucide-react';
 
 export const AppDownloadModal: React.FC = () => {
-  const { closeModal } = useApp();
+  const { closeModal, showToast } = useApp();
   const [canInstall, setCanInstall] = useState(pwaService.canInstall);
   const [isInstalled, setIsInstalled] = useState(pwaService.isInstalled);
   const [activeTab, setActiveTab] = useState<'android' | 'ios'>('android');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [iosDownloadStarted, setIosDownloadStarted] = useState(false);
+
+  const isIOS = pwaService.isIOSDevice;
+  const isIOSSafari = pwaService.isIOSSafari;
 
   useEffect(() => {
     // Detect OS
@@ -42,7 +46,18 @@ export const AppDownloadModal: React.FC = () => {
     const outcome = await pwaService.triggerInstall();
     if (outcome === 'accepted') {
       setIsInstalled(true);
+    } else if (outcome === 'unsupported') {
+      showToast('Tap your browser menu (⋮) and choose "Add to Home Screen" / "Install App".', 'info');
     }
+  };
+
+  const handleDownloadIOSApp = () => {
+    setIosDownloadStarted(true);
+    pwaService.downloadIOSAppProfile();
+    showToast(
+      'iPhone app profile downloaded! Tap Allow, then open Settings → Profile Downloaded → Install.',
+      'success'
+    );
   };
 
   const handleCopyLink = () => {
@@ -91,7 +106,7 @@ export const AppDownloadModal: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-teal-100 font-medium mt-0.5">
-                Version 2.4.0 · Smart AI & Clean Energy
+                Version 2.4.0 · Android &amp; iPhone (iOS)
               </p>
               
               {/* Trust Metrics Pill */}
@@ -203,16 +218,66 @@ export const AppDownloadModal: React.FC = () => {
 
           {activeTab === 'ios' && (
             <div className="space-y-4">
+              {/* Option 1: Direct iPhone App Download (.mobileconfig Apple Profile) */}
+              <div className="p-4 rounded-2xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800/80 space-y-3">
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-teal-700 dark:text-teal-300 bg-teal-200/60 dark:bg-teal-900/60 px-2 py-0.5 rounded-md">
+                    Official iPhone App · Direct Download
+                  </span>
+                  <h4 className="text-sm font-extrabold text-slate-900 dark:text-white mt-1">
+                    Download &amp; Install on iPhone / iPad
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Downloads the official Nexa AI iOS app package directly to your iPhone Home Screen (full-screen app experience).
+                  </p>
+                </div>
+
+                {isInstalled ? (
+                  <div className="flex items-center gap-2 p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-xs font-bold">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Nexa AI App is already installed on your iPhone!</span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleDownloadIOSApp}
+                    className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-slate-900 via-teal-800 to-emerald-700 hover:from-slate-800 hover:to-emerald-600 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-teal-900/25 active:scale-[0.99] transition-all cursor-pointer"
+                  >
+                    <Apple className="w-4 h-4 shrink-0" />
+                    <Download className="w-4 h-4 shrink-0" />
+                    <span>Download iPhone App (iOS)</span>
+                  </button>
+                )}
+
+                {isIOS && !isIOSSafari && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                    <strong>Tip:</strong> For fastest iPhone download, open this link in <strong>Safari</strong> browser.
+                  </div>
+                )}
+
+                {iosDownloadStarted && (
+                  <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-800 dark:text-emerald-200 space-y-1.5">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      <span>Complete iPhone Install in 3 Quick Taps:</span>
+                    </div>
+                    <ol className="list-decimal list-inside space-y-0.5 text-slate-700 dark:text-slate-300">
+                      <li>Tap <strong>Allow</strong> on the Safari popup</li>
+                      <li>Open iPhone <strong>Settings → Profile Downloaded</strong></li>
+                      <li>Tap <strong>Install</strong> (top right) — Nexa AI icon appears on Home Screen!</li>
+                    </ol>
+                  </div>
+                )}
+              </div>
+
+              {/* Option 2: Instant Safari Add to Home Screen (No Settings Needed) */}
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
                 <div className="flex items-center gap-2 font-bold text-sm text-slate-800 dark:text-slate-100">
                   <Apple className="w-4 h-4 text-slate-700 dark:text-slate-300" />
-                  <span>Install on iPhone (Safari Browser)</span>
+                  <span>Or Add Directly via Safari Share</span>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Apple iOS allows installing web applications directly from Safari without going to the App Store:
-                </p>
 
-                <div className="space-y-2.5 pt-1 text-xs text-slate-700 dark:text-slate-200">
+                <div className="space-y-2 pt-0.5 text-xs text-slate-700 dark:text-slate-200">
                   <div className="flex items-start gap-2.5 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <span className="w-5 h-5 rounded-full bg-teal-600 text-white font-black text-[11px] flex items-center justify-center shrink-0">
                       1
@@ -228,18 +293,8 @@ export const AppDownloadModal: React.FC = () => {
                       2
                     </span>
                     <div>
-                      <p className="font-bold">Select &quot;Add to Home Screen&quot;</p>
-                      <p className="text-[11px] text-slate-500">Scroll down in the action sheet and tap <strong>&quot;Add to Home Screen&quot; (➕)</strong>.</p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-2.5 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                    <span className="w-5 h-5 rounded-full bg-teal-600 text-white font-black text-[11px] flex items-center justify-center shrink-0">
-                      3
-                    </span>
-                    <div>
-                      <p className="font-bold">Tap &quot;Add&quot; on Top Right</p>
-                      <p className="text-[11px] text-slate-500">The official Nexa AI icon will appear directly on your iPhone home screen!</p>
+                      <p className="font-bold">Tap &quot;Add to Home Screen&quot;</p>
+                      <p className="text-[11px] text-slate-500">Scroll down and select <strong>&quot;Add to Home Screen&quot;</strong>, then tap <strong>Add</strong>.</p>
                     </div>
                   </div>
                 </div>
@@ -250,16 +305,16 @@ export const AppDownloadModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleCopyLink}
-                  className="py-2.5 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  className="py-2.5 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   <Share2 className="w-3.5 h-3.5" />
-                  <span>{copiedLink ? 'Link Copied!' : 'Copy App Link'}</span>
+                  <span>{copiedLink ? 'Link Copied!' : 'Copy Safari Link'}</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleShareWhatsApp}
-                  className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                  className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Share on WhatsApp</span>

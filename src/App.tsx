@@ -24,6 +24,8 @@ import { EcommercePoliciesModal } from './components/EcommercePoliciesModal';
 import { EcommerceStorefront } from './components/EcommerceStorefront';
 import { EcommerceShopView } from './components/EcommerceShopView';
 import { KycModal } from './components/KycModal';
+import { BankAccountModal } from './components/BankAccountModal';
+import { ProfileModal } from './components/ProfileModal';
 import { ProductPurchaseModal } from './components/ProductPurchaseModal';
 import { PaymentFailedModal } from './components/PaymentFailedModal';
 import { OrderSuccessModal } from './components/OrderSuccessModal';
@@ -289,6 +291,8 @@ const MainContent: React.FC = () => {
       {activeModal === 'policies' && <EcommercePoliciesModal />}
       {activeModal === 'shop' && <EcommerceShopView mode="overlay" />}
       {activeModal === 'kyc' && <KycModal />}
+      {activeModal === 'bank' && <BankAccountModal />}
+      {activeModal === 'profile' && <ProfileModal />}
       <ProductPurchaseModal />
       <PaymentFailedModal />
       <OrderSuccessModal />

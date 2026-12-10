@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Clock,
   AlertCircle,
-  Crown,
   Sparkles,
   Wallet,
   FileText,
@@ -34,9 +33,9 @@ import {
   Ticket,
   ArrowLeftRight,
   IdCard,
+  Building2,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
-import { VIP_TIERS } from '../data/mockData';
 import { AdMobBanner } from './AdMobBanner';
 
 export const AccountView: React.FC = () => {
@@ -54,6 +53,13 @@ export const AccountView: React.FC = () => {
     userKyc,
   } = useApp();
   const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
+  const hasBankAccount = Boolean(
+    user?.bankDetails &&
+      String(user.bankDetails.accountHolder || '').trim().length >= 2 &&
+      /^\d{8,18}$/.test(String(user.bankDetails.accountNumber || '').replace(/\s+/g, '')) &&
+      /^[A-Z]{4}0[A-Z0-9]{6}$/.test(String(user.bankDetails.ifscCode || '').trim().toUpperCase()) &&
+      String(user.bankDetails.bankName || '').trim().length >= 2
+  );
   const [copiedId, setCopiedId] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [showCompanyModal, setShowCompanyModal] = useState(false);
@@ -73,13 +79,6 @@ export const AccountView: React.FC = () => {
   const extraHelpLinks = activeHelpLinks.filter(
     (l) => normalizeRedirectUrl(l.url) && normalizeRedirectUrl(l.url) !== primaryHelpUrl
   );
-
-  const currentLevel = user?.vipLevel || 0;
-  const nextTier = VIP_TIERS.find((v) => v.level === currentLevel + 1);
-  const neededMore = nextTier ? Math.max(0, nextTier.minInvestment - (user?.totalInvested || 0)) : 0;
-  const progressPercent = nextTier
-    ? Math.min(100, Math.round(((user?.totalInvested || 0) / nextTier.minInvestment) * 100))
-    : 100;
 
   // Lock background page scroll when local AccountView modals are open
   React.useEffect(() => {
@@ -157,20 +156,35 @@ export const AccountView: React.FC = () => {
         ) : (
           <div className="rounded-3xl bg-gradient-to-b from-teal-800 to-teal-900 text-white p-4 shadow-xl">
             {/* User info row */}
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-14 h-14 rounded-2xl overflow-hidden shadow-lg border border-teal-500/40 bg-slate-950 p-1 shrink-0 flex items-center justify-center">
-                  <img
-                    src="/logo.png"
-                    alt="Nexa AI Profile"
-                    className="w-full h-full object-contain select-none"
-                  />
-                </div>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <button
+                  type="button"
+                  onClick={() => openModal('profile')}
+                  className="w-14 h-14 rounded-2xl overflow-hidden shadow-lg border border-teal-500/40 bg-slate-950 shrink-0 flex items-center justify-center cursor-pointer hover:border-amber-300/70 transition-colors"
+                  title="Open My Profile"
+                >
+                  {typeof user.avatar === 'string' &&
+                  /^data:image\/(jpeg|jpg|png|webp);base64,/.test(user.avatar) ? (
+                    <img
+                      src={user.avatar}
+                      alt="Profile Avatar"
+                      className="w-full h-full object-cover select-none"
+                    />
+                  ) : (
+                    <img
+                      src="/logo.png"
+                      alt="Nexa AI Profile"
+                      className="w-full h-full object-contain p-1 select-none"
+                    />
+                  )}
+                </button>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="text-lg font-extrabold capitalize truncate max-w-[175px]">
-                      {user.nickname}
-                    </h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                      <h3 className="text-lg font-extrabold capitalize truncate max-w-[150px]">
+                        {user.nickname}
+                      </h3>
                     <button
                       type="button"
                       onClick={() => openModal('kyc')}
@@ -199,6 +213,15 @@ export const AccountView: React.FC = () => {
                           <span>Unverified</span>
                         </>
                       )}
+                    </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openModal('profile')}
+                      className="px-2.5 py-1 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                    >
+                      <UserIcon className="w-3 h-3" />
+                      <span>Profile</span>
                     </button>
                   </div>
                   <div className="flex items-center gap-1.5 mt-0.5">
@@ -443,6 +466,8 @@ export const AccountView: React.FC = () => {
                     ? 'Submitted · Waiting for Admin Verification'
                     : kycStatus === 'REJECTED'
                     ? 'Rejected · Tap to Re-submit Aadhaar Details'
+                    : !hasBankAccount
+                    ? 'Add Bank Account first to apply for Aadhaar KYC'
                     : 'Required for P2P Transfer & Bank Withdrawal'}
                 </div>
               </div>
@@ -467,6 +492,47 @@ export const AccountView: React.FC = () => {
                   ? 'Re-submit'
                   : 'Complete KYC'}
               </span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </span>
+          </button>
+
+          {/* My Bank Account Setup Strip (Add/Edit Anytime Without Withdrawal) */}
+          <button
+            type="button"
+            onClick={() => openModal('bank')}
+            className="w-full mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 group cursor-pointer active:scale-[0.99] transition-transform"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-2xl text-white flex items-center justify-center shadow-md shrink-0 group-hover:scale-105 transition-transform ${
+                  user?.bankDetails?.accountNumber
+                    ? 'bg-gradient-to-br from-emerald-500 to-teal-600 shadow-emerald-500/20'
+                    : 'bg-gradient-to-br from-sky-500 to-cyan-600 shadow-sky-500/20'
+                }`}
+              >
+                <Building2 className="w-4 h-4" />
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-xs font-extrabold text-slate-800 dark:text-slate-100 truncate">
+                  {user?.bankDetails?.accountNumber ? 'My Bank Account' : 'Add Bank Account'}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  {user?.bankDetails?.accountNumber
+                    ? `${user.bankDetails.bankName || 'Bank'} · ••••${String(user.bankDetails.accountNumber).slice(-4)}${
+                        user.bankDetails.ifscCode ? ` (${user.bankDetails.ifscCode})` : ''
+                      }`
+                    : 'Link your bank details now — no withdrawal required'}
+                </div>
+              </div>
+            </div>
+            <span
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1 ${
+                user?.bankDetails?.accountNumber
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'bg-sky-600 hover:bg-sky-700 text-white'
+              }`}
+            >
+              <span>{user?.bankDetails?.accountNumber ? 'Saved / Edit' : 'Add Bank'}</span>
               <ChevronRight className="w-3.5 h-3.5" />
             </span>
           </button>
@@ -524,41 +590,6 @@ export const AccountView: React.FC = () => {
             <span>Download</span>
             <ChevronRight className="w-3 h-3" />
           </button>
-        </div>
-      </div>
-
-      {/* VIP Level Card (Amber/Orange luxury card - Matching Screenshot 7) */}
-      <div className="px-4 mt-3">
-        <div
-          onClick={() => openModal('vip')}
-          className="rounded-2xl p-4 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-slate-950 shadow-md cursor-pointer hover:shadow-lg transition-all"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Crown className="w-5 h-5 text-slate-950" />
-              <span className="text-sm font-black uppercase tracking-wide">VIP Level {currentLevel}</span>
-            </div>
-            <button
-              type="button"
-              className="px-3 py-1 rounded-xl bg-white/30 hover:bg-white/40 text-xs font-black transition-colors flex items-center gap-1"
-            >
-              <span>Upgrade</span>
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {/* Progress requirement */}
-          <div className="mt-2.5">
-            <div className="text-[11px] font-bold text-slate-950/90 mb-1">
-              {nextTier ? `Upgrade to VIP${nextTier.level} needs $${neededMore.toFixed(2)} more` : 'Max VIP tier unlocked'}
-            </div>
-            <div className="w-full h-1.5 rounded-full bg-slate-950/20 overflow-hidden">
-              <div
-                className="h-full bg-slate-950 rounded-full transition-all duration-500"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
-          </div>
         </div>
       </div>
 
@@ -623,6 +654,29 @@ export const AccountView: React.FC = () => {
         </div>
 
         <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+          {/* My Profile */}
+          <button
+            type="button"
+            onClick={() => openModal('profile')}
+            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-xl bg-teal-500/15 text-teal-600 dark:text-teal-400 flex items-center justify-center">
+                <UserIcon className="w-4 h-4" />
+              </div>
+              <div className="text-left">
+                <span className="font-bold text-slate-800 dark:text-slate-200">My Profile</span>
+                <span className="text-[10px] text-slate-400 block">
+                  Personal details, photo, KYC, bank & password
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 text-slate-400">
+              <span className="text-[11px] font-bold text-teal-600 dark:text-teal-400">View</span>
+              <ChevronRight className="w-4 h-4" />
+            </div>
+          </button>
+
           {/* KYC Verification */}
           <button
             type="button"
@@ -642,6 +696,8 @@ export const AccountView: React.FC = () => {
                     ? 'Under Admin review'
                     : kycStatus === 'REJECTED'
                     ? 'Rejected — tap to re-submit'
+                    : !hasBankAccount
+                    ? 'Add Bank Account first to unlock Aadhaar KYC'
                     : 'Submit Aadhaar front/back, name & DOB'}
                 </span>
               </div>
@@ -725,24 +781,6 @@ export const AccountView: React.FC = () => {
               <span className="font-bold text-slate-800 dark:text-slate-200">My Orders</span>
             </div>
             <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
-
-          {/* VIP Level */}
-          <button
-            type="button"
-            onClick={() => openModal('vip')}
-            className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-xl bg-purple-500/15 text-purple-600 dark:text-purple-400 flex items-center justify-center">
-                <Gem className="w-4 h-4" />
-              </div>
-              <span className="font-bold text-slate-800 dark:text-slate-200">VIP Level</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-bold text-amber-500">V{currentLevel}</span>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            </div>
           </button>
 
           {/* My Team */}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   ShieldCheck,
@@ -11,6 +11,11 @@ import {
   Calendar,
   User as UserIcon,
   Lock,
+  Camera,
+  RotateCcw,
+  SwitchCamera,
+  Building2,
+  ArrowRight,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatISTDateTime } from '../services/dbService';
@@ -53,16 +58,149 @@ function formatAadhaarGrouped(digits: string): string {
 }
 
 export const KycModal: React.FC = () => {
-  const { user, userKyc, refreshUserKyc, closeModal, showToast } = useApp();
+  const { user, userKyc, refreshUserKyc, openModal, closeModal, showToast } = useApp();
 
   const [fullName, setFullName] = useState(userKyc?.fullName || user?.nickname || '');
   const [aadhaarDigits, setAadhaarDigits] = useState('');
   const [dob, setDob] = useState(userKyc?.dob || '');
   const [frontPhoto, setFrontPhoto] = useState('');
   const [backPhoto, setBackPhoto] = useState('');
+  const [liveSelfiePhoto, setLiveSelfiePhoto] = useState('');
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isCameraStarting, setIsCameraStarting] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('user');
+  const [cameraError, setCameraError] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {}
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      try {
+        videoRef.current.srcObject = null;
+      } catch {}
+    }
+    setIsCameraOpen(false);
+    setIsCameraStarting(false);
+  }, []);
+
+  useEffect(() => {
+    if (isCameraOpen && videoRef.current && streamRef.current && videoRef.current.srcObject !== streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [isCameraOpen, isCameraStarting]);
+
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  const startLiveCamera = useCallback(
+    async (facing: 'user' | 'environment' = 'user') => {
+      setCameraError('');
+      setFormError('');
+
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        setCameraError(
+          'Live camera is not supported on this browser. Please open this app in Chrome or Safari over HTTPS and allow camera access.'
+        );
+        return;
+      }
+
+      // Stop any existing stream before opening a new one
+      if (streamRef.current) {
+        for (const track of streamRef.current.getTracks()) {
+          try {
+            track.stop();
+          } catch {}
+        }
+        streamRef.current = null;
+      }
+
+      setIsCameraOpen(true);
+      setIsCameraStarting(true);
+      setCameraFacing(facing);
+
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: facing },
+              width: { ideal: 960 },
+              height: { ideal: 960 },
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+      } catch (err: any) {
+        stopCamera();
+        const msg =
+          err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError'
+            ? 'Camera permission was denied. Please allow live camera access in your browser settings and try again.'
+            : 'Could not open live camera. Please check camera permissions and try again.';
+        setCameraError(msg);
+      } finally {
+        setIsCameraStarting(false);
+      }
+    },
+    [stopCamera]
+  );
+
+  const handleCaptureLivePhoto = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      showToast('Camera is still focusing. Please wait a second and tap Capture again.', 'info');
+      return;
+    }
+
+    const maxDim = 900;
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      showToast('Could not capture photo from camera. Please try again.', 'error');
+      return;
+    }
+
+    if (cameraFacing === 'user') {
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    setLiveSelfiePhoto(dataUrl);
+    setCameraError('');
+    stopCamera();
+    showToast('Live KYC photo captured successfully!', 'success');
+  };
 
   useEffect(() => {
     if (userKyc?.fullName && !fullName) setFullName(userKyc.fullName);
@@ -71,6 +209,14 @@ export const KycModal: React.FC = () => {
 
   const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
   const todayIso = new Date().toISOString().split('T')[0];
+  const savedBank = user?.bankDetails;
+  const hasBankAccount = Boolean(
+    savedBank &&
+      String(savedBank.accountHolder || '').trim().length >= 2 &&
+      /^\d{8,18}$/.test(String(savedBank.accountNumber || '').replace(/\s+/g, '')) &&
+      /^[A-Z]{4}0[A-Z0-9]{6}$/.test(String(savedBank.ifscCode || '').trim().toUpperCase()) &&
+      String(savedBank.bankName || '').trim().length >= 2
+  );
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -111,6 +257,13 @@ export const KycModal: React.FC = () => {
     if (!user?.id) return;
     setFormError('');
 
+    if (!hasBankAccount) {
+      const msg = 'Please add your Bank Account first before applying for Aadhaar KYC.';
+      setFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
     const cleanName = fullName.trim();
     const cleanAadhaar = aadhaarDigits.replace(/\D/g, '');
     if (cleanName.length < 2) {
@@ -133,7 +286,12 @@ export const KycModal: React.FC = () => {
       setFormError('Please upload the Back photo of your Aadhaar Card.');
       return;
     }
+    if (!liveSelfiePhoto) {
+      setFormError('Please capture your Live Photo using the camera before submitting KYC.');
+      return;
+    }
 
+    stopCamera();
     setIsSubmitting(true);
     try {
       const res = await fetch('/api/kyc/submit', {
@@ -151,6 +309,7 @@ export const KycModal: React.FC = () => {
           dob,
           aadhaarFrontImage: frontPhoto,
           aadhaarBackImage: backPhoto,
+          liveSelfieImage: liveSelfiePhoto,
         }),
       });
       const data = await res.json();
@@ -176,7 +335,10 @@ export const KycModal: React.FC = () => {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in overscroll-contain"
       onClick={(e) => {
-        if (e.target === e.currentTarget) closeModal();
+        if (e.target === e.currentTarget) {
+          stopCamera();
+          closeModal();
+        }
       }}
     >
       <div className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-800 text-slate-100 shadow-2xl max-h-[92vh] overflow-y-auto overscroll-contain p-5 sm:p-6">
@@ -203,7 +365,10 @@ export const KycModal: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={closeModal}
+              onClick={() => {
+                stopCamera();
+                closeModal();
+              }}
               className="w-9 h-9 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
               aria-label="Close KYC modal"
             >
@@ -288,7 +453,9 @@ export const KycModal: React.FC = () => {
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-400">Documents</span>
-                <span className="text-emerald-400 font-semibold">Front & Back Uploaded</span>
+                <span className="text-emerald-400 font-semibold">
+                  {userKyc?.hasLiveSelfie ? 'Aadhaar Front, Back & Live Photo' : 'Front & Back Uploaded'}
+                </span>
               </div>
               {userKyc?.submittedAt ? (
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
@@ -319,9 +486,97 @@ export const KycModal: React.FC = () => {
           </div>
         )}
 
-        {/* STATE 3: NOT SUBMITTED OR REJECTED (SHOW FORM) */}
-        {(kycStatus === 'NOT_SUBMITTED' || kycStatus === 'REJECTED') && (
+        {/* STATE 3A: BANK ACCOUNT REQUIRED BEFORE APPLYING FOR KYC */}
+        {(kycStatus === 'NOT_SUBMITTED' || kycStatus === 'REJECTED') && !hasBankAccount && (
+          <div className="mt-5 space-y-4">
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 flex items-start gap-3">
+              <Building2 className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="text-sm font-bold text-amber-300">
+                  Add Bank Account First to Apply for KYC
+                </div>
+                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                  Linking your bank account is mandatory before submitting Aadhaar KYC. Please add and verify your bank details first — KYC will unlock immediately after.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-slate-950/80 border border-slate-800 p-4 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-6 h-6 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 font-black text-[11px] flex items-center justify-center shrink-0">
+                    1
+                  </span>
+                  <div>
+                    <div className="font-bold text-white">Add Bank Account</div>
+                    <div className="text-[11px] text-slate-400">Account Holder, Number, IFSC & OTP</div>
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-bold">
+                  Required
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-800 opacity-65">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-6 h-6 rounded-full bg-slate-800 border border-slate-700 text-slate-400 font-black text-[11px] flex items-center justify-center shrink-0">
+                    2
+                  </span>
+                  <div>
+                    <div className="font-bold text-slate-300">Submit Aadhaar KYC</div>
+                    <div className="text-[11px] text-slate-500">Aadhaar Details, Photos & Live Selfie</div>
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-bold flex items-center gap-1">
+                  <Lock className="w-3 h-3" />
+                  <span>Locked</span>
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                stopCamera();
+                openModal('bank');
+              }}
+              className="w-full min-h-[48px] py-3 rounded-2xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-teal-950/40 cursor-pointer"
+            >
+              <Building2 className="w-4 h-4" />
+              <span>Add Bank Account First</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* STATE 3B: NOT SUBMITTED OR REJECTED & BANK LINKED (SHOW FORM) */}
+        {(kycStatus === 'NOT_SUBMITTED' || kycStatus === 'REJECTED') && hasBankAccount && (
           <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+            {/* Linked Bank Confirmation Strip */}
+            <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-bold text-emerald-300 truncate">
+                    Bank Account Linked · {savedBank?.bankName}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-300 truncate">
+                    A/C ••••{String(savedBank?.accountNumber || '').slice(-4)} · {savedBank?.ifscCode}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  stopCamera();
+                  openModal('bank');
+                }}
+                className="text-[11px] font-bold text-teal-300 hover:underline shrink-0 cursor-pointer"
+              >
+                Edit
+              </button>
+            </div>
+
             {kycStatus === 'REJECTED' ? (
               <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/35 flex items-start gap-2.5 text-xs">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
@@ -478,6 +733,126 @@ export const KycModal: React.FC = () => {
                   </label>
                 )}
               </div>
+            </div>
+
+            {/* Live Selfie Photo Capture (Required for Admin Face Verification) */}
+            <div className="rounded-2xl border border-teal-500/30 bg-slate-950/80 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-white">
+                    Live Selfie Photo Capture *
+                  </label>
+                  <p className="text-[11px] text-slate-400">
+                    Take a clear live photo of your face so Admin can verify it matches your Aadhaar card.
+                  </p>
+                </div>
+                {liveSelfiePhoto && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-black uppercase shrink-0">
+                    Captured
+                  </span>
+                )}
+              </div>
+
+              {isCameraOpen ? (
+                <div className="space-y-2.5">
+                  <div className="relative rounded-2xl overflow-hidden bg-black border border-teal-500/50 aspect-[4/3]">
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
+                    />
+                    {/* Oval Face Guide */}
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <div className="w-36 h-44 rounded-full border-2 border-dashed border-teal-400/80 shadow-[0_0_0_9999px_rgba(2,6,23,0.35)]" />
+                    </div>
+                    {isCameraStarting && (
+                      <div className="absolute inset-0 bg-slate-950/80 flex items-center justify-center text-xs text-slate-300 font-semibold">
+                        Starting camera...
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => startLiveCamera(cameraFacing === 'user' ? 'environment' : 'user')}
+                      className="absolute top-2.5 right-2.5 px-2.5 py-1.5 rounded-xl bg-slate-950/80 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1 border border-slate-700 cursor-pointer"
+                      title="Switch front/back camera"
+                    >
+                      <SwitchCamera className="w-3.5 h-3.5 text-teal-400" />
+                      <span>Flip</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={stopCamera}
+                      className="min-h-[42px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCaptureLivePhoto}
+                      disabled={isCameraStarting}
+                      className="min-h-[42px] rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Camera className="w-4 h-4" />
+                      <span>Capture Live Photo</span>
+                    </button>
+                  </div>
+                </div>
+              ) : liveSelfiePhoto ? (
+                <div className="flex items-center gap-3">
+                  <div className="relative w-24 h-24 rounded-2xl overflow-hidden border-2 border-emerald-500/60 bg-slate-900 shrink-0">
+                    <img
+                      src={liveSelfiePhoto}
+                      alt="Captured Live KYC Selfie"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div className="text-xs font-bold text-emerald-300 flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Live photo ready for Admin review</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startLiveCamera('user')}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer border border-slate-700"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Retake Live</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLiveSelfiePhoto('')}
+                        className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-600/30 text-rose-300 text-[11px] font-bold cursor-pointer border border-rose-500/30"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => startLiveCamera('user')}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4 shrink-0" />
+                    <span>Open Live Camera</span>
+                  </button>
+                  {cameraError && (
+                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 leading-snug">
+                      {cameraError}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {formError && (

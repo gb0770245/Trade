@@ -13,9 +13,48 @@ import {
   Phone,
   Trash2,
   AlertTriangle,
+  Camera,
+  Download,
 } from 'lucide-react';
 import { KycRecord } from '../types';
 import { formatISTDateTime } from '../services/dbService';
+
+const sanitizeFilenamePart = (val?: string): string =>
+  String(val || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40) || 'user';
+
+const downloadKycImage = async (dataUrl: string, baseName: string): Promise<boolean> => {
+  if (!dataUrl || typeof dataUrl !== 'string') return false;
+  const extMatch = dataUrl.match(/^data:image\/(png|webp|jpeg|jpg);base64,/i);
+  const rawExt = (extMatch?.[1] || 'jpg').toLowerCase();
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+  const filename = `${baseName}.${ext}`;
+
+  try {
+    const resp = await fetch(dataUrl);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  } catch {
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  }
+};
 
 interface AdminKycManagerProps {
   adminPin: string;
@@ -36,7 +75,7 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
   const [isLoading, setIsLoading] = useState(false);
   const [processingUserId, setProcessingUserId] = useState('');
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
-  const [zoomedImage, setZoomedImage] = useState<{ src: string; title: string } | null>(null);
+  const [zoomedImage, setZoomedImage] = useState<{ src: string; title: string; fileBase: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<KycRecord | null>(null);
 
   const pinHeader = adminPin || '8888';
@@ -297,66 +336,187 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
                     </div>
                   </div>
 
-                  {/* Front & Back Aadhaar Photos */}
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <div className="text-[11px] font-semibold text-slate-300 mb-1.5">Aadhaar Front</div>
-                      {rec.aadhaarFrontImage ? (
+                  {/* Live Selfie + Front & Back Aadhaar Photos */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+                        KYC Documents &amp; Live Photo
+                      </span>
+                      {(rec.liveSelfieImage || rec.aadhaarFrontImage || rec.aadhaarBackImage) && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setZoomedImage({
-                              src: rec.aadhaarFrontImage!,
-                              title: `${rec.fullName} — Aadhaar Front`,
-                            })
-                          }
-                          className="relative group w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-700 hover:border-teal-500 bg-slate-950 cursor-zoom-in block"
+                          onClick={async () => {
+                            const prefix = `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}`;
+                            const items: Array<{ src: string; name: string }> = [];
+                            if (rec.liveSelfieImage) items.push({ src: rec.liveSelfieImage, name: `${prefix}_Live_Selfie` });
+                            if (rec.aadhaarFrontImage) items.push({ src: rec.aadhaarFrontImage, name: `${prefix}_Aadhaar_Front` });
+                            if (rec.aadhaarBackImage) items.push({ src: rec.aadhaarBackImage, name: `${prefix}_Aadhaar_Back` });
+                            for (let i = 0; i < items.length; i++) {
+                              await downloadKycImage(items[i].src, items[i].name);
+                              if (i < items.length - 1) {
+                                await new Promise((r) => setTimeout(r, 250));
+                              }
+                            }
+                            showToast(`Downloaded ${items.length} KYC photo(s) for ${rec.fullName}.`, 'success');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white border border-teal-500/40 text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
                         >
-                          <img
-                            src={rec.aadhaarFrontImage}
-                            alt={`${rec.fullName} Aadhaar Front`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                          <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold flex items-center gap-1">
-                            <ZoomIn className="w-3 h-3" /> Zoom
-                          </span>
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download All</span>
                         </button>
-                      ) : (
-                        <div className="aspect-[16/10] rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-[11px] text-slate-500">
-                          No Front Photo
-                        </div>
                       )}
                     </div>
 
-                    <div>
-                      <div className="text-[11px] font-semibold text-slate-300 mb-1.5">Aadhaar Back</div>
-                      {rec.aadhaarBackImage ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setZoomedImage({
-                              src: rec.aadhaarBackImage!,
-                              title: `${rec.fullName} — Aadhaar Back`,
-                            })
-                          }
-                          className="relative group w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-700 hover:border-teal-500 bg-slate-950 cursor-zoom-in block"
-                        >
-                          <img
-                            src={rec.aadhaarBackImage}
-                            alt={`${rec.fullName} Aadhaar Back`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                          <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold flex items-center gap-1">
-                            <ZoomIn className="w-3 h-3" /> Zoom
-                          </span>
-                        </button>
-                      ) : (
-                        <div className="aspect-[16/10] rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-[11px] text-slate-500">
-                          No Back Photo
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <div className="text-[11px] font-semibold text-teal-300 flex items-center gap-1">
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>Live Selfie Photo</span>
+                          </div>
+                          {rec.liveSelfieImage && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const base = `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Live_Selfie`;
+                                await downloadKycImage(rec.liveSelfieImage!, base);
+                                showToast('Live Selfie photo downloaded!', 'success');
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-teal-600 text-teal-300 hover:text-white text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Download Live Selfie Photo"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Save</span>
+                            </button>
+                          )}
                         </div>
-                      )}
+                        {rec.liveSelfieImage ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomedImage({
+                                src: rec.liveSelfieImage!,
+                                title: `${rec.fullName} — Live KYC Selfie Photo`,
+                                fileBase: `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Live_Selfie`,
+                              })
+                            }
+                            className="relative group w-full aspect-[16/10] rounded-xl overflow-hidden border border-teal-500/60 hover:border-teal-400 bg-slate-950 cursor-zoom-in block"
+                          >
+                            <img
+                              src={rec.liveSelfieImage}
+                              alt={`${rec.fullName} Live KYC Selfie`}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black uppercase tracking-wider">
+                              Live
+                            </span>
+                            <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold flex items-center gap-1">
+                              <ZoomIn className="w-3 h-3" /> Zoom
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="aspect-[16/10] rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-[11px] text-slate-500">
+                            No Live Photo
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <div className="text-[11px] font-semibold text-slate-300">Aadhaar Front</div>
+                          {rec.aadhaarFrontImage && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const base = `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Aadhaar_Front`;
+                                await downloadKycImage(rec.aadhaarFrontImage!, base);
+                                showToast('Aadhaar Front document downloaded!', 'success');
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-teal-600 text-teal-300 hover:text-white text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Download Aadhaar Front"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Save</span>
+                            </button>
+                          )}
+                        </div>
+                        {rec.aadhaarFrontImage ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomedImage({
+                                src: rec.aadhaarFrontImage!,
+                                title: `${rec.fullName} — Aadhaar Front`,
+                                fileBase: `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Aadhaar_Front`,
+                              })
+                            }
+                            className="relative group w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-700 hover:border-teal-500 bg-slate-950 cursor-zoom-in block"
+                          >
+                            <img
+                              src={rec.aadhaarFrontImage}
+                              alt={`${rec.fullName} Aadhaar Front`}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold flex items-center gap-1">
+                              <ZoomIn className="w-3 h-3" /> Zoom
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="aspect-[16/10] rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-[11px] text-slate-500">
+                            No Front Photo
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <div className="text-[11px] font-semibold text-slate-300">Aadhaar Back</div>
+                          {rec.aadhaarBackImage && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const base = `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Aadhaar_Back`;
+                                await downloadKycImage(rec.aadhaarBackImage!, base);
+                                showToast('Aadhaar Back document downloaded!', 'success');
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-teal-600 text-teal-300 hover:text-white text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Download Aadhaar Back"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Save</span>
+                            </button>
+                          )}
+                        </div>
+                        {rec.aadhaarBackImage ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomedImage({
+                                src: rec.aadhaarBackImage!,
+                                title: `${rec.fullName} — Aadhaar Back`,
+                                fileBase: `KYC_${sanitizeFilenamePart(rec.fullName)}_${sanitizeFilenamePart(rec.userId)}_Aadhaar_Back`,
+                              })
+                            }
+                            className="relative group w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-700 hover:border-teal-500 bg-slate-950 cursor-zoom-in block"
+                          >
+                            <img
+                              src={rec.aadhaarBackImage}
+                              alt={`${rec.fullName} Aadhaar Back`}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold flex items-center gap-1">
+                              <ZoomIn className="w-3 h-3" /> Zoom
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="aspect-[16/10] rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center text-[11px] text-slate-500">
+                            No Back Photo
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -422,18 +582,31 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
           onClick={() => setZoomedImage(null)}
         >
           <div
-            className="w-full max-w-4xl flex items-center justify-between text-white mb-3"
+            className="w-full max-w-4xl flex items-center justify-between gap-3 text-white mb-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-sm font-bold truncate">{zoomedImage.title}</div>
-            <button
-              type="button"
-              onClick={() => setZoomedImage(null)}
-              className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center cursor-pointer"
-              aria-label="Close zoom"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  await downloadKycImage(zoomedImage.src, zoomedImage.fileBase);
+                  showToast('Image downloaded successfully!', 'success');
+                }}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomedImage(null)}
+                className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center cursor-pointer"
+                aria-label="Close zoom"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
           <img
             src={zoomedImage.src}
@@ -473,7 +646,7 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
             </div>
 
             <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300 space-y-1">
-              <div>• Both Aadhaar front &amp; back photos and KYC details will be permanently erased from the database.</div>
+              <div>• Live selfie photo, Aadhaar front &amp; back photos, and KYC details will be permanently erased from the database.</div>
               <div>• The user&apos;s KYC status will reset so they can submit new KYC documents again.</div>
             </div>
 

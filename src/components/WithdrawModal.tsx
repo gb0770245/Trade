@@ -14,7 +14,7 @@ const POPULAR_BANKS = [
 ];
 
 export const WithdrawModal: React.FC = () => {
-  const { user, userKyc, openModal, withdraw, closeModal, showToast, theme, platformSettings, transactions } = useApp();
+  const { user, userKyc, openModal, withdraw, saveBankDetails, closeModal, showToast, theme, platformSettings, transactions } = useApp();
   const kycStatus = userKyc?.status || user?.kycStatus || 'NOT_SUBMITTED';
   const isKycApproved = kycStatus === 'APPROVED';
   const [amount, setAmount] = useState<string>('5.00');
@@ -24,6 +24,7 @@ export const WithdrawModal: React.FC = () => {
   const [otpSentToPhone, setOtpSentToPhone] = useState<boolean>(false);
   const [otpError, setOtpError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSavingBankOnly, setIsSavingBankOnly] = useState(false);
   const isSubmittingRef = React.useRef(false);
 
   const isOtpRequired = platformSettings?.smsGatewayActive !== false;
@@ -102,6 +103,58 @@ export const WithdrawModal: React.FC = () => {
 
   const minWithdraw = platformSettings?.minWithdrawal || 2;
   const isWithdrawAllowed = platformSettings?.isWithdrawalEnabled !== false;
+
+  const handleSaveBankOnly = async () => {
+    if (!user) return;
+    const cleanHolder = accountHolder.trim();
+    const cleanAccount = accountNumber.trim().replace(/\s+/g, '');
+    const cleanConfirm = confirmAccountNumber.trim().replace(/\s+/g, '');
+    const cleanIfsc = ifscCode.trim().toUpperCase();
+    const cleanBank = bankName.trim();
+
+    if (cleanHolder.length < 2) {
+      showToast('Please enter Account Holder Full Name.', 'error');
+      return;
+    }
+    if (!/^\d{8,18}$/.test(cleanAccount)) {
+      showToast('Please enter a valid Bank Account Number (8 to 18 digits).', 'error');
+      return;
+    }
+    if (cleanAccount !== cleanConfirm) {
+      showToast('Account Number & Confirm Account Number do not match!', 'error');
+      return;
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+      showToast('Please enter a valid 11-character IFSC Code (e.g. SBIN0001234)', 'error');
+      return;
+    }
+    if (isOtpRequired && otp.trim().length !== 6) {
+      const msg = 'Please verify with 6-digit OTP first. Click "Send OTP" below and enter the code.';
+      setOtpError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    setOtpError(null);
+    setIsSavingBankOnly(true);
+    try {
+      const res = await saveBankDetails(
+        {
+          accountHolder: cleanHolder,
+          accountNumber: cleanAccount,
+          ifscCode: cleanIfsc,
+          bankName: cleanBank || 'Bank Account',
+          upiId: user.bankDetails?.upiId || '',
+        },
+        isOtpRequired ? otp.trim() : undefined
+      );
+      if (!res.success && res.message.toLowerCase().includes('otp')) {
+        setOtpError(res.message);
+      }
+    } finally {
+      setIsSavingBankOnly(false);
+    }
+  };
 
   const handleWithdrawSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -362,12 +415,19 @@ export const WithdrawModal: React.FC = () => {
 
           {/* Bank Destination Header */}
           <div className="p-3.5 rounded-2xl bg-slate-800/60 border border-slate-700/80 space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-700/60">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
               <span className="text-xs font-bold text-white flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 <span>Bank Account Details</span>
               </span>
-              <span className="text-[10px] text-teal-400 font-medium">IMPS / NEFT</span>
+              <button
+                type="button"
+                onClick={handleSaveBankOnly}
+                disabled={isSavingBankOnly || isSubmitting}
+                className="px-2.5 py-1 rounded-lg bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white border border-teal-500/40 text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isSavingBankOnly ? 'Saving...' : 'Save Bank Only'}
+              </button>
             </div>
 
             {/* Account Holder Name */}

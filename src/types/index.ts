@@ -526,8 +526,10 @@ export interface KycRecord {
   dob: string;
   aadhaarFrontImage?: string;
   aadhaarBackImage?: string;
+  liveSelfieImage?: string;
   hasFrontImage?: boolean;
   hasBackImage?: boolean;
+  hasLiveSelfie?: boolean;
   status: KycStatus;
   rejectionReason: string;
   submittedAt: number;

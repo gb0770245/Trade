@@ -3,8 +3,6 @@ import {
   X,
   Send,
   Headphones,
-  User as UserIcon,
-  CheckCheck,
   ExternalLink,
   Image as ImageIcon,
   Video,
@@ -15,7 +13,6 @@ import {
   FileText,
   RefreshCw,
   AlertCircle,
-  MessageSquare,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 
@@ -107,9 +104,6 @@ function formatDateTimeIST(ms: number): string {
 export const CustomerSupportChat: React.FC = () => {
   const {
     user,
-    supportMessages,
-    sendSupportMessage,
-    isSupportTyping,
     closeModal,
     openModal,
     showToast,
@@ -117,7 +111,7 @@ export const CustomerSupportChat: React.FC = () => {
     platformSettings,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<'new' | 'tickets' | 'chat'>('new');
+  const [activeTab, setActiveTab] = useState<'new' | 'tickets'>('new');
   const [category, setCategory] = useState(ISSUE_CATEGORIES[0]);
   const [subject, setSubject] = useState('');
   const [referenceNo, setReferenceNo] = useState('');
@@ -130,7 +124,6 @@ export const CustomerSupportChat: React.FC = () => {
   const [loadingTickets, setLoadingTickets] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
-  const [inputText, setInputText] = useState('');
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -138,13 +131,6 @@ export const CustomerSupportChat: React.FC = () => {
     (l) => l.isActive !== false && l.url && l.url.trim()
   );
   const directHelpUrl = normalizeRedirectUrl(platformSettings?.helpCenterUrl);
-
-  const quickQuestions = [
-    'How do I add money via PhonePe/UPI?',
-    'What is the minimum withdrawal amount?',
-    'How do I upgrade to VIP 1?',
-    'Explain the referral commission rates',
-  ];
 
   const loadMyTickets = useCallback(async () => {
     if (!user?.id && !user?.phone) {
@@ -298,13 +284,6 @@ export const CustomerSupportChat: React.FC = () => {
     }
   };
 
-  const handleSendChat = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputText.trim()) return;
-    sendSupportMessage(inputText);
-    setInputText('');
-  };
-
   const isDarkTheme = theme === 'obsidian-gold' || theme === 'cyber-hydrogen';
 
   const statusBadge = (status: UserSupportTicket['status']) => {
@@ -363,7 +342,7 @@ export const CustomerSupportChat: React.FC = () => {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="grid grid-cols-3 gap-1.5 py-2.5 border-b border-slate-100 dark:border-slate-800 shrink-0">
+        <div className="grid grid-cols-2 gap-1.5 py-2.5 border-b border-slate-100 dark:border-slate-800 shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('new')}
@@ -401,18 +380,6 @@ export const CustomerSupportChat: React.FC = () => {
                 {tickets.length}
               </span>
             )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('chat')}
-            className={`py-2 px-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
-              activeTab === 'chat'
-                ? 'bg-teal-700 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Quick Help</span>
           </button>
         </div>
 
@@ -801,98 +768,6 @@ export const CustomerSupportChat: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 3: QUICK HELP CHAT */}
-        {activeTab === 'chat' && (
-          <>
-            <div className="py-2 flex items-center gap-1.5 overflow-x-auto scrollbar-none shrink-0 border-b border-slate-100 dark:border-slate-800/80">
-              {quickQuestions.map((q, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => sendSupportMessage(q)}
-                  className="text-[10px] whitespace-nowrap px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/60 hover:text-teal-700 dark:hover:text-teal-300 border border-slate-200/60 dark:border-slate-700 transition-colors shrink-0 cursor-pointer"
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex-1 overflow-y-auto space-y-3 py-3 pr-1 text-xs">
-              {supportMessages.map((msg) => {
-                const isUser = msg.sender === 'user';
-                return (
-                  <div
-                    key={msg.id}
-                    className={`flex items-start gap-2 ${isUser ? 'flex-row-reverse' : 'flex-row'}`}
-                  >
-                    {isUser ? (
-                      <div className="w-7 h-7 rounded-full flex items-center justify-center text-xs shrink-0 bg-teal-700 text-white">
-                        <UserIcon className="w-3.5 h-3.5" />
-                      </div>
-                    ) : (
-                      <img
-                        src="/logo.png"
-                        alt="Nexa AI"
-                        className="w-7 h-7 rounded-full object-cover shrink-0 shadow-xs ring-1 ring-amber-400/50"
-                      />
-                    )}
-                    <div
-                      className={`max-w-[80%] rounded-2xl px-3.5 py-2.5 shadow-sm leading-relaxed ${
-                        isUser
-                          ? 'bg-teal-700 text-white rounded-tr-none'
-                          : 'bg-slate-100 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 rounded-tl-none border border-slate-200/60 dark:border-slate-700/60'
-                      }`}
-                    >
-                      <p>{msg.text}</p>
-                      <div
-                        className={`text-[9px] mt-1 flex items-center justify-end gap-1 ${
-                          isUser ? 'text-teal-200' : 'text-slate-400'
-                        }`}
-                      >
-                        <span>{msg.timestamp}</span>
-                        {isUser && <CheckCheck className="w-3 h-3" />}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {isSupportTyping && (
-                <div className="flex items-center gap-2">
-                  <img
-                    src="/logo.png"
-                    alt="Nexa AI"
-                    className="w-7 h-7 rounded-full object-cover shrink-0 shadow-xs ring-1 ring-amber-400/50"
-                  />
-                  <div className="bg-slate-100 dark:bg-slate-800 rounded-2xl px-3 py-2 text-slate-400 flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce" />
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce delay-100" />
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce delay-200" />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <form onSubmit={handleSendChat} className="pt-2 border-t border-slate-100 dark:border-slate-800 shrink-0">
-              <div className="flex items-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-1.5 pl-3 focus-within:border-teal-500">
-                <input
-                  type="text"
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  placeholder="Ask about deposits, VIP, or withdrawals..."
-                  className="w-full text-xs outline-none bg-transparent text-slate-900 dark:text-slate-100"
-                />
-                <button
-                  type="submit"
-                  disabled={!inputText.trim()}
-                  className="p-2.5 rounded-xl bg-teal-700 text-white hover:bg-teal-800 transition-colors disabled:opacity-40 shrink-0 cursor-pointer"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
-            </form>
-          </>
-        )}
       </div>
 
       {/* Fullscreen Photo Preview Lightbox */}

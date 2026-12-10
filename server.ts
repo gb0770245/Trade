@@ -243,7 +243,7 @@ export interface OtpServerLog {
   id: string;
   mobile: string;
   otp: string;
-  purpose: 'register' | 'forgot-password' | 'withdraw' | 'p2p' | 'test';
+  purpose: 'register' | 'forgot-password' | 'withdraw' | 'p2p' | 'bank' | 'test';
   message: string;
   status: 'pending' | 'verified' | 'wrong_otp' | 'expired';
   attempts: number;
@@ -756,7 +756,7 @@ function formatSmsMessageFromAdminTemplate(params: {
   otpSettings = loadServerOtpSettings();
 
   const isForgot = params.purpose === 'forgot-password';
-  const isWithdraw = params.purpose === 'withdraw';
+  const isWithdraw = params.purpose === 'withdraw' || params.purpose === 'bank';
   const isP2P = params.purpose === 'p2p';
   const serverSavedTemplate = isForgot
     ? otpSettings.forgotPasswordOtpTemplate
@@ -1001,7 +1001,11 @@ app.post('/api/send-otp', async (req, res) => {
     }
 
     const normalizedPurpose: OtpServerLog['purpose'] =
-      purpose === 'forgot-password' || purpose === 'withdraw' || purpose === 'p2p' || purpose === 'test'
+      purpose === 'forgot-password' ||
+      purpose === 'withdraw' ||
+      purpose === 'p2p' ||
+      purpose === 'bank' ||
+      purpose === 'test'
         ? purpose
         : 'register';
 
@@ -1745,8 +1749,14 @@ function mergeTwoUsers(existing: any, incoming: any): any {
     }
   }
 
-  // CRITICAL: If existing user had bankDetails, NEVER overwrite with null or empty bank details
-  if (existing.bankDetails && (!merged.bankDetails || (!merged.bankDetails.accountNumber && !merged.bankDetails.upiId))) {
+  // CRITICAL: If existing user had bankDetails, preserve unless explicitly deleted by a newer clear action
+  const incomingClearedBank =
+    Boolean(incoming.clearBankDetails) ||
+    (Boolean(incoming.bankDetailsClearedAt) &&
+      (!existing.updatedAt || Date.parse(String(incoming.bankDetailsClearedAt)) >= Date.parse(String(existing.updatedAt))));
+  if (incomingClearedBank && (!incoming.bankDetails || (!incoming.bankDetails.accountNumber && !incoming.bankDetails.upiId))) {
+    merged.bankDetails = undefined;
+  } else if (existing.bankDetails && (!merged.bankDetails || (!merged.bankDetails.accountNumber && !merged.bankDetails.upiId))) {
     merged.bankDetails = { ...existing.bankDetails };
   }
 
@@ -1757,6 +1767,19 @@ function mergeTwoUsers(existing: any, incoming: any): any {
     merged.password = String(existing.password).trim();
   } else {
     merged.password = 'password123';
+  }
+
+  // Preserve custom uploaded profile photo unless a strictly newer record explicitly replaces/resets it
+  const existingHasPhoto =
+    typeof existing.avatar === 'string' && /^data:image\/(jpeg|jpg|png|webp);base64,/.test(existing.avatar);
+  const incomingHasPhoto =
+    typeof incoming.avatar === 'string' && /^data:image\/(jpeg|jpg|png|webp);base64,/.test(incoming.avatar);
+  if (existingHasPhoto && !incomingHasPhoto) {
+    const existingTs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+    const incomingTs = incoming.updatedAt ? new Date(incoming.updatedAt).getTime() : 0;
+    if (!incomingTs || incomingTs <= existingTs) {
+      merged.avatar = existing.avatar;
+    }
   }
 
   // Never lose invitationCode, invitedBy, inviterName, inviterId
@@ -3866,10 +3889,11 @@ app.post('/api/referral/register-invite', async (req, res) => {
   }
 });
 
-// API Route: Save user bank details permanently into SQLite SQL
+// API Route: Save user bank details permanently into SQLite + PostgreSQL (OTP Verified)
 app.post('/api/user/bank-details', async (req, res) => {
   try {
-    const { userId, phone, bankDetails } = req.body;
+    await waitForBootCloudSync();
+    const { userId, phone, bankDetails, otp } = req.body || {};
     if (!userId && !phone) {
       return res.status(400).json({ success: false, error: 'userId or phone required' });
     }
@@ -3879,16 +3903,71 @@ app.post('/api/user/bank-details', async (req, res) => {
 
     const cleanId = String(userId || phone).trim();
     const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
-    const existing: any = getUserByIdOrPhoneFromSql(cleanId) || getUserByIdOrPhoneFromSql(cleanPhone) || { id: cleanId, phone: cleanPhone || cleanId };
+    const existing: any =
+      getUserByIdOrPhoneFromSql(cleanId) ||
+      (cleanPhone ? getUserByIdOrPhoneFromSql(cleanPhone) : null) ||
+      { id: cleanId, phone: cleanPhone || cleanId };
+
+    const nextHolder = String(bankDetails.accountHolder ?? existing.bankDetails?.accountHolder ?? '').trim().slice(0, 120);
+    const nextBankName = String(bankDetails.bankName ?? existing.bankDetails?.bankName ?? 'Bank IMPS').trim().slice(0, 120);
+    const nextAccountNumber = String(bankDetails.accountNumber ?? existing.bankDetails?.accountNumber ?? '').trim().replace(/\s+/g, '');
+    const nextIfscCode = String(bankDetails.ifscCode ?? existing.bankDetails?.ifscCode ?? '').trim().toUpperCase().slice(0, 11);
+    const nextUpiId =
+      bankDetails.upiId !== undefined
+        ? String(bankDetails.upiId || '').trim().slice(0, 100)
+        : String(existing.bankDetails?.upiId || '').trim().slice(0, 100);
+
+    if (nextAccountNumber && !/^\d{8,18}$/.test(nextAccountNumber)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid Bank Account Number (8 to 18 digits).',
+      });
+    }
+    if (nextIfscCode && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(nextIfscCode)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid 11-character IFSC Code (e.g. SBIN0001234).',
+      });
+    }
+
+    // Server-side OTP verification for adding/updating bank account details
+    const reqOtp = String(otp || '').trim();
+    otpSettings = loadServerOtpSettings();
+    const liveSettings = loadServerPlatformSettings();
+    const isBankOtpRequired =
+      otpSettings.smsGatewayActive !== false && liveSettings.smsGatewayActive !== false;
+    const registeredPhone = String(existing.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+
+    if (isBankOtpRequired) {
+      if (!registeredPhone || registeredPhone.length !== 10) {
+        return res.status(400).json({
+          success: false,
+          error: 'Valid registered 10-digit mobile number is required for OTP verification.',
+        });
+      }
+      if (!reqOtp || reqOtp.length !== 6) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter the 6-digit OTP sent to your registered mobile number.',
+        });
+      }
+      const otpCheck = checkAndVerifyOtp(registeredPhone, reqOtp);
+      if (!otpCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: otpCheck.error || 'Invalid or expired OTP. Bank account not saved.',
+        });
+      }
+    }
 
     const mergedUser = {
       ...existing,
       bankDetails: {
-        accountHolder: bankDetails.accountHolder?.trim() || existing.bankDetails?.accountHolder || '',
-        bankName: bankDetails.bankName?.trim() || existing.bankDetails?.bankName || 'Bank IMPS',
-        accountNumber: bankDetails.accountNumber?.trim() || existing.bankDetails?.accountNumber || '',
-        ifscCode: (bankDetails.ifscCode?.trim() || existing.bankDetails?.ifscCode || '').toUpperCase(),
-        upiId: bankDetails.upiId?.trim() || existing.bankDetails?.upiId || '',
+        accountHolder: nextHolder,
+        bankName: nextBankName || 'Bank IMPS',
+        accountNumber: nextAccountNumber,
+        ifscCode: nextIfscCode,
+        upiId: nextUpiId,
       },
     };
 
@@ -3898,22 +3977,287 @@ app.post('/api/user/bank-details', async (req, res) => {
     const updatedDisk = deduplicateAndMergeUsers(diskUsers, [saved]);
     saveUsersBackup(updatedDisk);
 
-    // Sync to Cloud SQL in background
-    upsertUser({
-      uid: saved.id,
-      phone: saved.phone,
-      bankDetails: saved.bankDetails,
-      updatedAt: saved.updatedAt,
-    }).catch(() => {});
+    // Sync permanently to PostgreSQL
+    if (isSqlConfigured) {
+      try {
+        await upsertUser({
+          uid: saved.id,
+          phone: saved.phone,
+          bankDetails: saved.bankDetails,
+          updatedAt: saved.updatedAt,
+        });
+      } catch (pgErr: any) {
+        console.warn('[PostgreSQL Bank Details] Sync warning:', pgErr?.message || pgErr);
+      }
+    }
 
     return res.json({
       success: true,
-      message: 'Bank details saved permanently in SQLite SQL database!',
+      message: 'Bank account details saved permanently!',
       bankDetails: saved.bankDetails,
       user: saved,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// API Route: Delete user saved bank details permanently from SQLite + Disk Backup + PostgreSQL (OTP Verified)
+app.post(['/api/user/bank-details/delete', '/api/user/delete-bank-details'], async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    const { userId, phone, otp } = req.body || {};
+    if (!userId && !phone) {
+      return res.status(400).json({ success: false, error: 'userId or phone required' });
+    }
+
+    const cleanId = String(userId || '').trim();
+    const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+    const existing: any =
+      (cleanId ? getUserByIdOrPhoneFromSql(cleanId) : null) ||
+      (cleanPhone ? getUserByIdOrPhoneFromSql(cleanPhone) : null);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+
+    const reqOtp = String(otp || '').trim();
+    otpSettings = loadServerOtpSettings();
+    const liveSettings = loadServerPlatformSettings();
+    const isBankOtpRequired =
+      otpSettings.smsGatewayActive !== false && liveSettings.smsGatewayActive !== false;
+    const registeredPhone = String(existing.phone || cleanPhone || '').replace(/\D/g, '').slice(-10);
+
+    if (isBankOtpRequired) {
+      if (!registeredPhone || registeredPhone.length !== 10) {
+        return res.status(400).json({
+          success: false,
+          error: 'Valid registered 10-digit mobile number is required for OTP verification.',
+        });
+      }
+      if (!reqOtp || reqOtp.length !== 6) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please enter the 6-digit OTP sent to your registered mobile number.',
+        });
+      }
+      const otpCheck = checkAndVerifyOtp(registeredPhone, reqOtp);
+      if (!otpCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: otpCheck.error || 'Invalid or expired OTP. Bank account not deleted.',
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const clearedUser = {
+      ...existing,
+      bankDetails: null,
+      clearBankDetails: true,
+      bankDetailsClearedAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const saved = upsertUserInSql(clearedUser);
+    if (isBankOtpRequired && registeredPhone) {
+      consumeOtpAfterAction(registeredPhone, reqOtp);
+    }
+    markUserRuntimeMutated(saved.id, saved.phone);
+
+    // Explicitly update disk backup so deleted bankDetails are NOT restored on merge
+    const diskUsers = getCachedUsersBackup();
+    const updatedDisk = diskUsers.map((u: any) => {
+      const uPhone = String(u.phone || '').replace(/\D/g, '').slice(-10);
+      if (u.id === saved.id || (saved.phone && uPhone === saved.phone)) {
+        const nextU = { ...u, ...saved, bankDetails: undefined, bankDetailsClearedAt: nowIso, updatedAt: nowIso };
+        delete nextU.clearBankDetails;
+        return nextU;
+      }
+      return u;
+    });
+    saveUsersBackup(updatedDisk);
+
+    if (isSqlConfigured) {
+      try {
+        await upsertUser({
+          uid: saved.id,
+          phone: saved.phone,
+          bankDetails: null,
+          updatedAt: saved.updatedAt,
+        });
+      } catch (pgErr: any) {
+        console.warn('[PostgreSQL Delete Bank Details] Sync warning:', pgErr?.message || pgErr);
+      }
+    }
+
+    const { password: _pwd, ...safeUser } = saved as any;
+    return res.json({
+      success: true,
+      message: 'Bank account deleted permanently.',
+      user: { ...safeUser, bankDetails: undefined },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete bank account.' });
+  }
+});
+
+// API Route: Update user profile photo/avatar permanently in SQLite + PostgreSQL
+app.post('/api/user/profile', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    const { userId, phone, avatar } = req.body || {};
+    if (!userId && !phone) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required' });
+    }
+
+    const cleanId = String(userId || '').trim();
+    const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+    const existing: any =
+      (cleanId ? getUserByIdOrPhoneFromSql(cleanId) : null) ||
+      (cleanPhone ? getUserByIdOrPhoneFromSql(cleanPhone) : null);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+
+    const rawAvatar = typeof avatar === 'string' ? avatar.trim() : '';
+    let nextAvatar = 'HD';
+    if (rawAvatar && rawAvatar !== 'HD') {
+      const validDataUri = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rawAvatar);
+      if (!validDataUri) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please upload a valid JPG, PNG, or WEBP profile image.',
+        });
+      }
+      if (rawAvatar.length > 350_000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Profile image is too large. Please choose a smaller photo.',
+        });
+      }
+      nextAvatar = rawAvatar;
+    }
+
+    const mergedUser = {
+      ...existing,
+      avatar: nextAvatar,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const saved = upsertUserInSql(mergedUser);
+    markUserRuntimeMutated(saved.id, saved.phone);
+    const diskUsers = getCachedUsersBackup();
+    const updatedDisk = deduplicateAndMergeUsers(diskUsers, [saved]);
+    saveUsersBackup(updatedDisk);
+
+    if (isSqlConfigured) {
+      try {
+        await upsertUser({
+          uid: saved.id,
+          phone: saved.phone,
+          avatar: saved.avatar,
+          updatedAt: saved.updatedAt,
+        });
+      } catch (pgErr: any) {
+        console.warn('[PostgreSQL Profile Avatar] Sync warning:', pgErr?.message || pgErr);
+      }
+    }
+
+    const { password: _pwd, ...safeUser } = saved;
+    return res.json({
+      success: true,
+      message: nextAvatar === 'HD' ? 'Profile photo reset to default.' : 'Profile photo updated successfully!',
+      avatar: saved.avatar,
+      user: safeUser,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update profile.' });
+  }
+});
+
+// API Route: Change login password with current password verification
+app.post('/api/user/change-password', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    const { userId, phone, currentPassword, newPassword } = req.body || {};
+    if (!userId && !phone) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required' });
+    }
+
+    const currPwd = typeof currentPassword === 'string' ? currentPassword.trim() : '';
+    const nextPwd = typeof newPassword === 'string' ? newPassword.trim() : '';
+
+    if (!currPwd) {
+      return res.status(400).json({ success: false, error: 'Current password is required.' });
+    }
+    if (nextPwd.length < 6 || nextPwd.length > 64) {
+      return res.status(400).json({
+        success: false,
+        error: 'New password must be between 6 and 64 characters.',
+      });
+    }
+
+    const cleanId = String(userId || '').trim();
+    const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+    const existing: any =
+      (cleanId ? getUserByIdOrPhoneFromSql(cleanId) : null) ||
+      (cleanPhone ? getUserByIdOrPhoneFromSql(cleanPhone) : null);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+
+    const storedPwd = String(existing.password || '').trim();
+    const currDigest = crypto.createHash('sha256').update(currPwd).digest();
+    const storedDigest = crypto.createHash('sha256').update(storedPwd).digest();
+    if (!storedPwd || !crypto.timingSafeEqual(currDigest, storedDigest)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Current password is incorrect.',
+      });
+    }
+
+    if (currPwd === nextPwd) {
+      return res.status(400).json({
+        success: false,
+        error: 'New password must be different from your current password.',
+      });
+    }
+
+    const mergedUser = {
+      ...existing,
+      password: nextPwd,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const saved = upsertUserInSql(mergedUser);
+    markUserRuntimeMutated(saved.id, saved.phone);
+    const diskUsers = getCachedUsersBackup();
+    const updatedDisk = deduplicateAndMergeUsers(diskUsers, [saved]);
+    saveUsersBackup(updatedDisk);
+
+    if (isSqlConfigured) {
+      try {
+        await upsertUser({
+          uid: saved.id,
+          phone: saved.phone,
+          password: nextPwd,
+          nickname: saved.nickname,
+          updatedAt: saved.updatedAt,
+        });
+      } catch (pgErr: any) {
+        console.warn('[PostgreSQL Change Password] Sync warning:', pgErr?.message || pgErr);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: 'Login password updated successfully!',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update password.' });
   }
 });
 
@@ -8523,6 +8867,27 @@ app.post(['/api/admin/user/:userId/update', '/api/users/:userId/update', '/api/u
     const updates = { ...(req.body || {}) };
     delete updates.isAuthoritativeServer;
     delete updates.isRuntimeMutated;
+    if (updates.avatar !== undefined) {
+      const rawAvatar = typeof updates.avatar === 'string' ? updates.avatar.trim() : '';
+      if (!rawAvatar || rawAvatar === 'HD') {
+        updates.avatar = 'HD';
+      } else {
+        const validDataUri = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rawAvatar);
+        if (!validDataUri) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid profile photo format. Please upload a JPG, PNG, or WEBP image.',
+          });
+        }
+        if (rawAvatar.length > 350_000) {
+          return res.status(400).json({
+            success: false,
+            error: 'Profile photo is too large. Please choose a smaller image.',
+          });
+        }
+        updates.avatar = rawAvatar;
+      }
+    }
     const nowIso = new Date().toISOString();
 
     const existingSql = getUserByIdOrPhoneFromSql(cleanId);
@@ -10431,6 +10796,7 @@ app.get('/api/kyc/status', async (req, res) => {
           dob: '',
           hasFrontImage: false,
           hasBackImage: false,
+          hasLiveSelfie: false,
           status: 'NOT_SUBMITTED',
           rejectionReason: '',
           submittedAt: 0,
@@ -10450,6 +10816,7 @@ app.get('/api/kyc/status', async (req, res) => {
         dob: rec.dob,
         hasFrontImage: Boolean(rec.aadhaarFrontImage),
         hasBackImage: Boolean(rec.aadhaarBackImage),
+        hasLiveSelfie: Boolean(rec.liveSelfieImage),
         status: rec.status,
         rejectionReason: rec.rejectionReason,
         submittedAt: rec.submittedAt,
@@ -10475,6 +10842,7 @@ app.post('/api/kyc/submit', async (req, res) => {
       dob,
       aadhaarFrontImage,
       aadhaarBackImage,
+      liveSelfieImage,
     } = req.body || {};
 
     const cleanUserId = String(userId || '').trim();
@@ -10495,6 +10863,22 @@ app.post('/api/kyc/submit', async (req, res) => {
     }
     if (!user) {
       return res.status(404).json({ success: false, error: 'User account not found.' });
+    }
+
+    const savedBank = user.bankDetails && typeof user.bankDetails === 'object' ? user.bankDetails : null;
+    const hasLinkedBank = Boolean(
+      savedBank &&
+        String(savedBank.accountHolder || '').trim().length >= 2 &&
+        /^\d{8,18}$/.test(String(savedBank.accountNumber || '').replace(/\s+/g, '')) &&
+        /^[A-Z]{4}0[A-Z0-9]{6}$/.test(String(savedBank.ifscCode || '').trim().toUpperCase()) &&
+        String(savedBank.bankName || '').trim().length >= 2
+    );
+    if (!hasLinkedBank) {
+      return res.status(400).json({
+        success: false,
+        code: 'BANK_REQUIRED',
+        error: 'Please add and save your Bank Account first before applying for Aadhaar KYC.',
+      });
     }
 
     const cleanName = String(fullName || '').trim();
@@ -10533,6 +10917,12 @@ app.post('/api/kyc/submit', async (req, res) => {
         error: 'Please upload a valid Aadhaar Back photo (JPG, PNG, or WEBP).',
       });
     }
+    if (!isValidKycImageDataUri(liveSelfieImage)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please capture your live selfie photo using the camera.',
+      });
+    }
 
     const result = submitKycInSql({
       userId: user.id,
@@ -10543,6 +10933,7 @@ app.post('/api/kyc/submit', async (req, res) => {
       dob: cleanDob,
       aadhaarFrontImage: String(aadhaarFrontImage).trim(),
       aadhaarBackImage: String(aadhaarBackImage).trim(),
+      liveSelfieImage: String(liveSelfieImage).trim(),
     });
 
     if (result.ok === false) {
@@ -10565,7 +10956,7 @@ app.post('/api/kyc/submit', async (req, res) => {
         deviceId: devMeta.deviceId,
         deviceFingerprint: devMeta.deviceFingerprint,
         userAgent: devMeta.userAgent,
-        meta: { aadhaarMasked: rec.aadhaarMasked },
+        meta: { aadhaarMasked: rec.aadhaarMasked, hasLiveSelfie: Boolean(rec.liveSelfieImage) },
       });
     } catch {}
 
@@ -10581,6 +10972,7 @@ app.post('/api/kyc/submit', async (req, res) => {
         dob: rec.dob,
         hasFrontImage: true,
         hasBackImage: true,
+        hasLiveSelfie: Boolean(rec.liveSelfieImage),
         status: rec.status,
         rejectionReason: rec.rejectionReason,
         submittedAt: rec.submittedAt,
@@ -12935,6 +13327,110 @@ const port = resolveServerPort();
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, port, uptime: process.uptime() });
+});
+
+// Direct iPhone / iOS App Download (.mobileconfig Web Clip Profile with embedded official PNG icon)
+app.get('/api/ios/download-app', (req, res) => {
+  try {
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'nexatrad.site')
+      .split(',')[0]
+      .trim();
+    const safeHost = rawHost.replace(/[^a-zA-Z0-9.\-:]/g, '') || 'nexatrad.site';
+    const appUrl = `${proto}://${safeHost}/`;
+
+    const escapeXml = (str: string) =>
+      String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    // Embed real PNG icon so iPhone Home Screen displays the crisp official Nexa AI icon
+    let iconBase64 = '';
+    const iconCandidates = [
+      path.resolve(process.cwd(), 'public', 'apple-touch-icon.png'),
+      path.resolve(process.cwd(), 'public', 'icons', 'icon-192.png'),
+      path.resolve(process.cwd(), 'public', 'logo.png'),
+    ];
+    for (const candidate of iconCandidates) {
+      if (fs.existsSync(candidate)) {
+        try {
+          iconBase64 = fs.readFileSync(candidate).toString('base64');
+          break;
+        } catch {}
+      }
+    }
+
+    const iconXmlBlock = iconBase64
+      ? `      <key>Icon</key>\n      <data>${iconBase64}</data>\n`
+      : '';
+
+    const mobileConfigXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>FullScreen</key>
+      <true/>
+${iconXmlBlock}      <key>IgnoreManifestScope</key>
+      <false/>
+      <key>IsRemovable</key>
+      <true/>
+      <key>Label</key>
+      <string>Nexa AI</string>
+      <key>PayloadDescription</key>
+      <string>Adds Nexa AI Official App to your iPhone Home Screen.</string>
+      <key>PayloadDisplayName</key>
+      <string>Nexa AI App</string>
+      <key>PayloadIdentifier</key>
+      <string>com.nexaai.webapp.webclip</string>
+      <key>PayloadType</key>
+      <string>com.apple.webClip.managed</string>
+      <key>PayloadUUID</key>
+      <string>7F42A9C1-5E81-4B73-9C4D-918A2E6F1001</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>Precomposed</key>
+      <true/>
+      <key>URL</key>
+      <string>${escapeXml(appUrl)}</string>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>Install the official Nexa AI app directly onto your iPhone Home Screen.</string>
+  <key>PayloadDisplayName</key>
+  <string>Nexa AI Official App</string>
+  <key>PayloadIdentifier</key>
+  <string>com.nexaai.webapp.profile</string>
+  <key>PayloadOrganization</key>
+  <string>Nexa AI</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>7F42A9C1-5E81-4B73-9C4D-918A2E6F1000</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>
+`;
+
+    res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="NexaAI-iPhone-App.mobileconfig"');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(mobileConfigXml);
+  } catch (err) {
+    console.error('[iOS Download] Failed generating mobileconfig:', err);
+    return res.status(500).json({ success: false, error: 'Could not generate iPhone app installer.' });
+  }
 });
 
 // Strict JSON 404 Guard for unmatched /api/* routes so SPA HTML (<!doctype html>) is NEVER returned for API calls

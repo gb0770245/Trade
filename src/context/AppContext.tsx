@@ -61,7 +61,10 @@ interface AppContextType {
   resetUserPassword: (phone: string, newPass: string) => Promise<boolean>;
   logout: () => void;
   updateNickname: (name: string) => void;
-  saveBankDetails: (details: NonNullable<User['bankDetails']>) => void;
+  updateUserAvatar: (avatar: string) => Promise<{ success: boolean; message: string }>;
+  changeUserPassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; message: string }>;
+  saveBankDetails: (details: NonNullable<User['bankDetails']>, otp?: string) => Promise<{ success: boolean; message: string }>;
+  deleteBankDetails: (otp?: string) => Promise<{ success: boolean; message: string }>;
 
   // Referral Lookup & Details
   lookupReferrer: (code: string) => Promise<ReferrerInfo | null>;
@@ -118,8 +121,8 @@ interface AppContextType {
   refreshUserKyc: () => Promise<KycRecord | null>;
 
   // Modals
-  activeModal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc' | null;
-  openModal: (modal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc') => void;
+  activeModal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc' | 'bank' | 'profile' | null;
+  openModal: (modal: 'recharge' | 'withdraw' | 'p2p' | 'spin' | 'support' | 'orders' | 'team' | 'vip' | 'balance' | 'rewards' | 'auth' | 'download' | 'policies' | 'shop' | 'kyc' | 'bank' | 'profile') => void;
   closeModal: () => void;
   rewardsModalTab: 'checkin' | 'giftcard';
   setRewardsModalTab: (tab: 'checkin' | 'giftcard') => void;
@@ -498,7 +501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [user?.id, user?.phone, refreshUserKyc]);
 
   useEffect(() => {
-    if (activeModal === 'kyc' || activeModal === 'withdraw' || activeModal === 'p2p') {
+    if (activeModal === 'kyc' || activeModal === 'withdraw' || activeModal === 'p2p' || activeModal === 'profile') {
       refreshUserKyc();
     }
   }, [activeModal, refreshUserKyc]);
@@ -2678,8 +2681,76 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast('Account name change is disabled. Your registered name is locked.', 'info');
   };
 
-  const saveBankDetails = async (details: NonNullable<User['bankDetails']>) => {
-    if (!user) return;
+  const updateUserAvatar = async (avatar: string): Promise<{ success: boolean; message: string }> => {
+    if (!user) return { success: false, message: 'Please log in first.' };
+    try {
+      const resp = await fetch('/api/user/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: user.id,
+          phone: user.phone,
+          avatar,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.success) {
+        const msg = data.error || 'Failed to update profile photo.';
+        showToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      const nextAvatar = typeof data.avatar === 'string' ? data.avatar : avatar || 'HD';
+      const updated: User = { ...user, avatar: nextAvatar, updatedAt: new Date().toISOString() };
+      setUser(updated);
+      setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? { ...u, avatar: nextAvatar } : u)));
+      await dbService.saveUser(updated, true).catch(() => {});
+      const successMsg = data.message || 'Profile photo updated!';
+      showToast(successMsg, 'success');
+      return { success: true, message: successMsg };
+    } catch {
+      const msg = 'Network error while updating profile photo.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+  };
+
+  const changeUserPassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ success: boolean; message: string }> => {
+    if (!user) return { success: false, message: 'Please log in first.' };
+    try {
+      const resp = await fetch('/api/user/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: user.id,
+          phone: user.phone,
+          currentPassword,
+          newPassword,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.success) {
+        const msg = data.error || 'Failed to update password.';
+        showToast(msg, 'error');
+        return { success: false, message: msg };
+      }
+      const successMsg = data.message || 'Login password updated successfully!';
+      showToast(successMsg, 'success');
+      return { success: true, message: successMsg };
+    } catch {
+      const msg = 'Network error while updating password.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+  };
+
+  const saveBankDetails = async (
+    details: NonNullable<User['bankDetails']>,
+    otp?: string
+  ): Promise<{ success: boolean; message: string }> => {
+    if (!user) return { success: false, message: 'Please log in first.' };
     const cleanDetails = {
       accountHolder: (details.accountHolder || user.nickname || '').trim(),
       bankName: (details.bankName || 'Bank IMPS').trim(),
@@ -2687,10 +2758,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ifscCode: (details.ifscCode || '').trim().toUpperCase(),
       upiId: (details.upiId || '').trim(),
     };
+
+    const res = await dbService.saveUserBankDetails(user.id, user.phone, cleanDetails, otp);
+    if (!res.success) {
+      const msg = res.error || 'Failed to save bank account details.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
     const updated = { ...user, bankDetails: cleanDetails };
     setUser(updated);
     setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-    await dbService.saveUserBankDetails(user.id, user.phone, cleanDetails);
     await dbService.saveUser(updated, true);
     trackSecurityEvent({
       userId: updated.id,
@@ -2698,7 +2776,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       nickname: updated.nickname,
       eventType: 'bank_save',
     });
-    showToast('Bank and UPI payout account saved permanently to SQL Database!', 'success');
+    const successMsg = 'Bank account details verified and saved permanently!';
+    showToast(successMsg, 'success');
+    return { success: true, message: successMsg };
+  };
+
+  const deleteBankDetails = async (otp?: string): Promise<{ success: boolean; message: string }> => {
+    if (!user) return { success: false, message: 'Please log in first.' };
+    const res = await dbService.deleteUserBankDetails(user.id, user.phone, otp);
+    if (!res.success) {
+      const msg = res.error || 'Failed to delete bank account.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    const updated: User = { ...user, bankDetails: undefined, updatedAt: new Date().toISOString() };
+    lastUserActionTimestampRef.current = Date.now() + 15000;
+    userRef.current = updated;
+    setUser(updated);
+    setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? { ...u, bankDetails: undefined } : u)));
+    const successMsg = 'Bank account deleted successfully!';
+    showToast(successMsg, 'success');
+    return { success: true, message: successMsg };
   };
 
   // Recharge / Deposit
@@ -5627,7 +5726,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         resetUserPassword,
         logout,
         updateNickname,
+        updateUserAvatar,
+        changeUserPassword,
         saveBankDetails,
+        deleteBankDetails,
         lookupReferrer,
         activeReferrer,
         recharge,
