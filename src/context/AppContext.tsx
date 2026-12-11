@@ -2766,7 +2766,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: msg };
     }
 
-    const updated = { ...user, bankDetails: cleanDetails };
+    const savedAtIso = res.user?.bankDetailsUpdatedAt || new Date().toISOString();
+    const updated: User = {
+      ...user,
+      bankDetails: cleanDetails,
+      updatedAt: savedAtIso,
+      ...( { bankDetailsUpdatedAt: savedAtIso, bankDetailsClearedAt: undefined } as any ),
+    };
+    lastUserActionTimestampRef.current = Date.now() + 15000;
+    userRef.current = updated;
     setUser(updated);
     setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
     await dbService.saveUser(updated, true);
@@ -2790,12 +2798,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: msg };
     }
 
-    const updated: User = { ...user, bankDetails: undefined, updatedAt: new Date().toISOString() };
+    const clearedAtIso = res.user?.bankDetailsClearedAt || new Date().toISOString();
+    const updated: User = {
+      ...user,
+      bankDetails: undefined,
+      updatedAt: clearedAtIso,
+      ...( { bankDetailsClearedAt: clearedAtIso, bankDetailsUpdatedAt: undefined } as any ),
+    };
     lastUserActionTimestampRef.current = Date.now() + 15000;
     userRef.current = updated;
     setUser(updated);
-    setAdminUsers((prev) => prev.map((u) => (u.id === updated.id ? { ...u, bankDetails: undefined } : u)));
-    const successMsg = 'Bank account deleted successfully!';
+    setAdminUsers((prev) =>
+      prev.map((u) =>
+        u.id === updated.id
+          ? {
+              ...u,
+              bankDetails: undefined,
+              updatedAt: clearedAtIso,
+              ...( { bankDetailsClearedAt: clearedAtIso, bankDetailsUpdatedAt: undefined } as any ),
+            }
+          : u
+      )
+    );
+    const successMsg = 'Bank account deleted permanently!';
     showToast(successMsg, 'success');
     return { success: true, message: successMsg };
   };

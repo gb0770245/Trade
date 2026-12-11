@@ -81,6 +81,8 @@ export interface SqlUserRecord {
   explicitZeroWallets?: string[];
   redeemedCodes?: string[];
   balanceUpdatedAt?: string;
+  bankDetailsClearedAt?: string;
+  bankDetailsUpdatedAt?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -197,6 +199,8 @@ export function mapSqlRowToUser(r: any): SqlUserRecord {
       ? parsedRaw.redeemedCodes.map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean)
       : [],
     balanceUpdatedAt,
+    ...(parsedRaw?.bankDetailsClearedAt ? { bankDetailsClearedAt: String(parsedRaw.bankDetailsClearedAt) } : {}),
+    ...(parsedRaw?.bankDetailsUpdatedAt ? { bankDetailsUpdatedAt: String(parsedRaw.bankDetailsUpdatedAt) } : {}),
     createdAt: r.created_at || new Date().toISOString(),
     updatedAt: r.updated_at || new Date().toISOString(),
   };
@@ -392,20 +396,64 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     totalCommissionEarned > 0;
   const finalIsExplicitZeroReset = Boolean(user.isExplicitZeroReset) && !anyPositiveFinal;
 
-  // Resolve Bank Details: preserve existing valid bank details unless explicitly cleared by user
+  // Resolve Bank Details: preserve existing valid bank details unless explicitly cleared by user,
+  // and prevent stale cached copies from resurrecting a deleted bank account.
+  const nowIso = new Date().toISOString();
   const existingBank = existingRow ? parseBankDetails(existingRow) : null;
   const incomingBank = user.bankDetails && typeof user.bankDetails === 'object' ? user.bankDetails : null;
-  const explicitClearBank = Boolean(user.clearBankDetails) && !incomingBank;
+  const hasIncomingBank = Boolean(
+    incomingBank &&
+      (String(incomingBank.accountNumber || '').trim() || String(incomingBank.upiId || '').trim())
+  );
+  const existingClearedTs = parseTsSafe(existingRaw?.bankDetailsClearedAt);
+  const existingBankUpdatedTs = parseTsSafe(existingRaw?.bankDetailsUpdatedAt);
+  const incomingClearedTs = parseTsSafe(user.bankDetailsClearedAt);
+  const incomingBankUpdatedTs = parseTsSafe(user.bankDetailsUpdatedAt);
+  const incomingRecordTs = parseTsSafe(user.updatedAt);
 
-  let finalBank = explicitClearBank ? null : existingBank;
-  if (incomingBank) {
-    finalBank = {
-      accountHolder: incomingBank.accountHolder?.trim() || existingBank?.accountHolder || '',
-      bankName: incomingBank.bankName?.trim() || existingBank?.bankName || 'Bank IMPS',
-      accountNumber: incomingBank.accountNumber?.trim() || existingBank?.accountNumber || '',
-      ifscCode: (incomingBank.ifscCode?.trim() || existingBank?.ifscCode || '').toUpperCase(),
-      upiId: incomingBank.upiId?.trim() || existingBank?.upiId || '',
-    };
+  const explicitClearBank =
+    !hasIncomingBank &&
+    (Boolean(user.clearBankDetails) ||
+      (incomingClearedTs > 0 && incomingClearedTs >= existingBankUpdatedTs));
+
+  let finalBank: any = explicitClearBank ? null : existingBank;
+  let finalBankClearedAt: string | undefined = explicitClearBank
+    ? String(user.bankDetailsClearedAt || nowIso)
+    : existingRaw?.bankDetailsClearedAt || undefined;
+  let finalBankUpdatedAt: string | undefined = explicitClearBank
+    ? undefined
+    : existingRaw?.bankDetailsUpdatedAt || undefined;
+
+  if (hasIncomingBank && incomingBank) {
+    const isStaleResurrection =
+      existingClearedTs > 0 &&
+      !incomingBankUpdatedTs &&
+      incomingRecordTs > 0 &&
+      incomingRecordTs <= existingClearedTs;
+    const isOlderThanClear =
+      existingClearedTs > 0 &&
+      incomingBankUpdatedTs > 0 &&
+      incomingBankUpdatedTs <= existingClearedTs;
+
+    if (isStaleResurrection || isOlderThanClear) {
+      finalBank = null;
+      finalBankClearedAt = existingRaw?.bankDetailsClearedAt;
+      finalBankUpdatedAt = undefined;
+    } else {
+      finalBank = {
+        accountHolder: incomingBank.accountHolder?.trim() || existingBank?.accountHolder || '',
+        bankName: incomingBank.bankName?.trim() || existingBank?.bankName || 'Bank IMPS',
+        accountNumber: incomingBank.accountNumber?.trim() || existingBank?.accountNumber || '',
+        ifscCode: (incomingBank.ifscCode?.trim() || existingBank?.ifscCode || '').toUpperCase(),
+        upiId: incomingBank.upiId?.trim() || existingBank?.upiId || '',
+      };
+      finalBankUpdatedAt = String(user.bankDetailsUpdatedAt || nowIso);
+      finalBankClearedAt = undefined;
+    }
+  } else if (existingClearedTs > 0 && !existingBank) {
+    finalBank = null;
+    finalBankClearedAt = existingRaw?.bankDetailsClearedAt;
+    finalBankUpdatedAt = undefined;
   }
 
   const bankHolder = finalBank?.accountHolder || null;
@@ -414,8 +462,6 @@ export function upsertUserInSql(user: any): SqlUserRecord {
   const bankName = finalBank?.bankName || null;
   const bankUpi = finalBank?.upiId || null;
   const bankDetailsJson = finalBank ? JSON.stringify(finalBank) : null;
-
-  const nowIso = new Date().toISOString();
   const parseJoinTs = (val?: string | null): number => {
     if (!val) return 0;
     const ms = Date.parse(String(val));
@@ -452,7 +498,7 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     ].map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean))
   );
 
-  const rawJson = JSON.stringify({
+  const nextRawObj: any = {
     ...existingRaw,
     ...user,
     id: cleanId,
@@ -474,7 +520,19 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     redeemedCodes: mergedRedeemedCodes,
     ...(balanceUpdatedAt ? { balanceUpdatedAt } : {}),
     updatedAt,
-  });
+  };
+  delete nextRawObj.clearBankDetails;
+  if (finalBankClearedAt) {
+    nextRawObj.bankDetailsClearedAt = finalBankClearedAt;
+  } else {
+    delete nextRawObj.bankDetailsClearedAt;
+  }
+  if (finalBankUpdatedAt) {
+    nextRawObj.bankDetailsUpdatedAt = finalBankUpdatedAt;
+  } else {
+    delete nextRawObj.bankDetailsUpdatedAt;
+  }
+  const rawJson = JSON.stringify(nextRawObj);
 
   const stmt = db.prepare(`
     INSERT INTO platform_users (
@@ -517,12 +575,12 @@ export function upsertUserInSql(user: any): SqlUserRecord {
       role = excluded.role,
       total_referrals = excluded.total_referrals,
       total_commission_earned = excluded.total_commission_earned,
-      bank_account_holder = COALESCE(excluded.bank_account_holder, platform_users.bank_account_holder),
-      bank_account_number = COALESCE(excluded.bank_account_number, platform_users.bank_account_number),
-      bank_ifsc_code = COALESCE(excluded.bank_ifsc_code, platform_users.bank_ifsc_code),
-      bank_name = COALESCE(excluded.bank_name, platform_users.bank_name),
-      bank_upi_id = COALESCE(excluded.bank_upi_id, platform_users.bank_upi_id),
-      bank_details_json = COALESCE(excluded.bank_details_json, platform_users.bank_details_json),
+      bank_account_holder = excluded.bank_account_holder,
+      bank_account_number = excluded.bank_account_number,
+      bank_ifsc_code = excluded.bank_ifsc_code,
+      bank_name = excluded.bank_name,
+      bank_upi_id = excluded.bank_upi_id,
+      bank_details_json = excluded.bank_details_json,
       raw_json = excluded.raw_json,
       is_deleted = 0,
       balance_updated_at = COALESCE(excluded.balance_updated_at, platform_users.balance_updated_at),
@@ -567,9 +625,55 @@ export function upsertUserInSql(user: any): SqlUserRecord {
     isExplicitZeroReset: finalIsExplicitZeroReset,
     explicitZeroWallets: finalExplicitZeroWallets,
     balanceUpdatedAt: balanceUpdatedAt || undefined,
+    ...(finalBankClearedAt ? { bankDetailsClearedAt: finalBankClearedAt } : {}),
+    ...(finalBankUpdatedAt ? { bankDetailsUpdatedAt: finalBankUpdatedAt } : {}),
     createdAt,
     updatedAt,
   };
+}
+
+export function clearUserBankDetailsInSql(
+  userId: string,
+  phone: string,
+  clearedAtIso: string
+): void {
+  const db = getSqliteDb();
+  initSqliteUsersTable();
+  const cleanId = String(userId || '').trim();
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+  const rows = db
+    .prepare(
+      `SELECT id, raw_json FROM platform_users WHERE id = ? OR (phone = ? AND ? != '')`
+    )
+    .all(cleanId, cleanPhone, cleanPhone) as Array<{ id: string; raw_json?: string }>;
+
+  const updateStmt = db.prepare(`
+    UPDATE platform_users
+    SET bank_account_holder = NULL,
+        bank_account_number = NULL,
+        bank_ifsc_code = NULL,
+        bank_name = NULL,
+        bank_upi_id = NULL,
+        bank_details_json = NULL,
+        raw_json = ?,
+        updated_at = ?
+    WHERE id = ?
+  `);
+
+  for (const row of rows) {
+    let raw: any = {};
+    if (row.raw_json) {
+      try {
+        raw = JSON.parse(row.raw_json) || {};
+      } catch {}
+    }
+    raw.bankDetails = null;
+    raw.bankDetailsClearedAt = clearedAtIso;
+    delete raw.bankDetailsUpdatedAt;
+    delete raw.clearBankDetails;
+    raw.updatedAt = clearedAtIso;
+    updateStmt.run(JSON.stringify(raw), clearedAtIso, row.id);
+  }
 }
 
 export function getUserByIdOrPhoneFromSql(identifier: string): SqlUserRecord | null {

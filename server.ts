@@ -77,6 +77,7 @@ import {
   initSqliteUsersTable,
   mapSqlRowToUser,
   upsertUserInSql,
+  clearUserBankDetailsInSql,
   getUserByIdOrPhoneFromSql,
   getAllUsersFromSql,
   softDeleteUserInSql,
@@ -1635,6 +1636,8 @@ function formatPostgresUserRow(u: any): any {
     totalReferrals: u.totalReferrals ?? 0,
     totalCommissionEarned,
     bankDetails: u.bankDetails,
+    ...(u.bankDetailsClearedAt ? { bankDetailsClearedAt: u.bankDetailsClearedAt } : {}),
+    ...(u.bankDetailsUpdatedAt ? { bankDetailsUpdatedAt: u.bankDetailsUpdatedAt } : {}),
     isExplicitZeroReset,
     explicitZeroWallets,
     ...(balanceUpdatedAt ? { balanceUpdatedAt } : {}),
@@ -1749,15 +1752,48 @@ function mergeTwoUsers(existing: any, incoming: any): any {
     }
   }
 
-  // CRITICAL: If existing user had bankDetails, preserve unless explicitly deleted by a newer clear action
-  const incomingClearedBank =
-    Boolean(incoming.clearBankDetails) ||
-    (Boolean(incoming.bankDetailsClearedAt) &&
-      (!existing.updatedAt || Date.parse(String(incoming.bankDetailsClearedAt)) >= Date.parse(String(existing.updatedAt))));
-  if (incomingClearedBank && (!incoming.bankDetails || (!incoming.bankDetails.accountNumber && !incoming.bankDetails.upiId))) {
+  // CRITICAL: Preserve bank details unless explicitly deleted, AND never let an older record resurrect a deleted bank account
+  const existingHasBank = Boolean(existing.bankDetails && (existing.bankDetails.accountNumber || existing.bankDetails.upiId));
+  const incomingHasBank = Boolean(incoming.bankDetails && (incoming.bankDetails.accountNumber || incoming.bankDetails.upiId));
+  const existingClearedTs = existing.bankDetailsClearedAt ? Date.parse(String(existing.bankDetailsClearedAt)) || 0 : 0;
+  const incomingClearedTs = incoming.bankDetailsClearedAt ? Date.parse(String(incoming.bankDetailsClearedAt)) || 0 : 0;
+  const existingBankUpdatedTs = existing.bankDetailsUpdatedAt
+    ? Date.parse(String(existing.bankDetailsUpdatedAt)) || 0
+    : existingHasBank && existing.updatedAt
+    ? Date.parse(String(existing.updatedAt)) || 0
+    : 0;
+  const incomingBankUpdatedTs = incoming.bankDetailsUpdatedAt
+    ? Date.parse(String(incoming.bankDetailsUpdatedAt)) || 0
+    : incomingHasBank && incoming.updatedAt
+    ? Date.parse(String(incoming.updatedAt)) || 0
+    : 0;
+
+  const incomingExplicitlyCleared =
+    !incomingHasBank &&
+    (Boolean(incoming.clearBankDetails) ||
+      (incomingClearedTs > 0 && incomingClearedTs >= existingBankUpdatedTs));
+  const existingClearWins =
+    existingClearedTs > 0 &&
+    !existingHasBank &&
+    (!incomingHasBank ||
+      (incomingBankUpdatedTs > 0 && incomingBankUpdatedTs <= existingClearedTs) ||
+      (!incoming.bankDetailsUpdatedAt && !incoming.isAuthoritativeServer));
+
+  if (incomingExplicitlyCleared) {
     merged.bankDetails = undefined;
-  } else if (existing.bankDetails && (!merged.bankDetails || (!merged.bankDetails.accountNumber && !merged.bankDetails.upiId))) {
+    merged.bankDetailsClearedAt = incoming.bankDetailsClearedAt || existing.bankDetailsClearedAt || new Date().toISOString();
+    delete merged.bankDetailsUpdatedAt;
+  } else if (existingClearWins) {
+    merged.bankDetails = undefined;
+    merged.bankDetailsClearedAt = existing.bankDetailsClearedAt;
+    delete merged.bankDetailsUpdatedAt;
+  } else if (incomingHasBank) {
+    merged.bankDetails = { ...incoming.bankDetails };
+    if (incoming.bankDetailsUpdatedAt) merged.bankDetailsUpdatedAt = incoming.bankDetailsUpdatedAt;
+    delete merged.bankDetailsClearedAt;
+  } else if (existingHasBank) {
     merged.bankDetails = { ...existing.bankDetails };
+    if (existing.bankDetailsUpdatedAt) merged.bankDetailsUpdatedAt = existing.bankDetailsUpdatedAt;
   }
 
   // Never lose password once set
@@ -3960,6 +3996,7 @@ app.post('/api/user/bank-details', async (req, res) => {
       }
     }
 
+    const nowIso = new Date().toISOString();
     const mergedUser = {
       ...existing,
       bankDetails: {
@@ -3969,9 +4006,16 @@ app.post('/api/user/bank-details', async (req, res) => {
         ifscCode: nextIfscCode,
         upiId: nextUpiId,
       },
+      clearBankDetails: false,
+      bankDetailsClearedAt: undefined,
+      bankDetailsUpdatedAt: nowIso,
+      updatedAt: nowIso,
     };
 
     const saved = upsertUserInSql(mergedUser);
+    if (isBankOtpRequired && registeredPhone) {
+      consumeOtpAfterAction(registeredPhone, reqOtp);
+    }
     markUserRuntimeMutated(saved.id, saved.phone);
     const diskUsers = getCachedUsersBackup();
     const updatedDisk = deduplicateAndMergeUsers(diskUsers, [saved]);
@@ -4060,6 +4104,7 @@ app.post(['/api/user/bank-details/delete', '/api/user/delete-bank-details'], asy
     };
 
     const saved = upsertUserInSql(clearedUser);
+    clearUserBankDetailsInSql(saved.id, saved.phone, nowIso);
     if (isBankOtpRequired && registeredPhone) {
       consumeOtpAfterAction(registeredPhone, reqOtp);
     }
@@ -4072,6 +4117,7 @@ app.post(['/api/user/bank-details/delete', '/api/user/delete-bank-details'], asy
       if (u.id === saved.id || (saved.phone && uPhone === saved.phone)) {
         const nextU = { ...u, ...saved, bankDetails: undefined, bankDetailsClearedAt: nowIso, updatedAt: nowIso };
         delete nextU.clearBankDetails;
+        delete nextU.bankDetailsUpdatedAt;
         return nextU;
       }
       return u;
@@ -4095,7 +4141,7 @@ app.post(['/api/user/bank-details/delete', '/api/user/delete-bank-details'], asy
     return res.json({
       success: true,
       message: 'Bank account deleted permanently.',
-      user: { ...safeUser, bankDetails: undefined },
+      user: { ...safeUser, bankDetails: undefined, bankDetailsClearedAt: nowIso },
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete bank account.' });

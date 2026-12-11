@@ -470,9 +470,52 @@ export const mergeUserSafe = (existing: Partial<User> | undefined | null, incomi
     }
   }
 
-  // CRITICAL: Preserve existing bank details if incoming is missing or has blank account
-  if (existing?.bankDetails && (!base.bankDetails || (!base.bankDetails.accountNumber && !base.bankDetails.upiId))) {
-    base.bankDetails = { ...existing.bankDetails };
+  // CRITICAL: Preserve existing bank details unless explicitly deleted or cleared by authoritative server,
+  // and block older cached records from resurrecting a deleted bank account.
+  const existingHasBank = Boolean(existing?.bankDetails && (existing.bankDetails.accountNumber || existing.bankDetails.upiId));
+  const incomingHasBank = Boolean((incoming as any)?.bankDetails && ((incoming as any).bankDetails.accountNumber || (incoming as any).bankDetails.upiId));
+  const existingClearedTs = (existing as any)?.bankDetailsClearedAt ? Date.parse(String((existing as any).bankDetailsClearedAt)) || 0 : 0;
+  const incomingClearedTs = (incoming as any)?.bankDetailsClearedAt ? Date.parse(String((incoming as any).bankDetailsClearedAt)) || 0 : 0;
+  const existingBankUpdatedTs = (existing as any)?.bankDetailsUpdatedAt
+    ? Date.parse(String((existing as any).bankDetailsUpdatedAt)) || 0
+    : existingHasBank && existing?.updatedAt
+    ? Date.parse(String(existing.updatedAt)) || 0
+    : 0;
+  const incomingBankUpdatedTs = (incoming as any)?.bankDetailsUpdatedAt
+    ? Date.parse(String((incoming as any).bankDetailsUpdatedAt)) || 0
+    : incomingHasBank && incoming?.updatedAt
+    ? Date.parse(String(incoming.updatedAt)) || 0
+    : 0;
+
+  const incomingClearedBank =
+    !incomingHasBank &&
+    (Boolean((incoming as any)?.clearBankDetails) ||
+      isAuthIncoming ||
+      (incomingClearedTs > 0 && incomingClearedTs >= existingBankUpdatedTs));
+  const existingClearWins =
+    existingClearedTs > 0 &&
+    !existingHasBank &&
+    (!incomingHasBank ||
+      (incomingBankUpdatedTs > 0 && incomingBankUpdatedTs <= existingClearedTs) ||
+      (!(incoming as any)?.bankDetailsUpdatedAt && !isAuthIncoming));
+
+  if (incomingClearedBank) {
+    base.bankDetails = undefined;
+    if ((incoming as any)?.bankDetailsClearedAt) {
+      (base as any).bankDetailsClearedAt = (incoming as any).bankDetailsClearedAt;
+    }
+    delete (base as any).bankDetailsUpdatedAt;
+  } else if (existingClearWins) {
+    base.bankDetails = undefined;
+    (base as any).bankDetailsClearedAt = (existing as any).bankDetailsClearedAt;
+    delete (base as any).bankDetailsUpdatedAt;
+  } else if (incomingHasBank) {
+    delete (base as any).bankDetailsClearedAt;
+    if ((incoming as any)?.bankDetailsUpdatedAt) {
+      (base as any).bankDetailsUpdatedAt = (incoming as any).bankDetailsUpdatedAt;
+    }
+  } else if (existingHasBank && (!base.bankDetails || (!base.bankDetails.accountNumber && !base.bankDetails.upiId))) {
+    base.bankDetails = { ...existing!.bankDetails! };
   }
 
   // Never lose invitationCode, invitedBy, inviterName, inviterId
@@ -869,12 +912,35 @@ export const dbService = {
           };
         }
 
+        // Immediately clear bankDetails from localStorage user backup cache so refresh never resurrects it
+        try {
+          const clearedAtIso = data?.user?.bankDetailsClearedAt || new Date().toISOString();
+          const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+          const rawBackup = localStorage.getItem('nexa_users_backup_v2');
+          if (rawBackup) {
+            const parsed = JSON.parse(rawBackup);
+            if (Array.isArray(parsed)) {
+              const updatedBackup = parsed.map((u: any) => {
+                const uPhone = String(u?.phone || '').replace(/\D/g, '').slice(-10);
+                if (u?.id === userId || (cleanPhone && uPhone === cleanPhone)) {
+                  const nextU = { ...u, bankDetails: undefined, bankDetailsClearedAt: clearedAtIso, updatedAt: clearedAtIso };
+                  delete nextU.bankDetailsUpdatedAt;
+                  return nextU;
+                }
+                return u;
+              });
+              localStorage.setItem('nexa_users_backup_v2', JSON.stringify(updatedBackup));
+            }
+          }
+        } catch {}
+
         if (!isProductionHost()) {
           try {
             await setDoc(
               doc(db, 'users', userId),
               {
                 bankDetails: null,
+                bankDetailsClearedAt: data?.user?.bankDetailsClearedAt || new Date().toISOString(),
                 updatedAt: new Date().toISOString(),
               },
               { merge: true }

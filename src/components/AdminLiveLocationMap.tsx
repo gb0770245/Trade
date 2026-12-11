@@ -1,5 +1,14 @@
 import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  APIProvider,
+  Map as GoogleMap,
+  AdvancedMarker,
+  Pin,
+  useMap,
+  useApiLoadingStatus,
+  APILoadingStatus,
+} from '@vis.gl/react-google-maps';
+import {
   MapPin,
   Navigation,
   ExternalLink,
@@ -44,90 +53,8 @@ interface AdminLiveLocationMapProps {
 
 const DEFAULT_CENTER = { lat: 22.5937, lng: 78.9629 };
 const GOOGLE_MAPS_API_KEY = String(import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
-
-let googleMapsScriptPromise: Promise<any> | null = null;
-
-function loadGoogleMapsApi(apiKey: string): Promise<any> {
-  if (typeof window === 'undefined') {
-    return Promise.reject(new Error('Window is not available.'));
-  }
-
-  const win = window as any;
-  if (win.google?.maps?.Map) {
-    return Promise.resolve(win.google.maps);
-  }
-
-  if (googleMapsScriptPromise) {
-    return googleMapsScriptPromise;
-  }
-
-  googleMapsScriptPromise = new Promise((resolve, reject) => {
-    const callbackName = '__nexaGoogleMapsInitCallback';
-    let settled = false;
-
-    const cleanup = () => {
-      try {
-        delete win[callbackName];
-      } catch {
-        win[callbackName] = undefined;
-      }
-    };
-
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      googleMapsScriptPromise = null;
-      reject(err);
-    };
-
-    const succeed = () => {
-      if (settled) return;
-      if (win.google?.maps?.Map) {
-        settled = true;
-        cleanup();
-        resolve(win.google.maps);
-      } else {
-        fail(new Error('Google Maps loaded without Map constructor.'));
-      }
-    };
-
-    const timeoutId = window.setTimeout(() => {
-      fail(new Error('Google Maps timed out while loading. Please verify network access and API key.'));
-    }, 15000);
-
-    win[callbackName] = () => {
-      window.clearTimeout(timeoutId);
-      succeed();
-    };
-
-    const existingScript = document.querySelector('script[data-nexa-google-maps="true"]') as HTMLScriptElement | null;
-    if (existingScript) {
-      existingScript.remove();
-    }
-
-    const script = document.createElement('script');
-    script.setAttribute('data-nexa-google-maps', 'true');
-    script.async = true;
-    script.defer = true;
-    const params = new URLSearchParams({
-      key: apiKey,
-      v: 'weekly',
-      language: 'en',
-      region: 'IN',
-      callback: callbackName,
-    });
-    script.src = `https://maps.googleapis.com/maps/api/js?${params.toString()}`;
-    script.onerror = () => {
-      window.clearTimeout(timeoutId);
-      fail(new Error('Failed to load Google Maps script. Check your API key or internet connection.'));
-    };
-
-    document.head.appendChild(script);
-  });
-
-  return googleMapsScriptPromise;
-}
+const GMP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const MAP_LIBRARIES = ['marker'];
 
 function formatRelativeTime(ts: number): string {
   if (!ts) return 'Never';
@@ -142,15 +69,6 @@ function formatRelativeTime(ts: number): string {
     hour: '2-digit',
     minute: '2-digit',
   });
-}
-
-function buildMarkerSvgIcon(fill: string, stroke: string, isSelected: boolean): string {
-  const size = isSelected ? 38 : 30;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 36 36">
-    <path d="M18 3C11.9 3 7 7.9 7 14c0 8.2 11 19 11 19s11-10.8 11-19c0-6.1-4.9-11-11-11z" fill="${fill}" stroke="${stroke}" stroke-width="2.4"/>
-    <circle cx="18" cy="14" r="4.5" fill="#ffffff"/>
-  </svg>`;
-  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
 class MapErrorBoundary extends Component<
@@ -197,29 +115,140 @@ class MapErrorBoundary extends Component<
   }
 }
 
+interface MapStatusMonitorProps {
+  onStatusChange: (status: 'loading' | 'ready' | 'error', errorMessage?: string) => void;
+}
+
+const MapStatusMonitor: React.FC<MapStatusMonitorProps> = ({ onStatusChange }) => {
+  const apiStatus = useApiLoadingStatus();
+
+  useEffect(() => {
+    if (apiStatus === APILoadingStatus.LOADED) {
+      onStatusChange('ready');
+    } else if (apiStatus === APILoadingStatus.AUTH_FAILURE) {
+      onStatusChange(
+        'error',
+        'Google Maps Platform authentication or quota limit reached. All live GPS coordinates remain available in the table below.'
+      );
+    } else if (apiStatus === APILoadingStatus.FAILED) {
+      onStatusChange(
+        'error',
+        'Failed to load Google Maps JavaScript API. Check network connectivity and try retrying.'
+      );
+    } else {
+      onStatusChange('loading');
+    }
+  }, [apiStatus, onStatusChange]);
+
+  return null;
+};
+
+interface MapCameraControllerProps {
+  usersWithGps: LiveLocationMapUser[];
+  focusedUserId: string | null;
+  focusedLat: number | null;
+  focusedLng: number | null;
+  fitTrigger: number;
+}
+
+const MapCameraController: React.FC<MapCameraControllerProps> = ({
+  usersWithGps,
+  focusedUserId,
+  focusedLat,
+  focusedLng,
+  fitTrigger,
+}) => {
+  const map = useMap();
+  const hasAutoFittedRef = useRef(false);
+  const usersRef = useRef(usersWithGps);
+
+  useEffect(() => {
+    usersRef.current = usersWithGps;
+  }, [usersWithGps]);
+
+  const performFitAll = useCallback(() => {
+    if (!map) return;
+    const list = usersRef.current;
+    if (list.length === 0) return;
+
+    try {
+      if (list.length === 1) {
+        const only = list[0];
+        if (only.latitude !== null && only.longitude !== null) {
+          map.panTo({ lat: only.latitude, lng: only.longitude });
+          map.setZoom(14);
+        }
+        return;
+      }
+
+      let north = -90;
+      let south = 90;
+      let east = -180;
+      let west = 180;
+      for (const u of list) {
+        if (u.latitude !== null && u.longitude !== null) {
+          if (u.latitude > north) north = u.latitude;
+          if (u.latitude < south) south = u.latitude;
+          if (u.longitude > east) east = u.longitude;
+          if (u.longitude < west) west = u.longitude;
+        }
+      }
+      if (north === south && east === west) {
+        map.panTo({ lat: north, lng: east });
+        map.setZoom(14);
+      } else {
+        map.fitBounds({ north, south, east, west }, 56);
+      }
+    } catch (err) {
+      console.warn('[AdminLiveLocationMap] fitBounds warning:', err);
+    }
+  }, [map]);
+
+  // Auto-fit once when pins first load and no user is explicitly selected
+  const gpsCount = usersWithGps.length;
+  useEffect(() => {
+    if (!map || hasAutoFittedRef.current || gpsCount === 0 || focusedUserId) return;
+    hasAutoFittedRef.current = true;
+    performFitAll();
+  }, [map, gpsCount, focusedUserId, performFitAll]);
+
+  // Explicit "Fit All Pins" button trigger
+  useEffect(() => {
+    if (!map || fitTrigger === 0) return;
+    performFitAll();
+  }, [map, fitTrigger, performFitAll]);
+
+  // Smoothly focus camera when admin clicks a pin or "View on Map"
+  useEffect(() => {
+    if (!map || focusedLat === null || focusedLng === null) return;
+    try {
+      map.panTo({ lat: focusedLat, lng: focusedLng });
+      const currentZoom = map.getZoom() ?? 5;
+      if (currentZoom < 14) {
+        map.setZoom(15);
+      }
+    } catch (err) {
+      console.warn('[AdminLiveLocationMap] panTo warning:', err);
+    }
+  }, [map, focusedUserId, focusedLat, focusedLng]);
+
+  return null;
+};
+
 const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
   users,
   focusedUserId,
   onSelectUser,
   onRefreshAddress,
 }) => {
-  const mapDivRef = useRef<HTMLDivElement | null>(null);
-  const mapInstanceRef = useRef<any>(null);
-  const markersRef = useRef<Map<string, any>>(new Map());
-  const onSelectUserRef = useRef(onSelectUser);
-  const hasAutoFittedRef = useRef(false);
-
   const [mapStatus, setMapStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     GOOGLE_MAPS_API_KEY ? 'loading' : 'idle'
   );
   const [mapErrorText, setMapErrorText] = useState<string>('');
   const [retryNonce, setRetryNonce] = useState(0);
+  const [fitTrigger, setFitTrigger] = useState(0);
   const [refreshingAddr, setRefreshingAddr] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-
-  useEffect(() => {
-    onSelectUserRef.current = onSelectUser;
-  }, [onSelectUser]);
 
   const usersWithGps = useMemo(
     () =>
@@ -240,206 +269,34 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
     [usersWithGps, focusedUserId]
   );
 
-  const fitAllPins = useCallback(() => {
-    const map = mapInstanceRef.current;
-    const gMaps = (window as any).google?.maps;
-    if (!map || !gMaps || usersWithGps.length === 0) return;
-    try {
-      if (usersWithGps.length === 1) {
-        const only = usersWithGps[0];
-        if (only.latitude !== null && only.longitude !== null) {
-          map.panTo({ lat: only.latitude, lng: only.longitude });
-          map.setZoom(14);
-        }
-        return;
+  const handleStatusChange = useCallback(
+    (nextStatus: 'loading' | 'ready' | 'error', errorMessage?: string) => {
+      setMapStatus(nextStatus);
+      if (errorMessage) {
+        setMapErrorText(errorMessage);
+      } else if (nextStatus === 'ready') {
+        setMapErrorText('');
       }
-      if (gMaps.LatLngBounds) {
-        const bounds = new gMaps.LatLngBounds();
-        for (const u of usersWithGps) {
-          if (u.latitude !== null && u.longitude !== null) {
-            bounds.extend({ lat: u.latitude, lng: u.longitude });
-          }
-        }
-        map.fitBounds(bounds, 56);
-      }
-    } catch (err) {
-      console.warn('[AdminLiveLocationMap] fitAllPins warning:', err);
-    }
-  }, [usersWithGps]);
+    },
+    []
+  );
 
-  // Listen for Google Maps auth / referrer / billing failures without crashing the UI
+  // Listen for Google Maps quota / auth failures captured globally without crashing the UI
   useEffect(() => {
     if (!GOOGLE_MAPS_API_KEY) return;
 
-    const handleAuthFailure = () => {
+    const handleQuotaExceeded = () => {
       setMapStatus('error');
       setMapErrorText(
-        'Google Maps rejected this API key (Authentication / Billing / Website Restriction error). Verify Maps JavaScript API is enabled, billing is active, and your domain is allowed in Google Cloud Console.'
+        'Google Maps Platform quota or authentication limit reached. Live GPS coordinates remain accessible in the table below.'
       );
     };
 
-    window.addEventListener('gmp-quota-exceeded', handleAuthFailure);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
     return () => {
-      window.removeEventListener('gmp-quota-exceeded', handleAuthFailure);
+      window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
     };
   }, []);
-
-  // Initialize Google Maps instance once
-  useEffect(() => {
-    if (!GOOGLE_MAPS_API_KEY || !mapDivRef.current) return;
-
-    let cancelled = false;
-    setMapStatus('loading');
-    setMapErrorText('');
-
-    loadGoogleMapsApi(GOOGLE_MAPS_API_KEY)
-      .then((gMaps) => {
-        if (cancelled || !mapDivRef.current) return;
-        try {
-          const initialTarget =
-            usersWithGps.length > 0 && usersWithGps[0].latitude !== null && usersWithGps[0].longitude !== null
-              ? { lat: usersWithGps[0].latitude, lng: usersWithGps[0].longitude }
-              : DEFAULT_CENTER;
-
-          const map = new gMaps.Map(mapDivRef.current, {
-            center: initialTarget,
-            zoom: usersWithGps.length > 0 ? 6 : 5,
-            gestureHandling: 'greedy',
-            mapTypeControl: true,
-            streetViewControl: false,
-            fullscreenControl: true,
-          });
-
-          mapInstanceRef.current = map;
-          setMapStatus('ready');
-        } catch (err: any) {
-          if (!cancelled) {
-            setMapStatus('error');
-            setMapErrorText(err?.message || 'Unable to initialize Google Map canvas.');
-          }
-        }
-      })
-      .catch((err: any) => {
-        if (!cancelled) {
-          setMapStatus('error');
-          setMapErrorText(err?.message || 'Failed to load Google Maps API.');
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      for (const marker of markersRef.current.values()) {
-        try {
-          marker.setMap(null);
-        } catch {}
-      }
-      markersRef.current.clear();
-      mapInstanceRef.current = null;
-      hasAutoFittedRef.current = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [retryNonce]);
-
-  // Synchronize live GPS pins smoothly without recreating the map on 5s refresh
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    const gMaps = (window as any).google?.maps;
-    if (mapStatus !== 'ready' || !map || !gMaps?.Marker) return;
-
-    const activeIds = new Set<string>();
-
-    for (const user of usersWithGps) {
-      if (user.latitude === null || user.longitude === null) continue;
-      activeIds.add(user.userId);
-
-      const isFlagged = user.status === 'frozen' || user.isBlocked;
-      const isSelected = focusedUserId === user.userId;
-      const pinBg = isFlagged
-        ? '#e11d48'
-        : user.isOnline
-        ? '#10b981'
-        : user.isRecent
-        ? '#f59e0b'
-        : '#64748b';
-      const pinBorder = isFlagged
-        ? '#9f1239'
-        : user.isOnline
-        ? '#047857'
-        : user.isRecent
-        ? '#b45309'
-        : '#334155';
-
-      const size = isSelected ? 38 : 30;
-      const iconConfig = {
-        url: buildMarkerSvgIcon(pinBg, pinBorder, isSelected),
-        scaledSize: gMaps.Size ? new gMaps.Size(size, size) : undefined,
-        anchor: gMaps.Point ? new gMaps.Point(size / 2, size) : undefined,
-      };
-
-      const existing = markersRef.current.get(user.userId);
-      if (existing) {
-        try {
-          existing.setPosition({ lat: user.latitude, lng: user.longitude });
-          existing.setTitle(`${user.nickname || 'User'} (${user.phone || user.userId})`);
-          existing.setIcon(iconConfig);
-          existing.setZIndex(isSelected ? 999 : user.isOnline ? 50 : 10);
-        } catch {}
-      } else {
-        try {
-          const marker = new gMaps.Marker({
-            position: { lat: user.latitude, lng: user.longitude },
-            map,
-            title: `${user.nickname || 'User'} (${user.phone || user.userId})`,
-            icon: iconConfig,
-            zIndex: isSelected ? 999 : user.isOnline ? 50 : 10,
-          });
-          marker.addListener('click', () => {
-            onSelectUserRef.current(user.userId);
-          });
-          markersRef.current.set(user.userId, marker);
-        } catch (err) {
-          console.warn('[AdminLiveLocationMap] Marker creation warning:', err);
-        }
-      }
-    }
-
-    // Remove markers for users no longer in GPS list
-    for (const [uid, marker] of markersRef.current.entries()) {
-      if (!activeIds.has(uid)) {
-        try {
-          marker.setMap(null);
-        } catch {}
-        markersRef.current.delete(uid);
-      }
-    }
-
-    // Auto-fit once when pins first load if no specific user is focused
-    if (!hasAutoFittedRef.current && usersWithGps.length > 0 && !focusedUserId) {
-      hasAutoFittedRef.current = true;
-      fitAllPins();
-    }
-  }, [mapStatus, usersWithGps, focusedUserId, fitAllPins]);
-
-  // Smoothly focus camera when admin clicks a pin or "View on Map"
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    if (
-      mapStatus !== 'ready' ||
-      !map ||
-      !focusedUser ||
-      focusedUser.latitude === null ||
-      focusedUser.longitude === null
-    ) {
-      return;
-    }
-    try {
-      map.panTo({ lat: focusedUser.latitude, lng: focusedUser.longitude });
-      const currentZoom = map.getZoom?.() ?? 5;
-      if (currentZoom < 14) {
-        map.setZoom(15);
-      }
-    } catch {}
-  }, [mapStatus, focusedUser]);
 
   const handleRefreshAddress = async (userId: string) => {
     if (!onRefreshAddress) return;
@@ -468,7 +325,9 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
               </h4>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-black">
                 <Radio className="w-3 h-3 animate-pulse" />
-                <span>{usersWithGps.length} Live Pin{usersWithGps.length === 1 ? '' : 's'}</span>
+                <span>
+                  {usersWithGps.length} Live Pin{usersWithGps.length === 1 ? '' : 's'}
+                </span>
               </span>
             </div>
             <p className="text-[11px] text-slate-400 truncate">
@@ -495,7 +354,7 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
               type="button"
               onClick={() => {
                 onSelectUser(null);
-                fitAllPins();
+                setFitTrigger((n) => n + 1);
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold border border-slate-700 transition-colors cursor-pointer"
             >
@@ -512,16 +371,82 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
           <ShieldAlert className="w-9 h-9 text-amber-400 mb-2" />
           <p className="text-sm font-bold text-white">Google Maps API Key Not Configured</p>
           <p className="text-xs text-slate-400 mt-1 max-w-md">
-            Set <code className="font-mono text-amber-300">VITE_GOOGLE_MAPS_API_KEY</code> in the environment to
-            display the interactive Google Map. Live GPS coordinates are still visible in the user table below.
+            Set <code className="font-mono text-amber-300">VITE_GOOGLE_MAPS_API_KEY</code> in your environment
+            secrets to display the interactive Google Map. Live GPS coordinates remain visible in the table below.
           </p>
         </div>
       ) : (
         <div className="w-full h-[420px] relative bg-slate-950">
-          <div ref={mapDivRef} className="w-full h-full" />
+          <APIProvider
+            key={retryNonce}
+            apiKey={GOOGLE_MAPS_API_KEY}
+            version="weekly"
+            language="en"
+            region="IN"
+            libraries={MAP_LIBRARIES}
+          >
+            <MapStatusMonitor onStatusChange={handleStatusChange} />
+
+            <GoogleMap
+              mapId="DEMO_MAP_ID"
+              defaultCenter={DEFAULT_CENTER}
+              defaultZoom={5}
+              gestureHandling="greedy"
+              mapTypeControl={true}
+              streetViewControl={false}
+              fullscreenControl={true}
+              internalUsageAttributionIds={GMP_ATTRIBUTION_IDS}
+              className="w-full h-full"
+            >
+              <MapCameraController
+                usersWithGps={usersWithGps}
+                focusedUserId={focusedUserId}
+                focusedLat={focusedUser?.latitude ?? null}
+                focusedLng={focusedUser?.longitude ?? null}
+                fitTrigger={fitTrigger}
+              />
+
+              {usersWithGps.map((user) => {
+                if (user.latitude === null || user.longitude === null) return null;
+                const isFlagged = user.status === 'frozen' || user.isBlocked;
+                const isSelected = focusedUserId === user.userId;
+                const pinBg = isFlagged
+                  ? '#e11d48'
+                  : user.isOnline
+                  ? '#10b981'
+                  : user.isRecent
+                  ? '#f59e0b'
+                  : '#64748b';
+                const pinBorder = isFlagged
+                  ? '#9f1239'
+                  : user.isOnline
+                  ? '#047857'
+                  : user.isRecent
+                  ? '#b45309'
+                  : '#334155';
+
+                return (
+                  <AdvancedMarker
+                    key={user.userId}
+                    position={{ lat: user.latitude, lng: user.longitude }}
+                    title={`${user.nickname || 'User'} (${user.phone || user.userId})`}
+                    zIndex={isSelected ? 999 : user.isOnline ? 50 : 10}
+                    onClick={() => onSelectUser(user.userId)}
+                  >
+                    <Pin
+                      background={pinBg}
+                      borderColor={pinBorder}
+                      glyphColor="#ffffff"
+                      scale={isSelected ? 1.25 : 1}
+                    />
+                  </AdvancedMarker>
+                );
+              })}
+            </GoogleMap>
+          </APIProvider>
 
           {mapStatus === 'loading' && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 z-10 gap-2">
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 z-10 gap-2 pointer-events-none">
               <Loader2 className="w-7 h-7 text-teal-400 animate-spin" />
               <p className="text-xs font-semibold text-slate-300">Loading Live Google Map...</p>
             </div>
@@ -538,7 +463,8 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    googleMapsScriptPromise = null;
+                    setMapStatus('loading');
+                    setMapErrorText('');
                     setRetryNonce((n) => n + 1);
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold cursor-pointer"
@@ -564,7 +490,7 @@ const AdminLiveLocationMapInner: React.FC<AdminLiveLocationMapProps> = ({
             </div>
           )}
 
-          {/* Selected User Floating Inspector Card (React-native overlay — zero Google InfoWindow portal conflicts) */}
+          {/* Selected User Floating Inspector Card */}
           {focusedUser && focusedUser.latitude !== null && focusedUser.longitude !== null && mapStatus === 'ready' && (
             <div className="absolute left-3 bottom-3 right-3 sm:right-auto sm:w-[320px] z-10 rounded-2xl bg-slate-900/95 border border-slate-700/90 shadow-2xl backdrop-blur-md p-3.5 text-slate-100">
               <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-800">

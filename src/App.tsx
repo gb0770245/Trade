@@ -93,17 +93,16 @@ const MainContent: React.FC = () => {
       <div className="flex items-center gap-2 min-w-0">
         <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
         <p className="leading-snug">
-          <strong className="font-bold">Google Maps free demo quota reached.</strong> Live map tiles or reverse
-          geocoding may be temporarily paused. Connect a Google Cloud billing project in{' '}
+          <strong className="font-bold">Google Maps Platform quota reached.</strong> If you are the app owner, visit{' '}
           <a
-            href="https://console.cloud.google.com/google/maps-apis/overview?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+            href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
             target="_blank"
             rel="noopener noreferrer"
             className="underline font-bold text-amber-950 hover:text-amber-800"
           >
-            Google Cloud Console
+            maps developer site
           </a>{' '}
-          for higher limits.
+          for instructions to update your account.
         </p>
       </div>
       <button
