@@ -396,6 +396,30 @@ function normalizePgTransactionRow(row: any): any {
   const upd = row.updated_at ?? row.updatedAt;
   if (upd) normalized.updatedAt = String(upd);
 
+  // Restore any persisted extra metadata (e.g. P2P sender/recipient/wallet/note fields)
+  const metaObj = parseBankDetailsSafe(row.meta_json ?? row.metaJson);
+  if (metaObj && typeof metaObj === 'object') {
+    for (const key of [
+      'counterpartyId',
+      'counterpartyName',
+      'counterpartyPhone',
+      'senderId',
+      'senderName',
+      'senderPhone',
+      'recipientId',
+      'recipientName',
+      'recipientPhone',
+      'sourceWallet',
+      'targetWallet',
+      'initiatedBy',
+      'note',
+    ]) {
+      if (metaObj[key] !== undefined && metaObj[key] !== null && metaObj[key] !== '' && normalized[key] === undefined) {
+        normalized[key] = metaObj[key];
+      }
+    }
+  }
+
   return normalized;
 }
 
@@ -500,6 +524,20 @@ export async function createTransaction(tx: {
   rechargeBalanceAfter?: number;
   withdrawalBalanceAfter?: number;
   updatedAt?: string;
+  counterpartyId?: string;
+  counterpartyName?: string;
+  counterpartyPhone?: string;
+  senderId?: string;
+  senderName?: string;
+  senderPhone?: string;
+  recipientId?: string;
+  recipientName?: string;
+  recipientPhone?: string;
+  sourceWallet?: string;
+  targetWallet?: string;
+  initiatedBy?: string;
+  note?: string;
+  [key: string]: any;
 }) {
   if (!isSqlConfigured) return null;
   const refNo = String(tx.referenceNo || `TX${Date.now()}${Math.floor(1000 + Math.random() * 9000)}`).trim();
@@ -508,6 +546,28 @@ export async function createTransaction(tx: {
     ? String(tx.timestamp).trim()
     : formatISTTimestamp(resolvedCreatedAt);
   const txUid = tx.id && !/^\d+$/.test(String(tx.id).trim()) ? String(tx.id).trim() : null;
+
+  const extraMeta: Record<string, any> = {};
+  for (const key of [
+    'counterpartyId',
+    'counterpartyName',
+    'counterpartyPhone',
+    'senderId',
+    'senderName',
+    'senderPhone',
+    'recipientId',
+    'recipientName',
+    'recipientPhone',
+    'sourceWallet',
+    'targetWallet',
+    'initiatedBy',
+    'note',
+  ]) {
+    if (tx[key] !== undefined && tx[key] !== null && tx[key] !== '') {
+      extraMeta[key] = tx[key];
+    }
+  }
+  const metaJsonPayload = Object.keys(extraMeta).length > 0 ? JSON.stringify(extraMeta) : null;
 
   const attemptInsert = async () => {
     const pool = createPool();
@@ -526,12 +586,12 @@ export async function createTransaction(tx: {
         user_id, type, amount, title, timestamp, created_at, status, reference_no,
         payment_method, fee_amount, net_amount, bank_details,
         balance_after, recharge_balance_after, withdrawal_balance_after,
-        utr_number, reject_reason, updated_at, phone, tx_uid
+        utr_number, reject_reason, updated_at, phone, tx_uid, meta_json
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8,
         $9, $10, $11, $12,
         $13, $14, $15,
-        $16, $17, $18, $19, $20
+        $16, $17, $18, $19, $20, $21
       ) RETURNING *`,
       [
         String(tx.userId).trim(),
@@ -558,6 +618,7 @@ export async function createTransaction(tx: {
         tx.updatedAt || new Date().toISOString(),
         tx.phone ? String(tx.phone).trim() : null,
         txUid,
+        metaJsonPayload,
       ]
     );
     return insertRes.rows?.[0] ? normalizePgTransactionRow(insertRes.rows[0]) : null;

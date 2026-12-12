@@ -963,12 +963,60 @@ export const AdminPanel: React.FC = () => {
     try {
       const res = await dbService.getAdminP2PHistory();
       if (res.success) {
-        setP2pTransfers(res.transfers || []);
-        setP2pLedger(res.ledger || []);
+        const nextTransfers = res.transfers || [];
+        const nextLedger = res.ledger || [];
+        setP2pTransfers(nextTransfers);
+        setP2pLedger(nextLedger);
         if (res.stats) setP2pStats(res.stats);
+        if (nextLedger.length > 0) {
+          try {
+            localStorage.setItem('nexa_admin_p2p_backup_v1', JSON.stringify(nextLedger.slice(0, 1500)));
+          } catch {}
+        }
       }
     } catch (err) {
       console.warn('Failed to load Admin P2P history:', err);
+    } finally {
+      setIsLoadingP2P(false);
+    }
+  };
+
+  const handleRecoverAndSyncP2PHistory = async () => {
+    setIsLoadingP2P(true);
+    try {
+      const cachedPool: any[] = [...p2pLedger, ...adminTransactions];
+      for (const key of ['hd_energy_txs_v2', 'nexa_admin_txs_backup_v1', 'nexa_admin_p2p_backup_v1']) {
+        try {
+          const raw = localStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) cachedPool.push(...parsed);
+          }
+        } catch {}
+      }
+      const res = await dbService.adminRecoverAndSyncP2PHistory(cachedPool);
+      if (res.success) {
+        const nextTransfers = res.transfers || [];
+        const nextLedger = res.ledger || [];
+        setP2pTransfers(nextTransfers);
+        setP2pLedger(nextLedger);
+        if (res.stats) setP2pStats(res.stats);
+        if (nextLedger.length > 0) {
+          try {
+            localStorage.setItem('nexa_admin_p2p_backup_v1', JSON.stringify(nextLedger.slice(0, 1500)));
+          } catch {}
+        }
+        await Promise.all([loadAdminTransactions(), loadAdminUsers()]);
+        const srcNote = res.postgresConnected ? 'PostgreSQL + Archive + SQLite' : 'SQLite + Archive + Cache';
+        showToast(
+          `Synced ${nextTransfers.length} P2P transfers (${nextLedger.length} ledger rows) from ${srcNote}`,
+          'success'
+        );
+      } else {
+        showToast(res.error || 'Could not recover P2P history', 'error');
+      }
+    } catch {
+      showToast('Network error during P2P history recovery sync', 'error');
     } finally {
       setIsLoadingP2P(false);
     }
@@ -1005,6 +1053,7 @@ export const AdminPanel: React.FC = () => {
     loadAdminUsers();
     loadAdminTransactions();
     loadAdminOrders();
+    loadAdminP2PHistory();
 
     const interval = setInterval(() => {
       loadAdminUsers();
@@ -4264,6 +4313,17 @@ export const AdminPanel: React.FC = () => {
 
                 <button
                   type="button"
+                  onClick={handleRecoverAndSyncP2PHistory}
+                  disabled={isLoadingP2P}
+                  className="px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  title="Recover & sync all P2P history (including deleted users & archived records) from PostgreSQL, Archive, SQLite & Browser Cache"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingP2P ? 'animate-spin' : ''}`} />
+                  <span>Recover &amp; Sync P2P History</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={loadAdminP2PHistory}
                   disabled={isLoadingP2P}
                   className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
@@ -4597,7 +4657,14 @@ export const AdminPanel: React.FC = () => {
                                 </div>
                               </td>
                               <td className="py-3 px-3">
-                                <div className="font-bold text-white">{tr.senderName || 'Member'}</div>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold text-white">{tr.senderName || 'Member'}</span>
+                                  {tr.senderDeleted && (
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                      Deleted User
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[10px] text-slate-400 font-mono mt-0.5">
                                   ID {tr.senderId || '—'} {tr.senderPhone ? `· ${tr.senderPhone}` : ''}
                                 </div>
@@ -4618,7 +4685,14 @@ export const AdminPanel: React.FC = () => {
                                 </div>
                               </td>
                               <td className="py-3 px-3">
-                                <div className="font-bold text-white">{tr.recipientName || 'Member'}</div>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold text-white">{tr.recipientName || 'Member'}</span>
+                                  {tr.recipientDeleted && (
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                      Deleted User
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[10px] text-slate-400 font-mono mt-0.5">
                                   ID {tr.recipientId || '—'} {tr.recipientPhone ? `· ${tr.recipientPhone}` : ''}
                                 </div>
@@ -4635,8 +4709,11 @@ export const AdminPanel: React.FC = () => {
                                 <div className="text-[11px] text-slate-300 truncate">
                                   {tr.note || 'P2P Instant Transfer'}
                                 </div>
-                                <div className="text-[10px] text-slate-500 mt-0.5">
-                                  {tr.initiatedBy === 'admin' ? 'Admin Executed' : 'User P2P'}
+                                <div className="text-[10px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                                  <span>{tr.initiatedBy === 'admin' ? 'Admin Executed' : 'User P2P'}</span>
+                                  {tr.isRecoveredFromArchive && (
+                                    <span className="text-amber-300 font-semibold">· Restored</span>
+                                  )}
                                 </div>
                               </td>
                               <td className="py-3 px-3 text-right">

@@ -94,6 +94,7 @@ export async function ensureTransactionsSchemaSafe(): Promise<void> {
     `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS updated_at TEXT`,
     `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS phone TEXT`,
     `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tx_uid TEXT`,
+    `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS meta_json JSONB`,
     `CREATE INDEX IF NOT EXISTS idx_pg_transactions_user_id ON transactions(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_transactions_type ON transactions(type)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_transactions_ref ON transactions(reference_no)`,

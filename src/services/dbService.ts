@@ -3998,7 +3998,11 @@ export const dbService = {
       withdrawalSourceVolume: number;
       chargedSourceCount: number;
       withdrawalSourceCount: number;
+      deletedUserTransfersCount?: number;
+      archivedCount?: number;
     };
+    postgresConnected?: boolean;
+    sources?: Record<string, number>;
     error?: string;
   }> {
     try {
@@ -4010,6 +4014,42 @@ export const dbService = {
       return json;
     } catch (err: any) {
       return { success: false, error: err?.message || 'Network error loading P2P history' };
+    }
+  },
+
+  // Admin: Recover & sync all P2P history across PostgreSQL, Archives, SQLite, Disk Backup & Browser Cache
+  async adminRecoverAndSyncP2PHistory(cachedTransactions: Transaction[] = []): Promise<{
+    success: boolean;
+    postgresConnected?: boolean;
+    pushedToPostgres?: number;
+    sources?: Record<string, number>;
+    transfers?: any[];
+    ledger?: Transaction[];
+    stats?: {
+      totalTransfers: number;
+      totalVolume: number;
+      chargedSourceVolume: number;
+      withdrawalSourceVolume: number;
+      chargedSourceCount: number;
+      withdrawalSourceCount: number;
+      deletedUserTransfersCount?: number;
+      archivedCount?: number;
+    };
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/admin/p2p/recover-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cachedTransactions }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        return { success: false, error: json?.error || 'Failed to recover P2P history' };
+      }
+      return json;
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Network error recovering P2P history' };
     }
   },
 

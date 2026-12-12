@@ -3533,8 +3533,32 @@ async function performAtomicP2PTransfer(params: {
   allTxs.unshift(recipientTx);
   allTxs.unshift(senderTx);
   saveServerTransactions(allTxs);
-  createTransaction(senderTx).catch(() => {});
-  createTransaction(recipientTx).catch(() => {});
+  try {
+    upsertTransactionInSql(senderTx);
+    upsertTransactionInSql(recipientTx);
+  } catch (sqlP2pErr: any) {
+    console.warn('[P2P Transfer] SQLite ledger write note:', sqlP2pErr?.message || sqlP2pErr);
+  }
+  const [pgSenderTx, pgRecipientTx] = await Promise.all([
+    createTransaction(senderTx).catch((pgErr: any) => {
+      console.error('[P2P Transfer] PostgreSQL sender tx write error:', pgErr?.message || pgErr);
+      return null;
+    }),
+    createTransaction(recipientTx).catch((pgErr: any) => {
+      console.error('[P2P Transfer] PostgreSQL recipient tx write error:', pgErr?.message || pgErr);
+      return null;
+    }),
+  ]);
+  if (pgSenderTx?.sqlId) {
+    try {
+      upsertTransactionInSql({ ...senderTx, sqlId: pgSenderTx.sqlId });
+    } catch {}
+  }
+  if (pgRecipientTx?.sqlId) {
+    try {
+      upsertTransactionInSql({ ...recipientTx, sqlId: pgRecipientTx.sqlId });
+    } catch {}
+  }
 
   return {
     refBase,
@@ -3548,6 +3572,7 @@ async function performAtomicP2PTransfer(params: {
 
 // Execute atomic P2P wallet-to-wallet transfer
 app.post('/api/p2p/transfer', async (req, res) => {
+  await waitForBootCloudSync();
   const { senderId, recipientQuery, amount, sourceWallet, note } = req.body || {};
   const cleanSenderId = String(senderId || '').trim();
 
@@ -3748,129 +3773,329 @@ app.post('/api/p2p/transfer', async (req, res) => {
   }
 });
 
-// Admin API: Consolidated P2P Transfer History & Analytics
-app.get('/api/admin/p2p/history', async (_req, res) => {
-  try {
-    const [dbTxs, usersList] = await Promise.all([
-      getAllTransactionsFromDb().catch(() => []),
-      getCombinedServerUsers().catch(() => []),
-    ]);
-    const backupTxs = loadServerTransactions();
+// Helper: Detect any P2P transaction (including legacy or archived rows) and reconstruct sender/recipient metadata from title/paymentMethod
+function isP2PTransactionRecord(tx: any): boolean {
+  if (!tx || typeof tx !== 'object') return false;
+  const type = String(tx.type || '').trim().toLowerCase();
+  if (type === 'p2p_send' || type === 'p2p_receive') return true;
+  const ref = String(tx.referenceNo || '').trim().toUpperCase();
+  if (/^(A?P2P)\d+/.test(ref)) return true;
+  const title = String(tx.title || '').trim();
+  if (/\bP2P\s+(Transfer|Received)/i.test(title)) return true;
+  return false;
+}
 
-    const usersById = new Map<string, any>();
-    for (const u of usersList) {
-      if (u?.id) usersById.set(String(u.id).trim(), u);
+function hydrateP2PTransactionMetadata(rawTx: any): any {
+  const tx: any = { ...rawTx };
+  const rawType = String(tx.type || '').trim().toLowerCase();
+  const ref = String(tx.referenceNo || '').trim();
+  const title = String(tx.title || '').trim();
+  const pm = String(tx.paymentMethod || '').trim();
+
+  if (rawType === 'p2p_send' || rawType === 'p2p_receive') {
+    tx.type = rawType;
+  } else if (/-OUT$/i.test(ref) || /P2P\s+Transfer\s+to/i.test(title)) {
+    tx.type = 'p2p_send';
+  } else if (/-IN$/i.test(ref) || /P2P\s+Received\s+from/i.test(title)) {
+    tx.type = 'p2p_receive';
+  }
+
+  // Reconstruct counterpartyName, counterpartyId, and note from canonical title if missing (e.g. legacy PostgreSQL rows)
+  // Format: "[Admin] P2P Transfer to Name (ID 123456) • Note" or "P2P Received from Name (ID 123456) • Note"
+  const titleMatch = title.match(/P2P\s+(?:Transfer\s+to|Received\s+from)\s+(.+?)\s*\(ID\s*([^)]+)\)(?:\s*[•·-]\s*(.+))?$/i);
+  if (titleMatch) {
+    const parsedName = String(titleMatch[1] || '').trim();
+    const parsedId = String(titleMatch[2] || '').trim();
+    const parsedNote = String(titleMatch[3] || '').trim();
+    if (!tx.counterpartyName && parsedName) tx.counterpartyName = parsedName;
+    if (!tx.counterpartyId && parsedId) tx.counterpartyId = parsedId;
+    if (!tx.note && parsedNote) tx.note = parsedNote;
+  }
+
+  // Reconstruct sourceWallet / targetWallet from paymentMethod if missing
+  if (!tx.sourceWallet && pm) {
+    if (/Charged\s+Balance\s*(?:→|->)/i.test(pm)) {
+      tx.sourceWallet = 'rechargeBalance';
+    } else if (/Withdrawal\s+Balance\s*(?:→|->)/i.test(pm)) {
+      tx.sourceWallet = 'withdrawalBalance';
     }
-
-    const txMap = new Map<string, any>();
-    for (const tx of [...backupTxs, ...dbTxs]) {
-      if (!tx) continue;
-      if (tx.type !== 'p2p_send' && tx.type !== 'p2p_receive') continue;
-      const key = String(tx.referenceNo || tx.id || `p2p-${tx.createdAt || Date.now()}`);
-      txMap.set(key, { ...(txMap.get(key) || {}), ...tx });
+  }
+  if (!tx.targetWallet && pm) {
+    if (/(?:→|->)\s*Withdrawal\s+Balance|Credit\s*\(\s*Withdrawal/i.test(pm)) {
+      tx.targetWallet = 'withdrawalBalance';
+    } else if (/(?:→|->)\s*Charged\s+Balance|Credit\s*\(\s*Charged/i.test(pm)) {
+      tx.targetWallet = 'rechargeBalance';
     }
+  }
 
-    const ledger = Array.from(txMap.values())
-      .map((tx: any) => normalizeTxTimestampIST(tx))
-      .sort((a: any, b: any) => extractTxEpochMs(b) - extractTxEpochMs(a));
+  if (!tx.initiatedBy) {
+    tx.initiatedBy = /^AP2P/i.test(ref) || /^\[Admin\]/i.test(title) ? 'admin' : 'user';
+  }
 
-    // Group paired -OUT and -IN records into unified Sender -> Receiver transfer items
-    const pairMap = new Map<string, any>();
-    for (const tx of ledger) {
-      const rawRef = String(tx.referenceNo || tx.id || '').trim();
-      const baseRef = rawRef.replace(/-(OUT|IN)$/i, '');
-      const existing = pairMap.get(baseRef) || {
-        referenceNo: baseRef,
-        amount: Math.abs(Number(tx.amount) || 0),
-        sourceWallet: tx.sourceWallet || 'withdrawalBalance',
-        targetWallet: tx.targetWallet || 'rechargeBalance',
-        status: tx.status || 'completed',
-        timestamp: tx.timestamp || '',
-        createdAt: Number(tx.createdAt) || 0,
-        note: tx.note || '',
-        initiatedBy: tx.initiatedBy || (baseRef.startsWith('AP2P') ? 'admin' : 'user'),
-        senderId: tx.senderId || '',
-        senderName: tx.senderName || '',
-        senderPhone: tx.senderPhone || '',
-        recipientId: tx.recipientId || '',
-        recipientName: tx.recipientName || '',
-        recipientPhone: tx.recipientPhone || '',
-      };
+  return normalizeTxTimestampIST(tx);
+}
 
-      if (tx.type === 'p2p_send') {
-        const sUser = usersById.get(String(tx.userId || '').trim());
-        const rUser = usersById.get(String(tx.counterpartyId || '').trim());
-        existing.senderId = String(tx.userId || existing.senderId || '');
-        existing.senderName = sUser?.nickname || tx.senderName || existing.senderName || `ID ${existing.senderId}`;
-        existing.senderPhone = sUser?.phone || tx.senderPhone || existing.senderPhone || '';
-        existing.recipientId = String(tx.counterpartyId || existing.recipientId || '');
-        existing.recipientName = rUser?.nickname || tx.counterpartyName || existing.recipientName || `ID ${existing.recipientId}`;
-        existing.recipientPhone = rUser?.phone || tx.counterpartyPhone || existing.recipientPhone || '';
-        existing.sourceWallet = tx.sourceWallet || existing.sourceWallet;
-        existing.targetWallet = tx.targetWallet || existing.targetWallet;
-      } else if (tx.type === 'p2p_receive') {
-        const rUser = usersById.get(String(tx.userId || '').trim());
-        const sUser = usersById.get(String(tx.counterpartyId || '').trim());
-        existing.recipientId = String(tx.userId || existing.recipientId || '');
-        existing.recipientName = rUser?.nickname || tx.recipientName || existing.recipientName || `ID ${existing.recipientId}`;
-        existing.recipientPhone = rUser?.phone || tx.recipientPhone || existing.recipientPhone || '';
-        if (!existing.senderId && tx.counterpartyId) {
-          existing.senderId = String(tx.counterpartyId);
+async function buildUnifiedAdminP2PHistory(
+  extraCachedTxs: any[] = [],
+  syncBackToDb: boolean = false
+) {
+  await waitForBootCloudSync();
+  initSqliteTransactionsTable();
+  if (syncBackToDb && isSqlConfigured) {
+    await ensureTransactionsSchemaSafe();
+  }
+
+  const [dbTxs, pgArchivedTxs, usersList] = await Promise.all([
+    getAllTransactionsFromDb().catch(() => []),
+    getArchivedTransactionsFromDb().catch(() => []),
+    getCombinedServerUsers().catch(() => []),
+  ]);
+  const sqlTxs = getAllTransactionsFromSql();
+  const sqlArchivedTxs = getArchivedTransactionsFromSql();
+  const backupTxs = loadServerTransactions();
+  const deletedUsersSet = loadDeletedUsers();
+
+  const usersById = new Map<string, any>();
+  for (const u of usersList) {
+    if (u?.id) usersById.set(String(u.id).trim(), u);
+    const cleanPhone = u?.phone ? String(u.phone).replace(/\D/g, '').slice(-10) : '';
+    if (cleanPhone.length === 10 && !usersById.has(cleanPhone)) {
+      usersById.set(cleanPhone, u);
+    }
+  }
+
+  const validExtraP2P = Array.isArray(extraCachedTxs)
+    ? extraCachedTxs.filter((t) => isP2PTransactionRecord(t) && t.userId && (t.id || t.referenceNo))
+    : [];
+
+  const liveKeySet = new Set<string>();
+  for (const tx of [...backupTxs, ...sqlTxs, ...dbTxs]) {
+    if (!isP2PTransactionRecord(tx)) continue;
+    const k = String(tx.referenceNo || tx.id || '').trim();
+    if (k) liveKeySet.add(k);
+  }
+
+  const txMap = new Map<string, any>();
+  const ingestP2P = (list: any[], fromArchive: boolean) => {
+    for (const raw of list) {
+      if (!isP2PTransactionRecord(raw)) continue;
+      const hydrated = hydrateP2PTransactionMetadata(raw);
+      const key = String(
+        hydrated.referenceNo ||
+          hydrated.id ||
+          `p2p-${hydrated.type}-${hydrated.userId}-${hydrated.createdAt || Date.now()}`
+      ).trim();
+      const prev = txMap.get(key) || {};
+      const merged: any = { ...prev };
+      for (const [k, v] of Object.entries(hydrated)) {
+        if (v !== undefined && v !== null && v !== '') {
+          merged[k] = v;
         }
-        existing.senderName = sUser?.nickname || tx.counterpartyName || existing.senderName || (existing.senderId ? `ID ${existing.senderId}` : 'Member');
-        existing.senderPhone = sUser?.phone || tx.counterpartyPhone || existing.senderPhone || '';
-        existing.targetWallet = tx.targetWallet || existing.targetWallet;
       }
+      if (fromArchive && !liveKeySet.has(key)) {
+        merged.isRecoveredFromArchive = true;
+      } else if (!fromArchive) {
+        merged.isRecoveredFromArchive = false;
+      }
+      txMap.set(key, merged);
+    }
+  };
 
-      if (!existing.note && tx.note) existing.note = tx.note;
-      if (!existing.timestamp && tx.timestamp) existing.timestamp = tx.timestamp;
-      if (!existing.createdAt && tx.createdAt) existing.createdAt = Number(tx.createdAt) || 0;
-      pairMap.set(baseRef, normalizeTxTimestampIST(existing));
+  // Ingest archived & browser-cached first, then live SQLite/disk/Postgres so live metadata wins when present
+  ingestP2P(sqlArchivedTxs, true);
+  ingestP2P(pgArchivedTxs, true);
+  ingestP2P(validExtraP2P, false);
+  ingestP2P(backupTxs, false);
+  ingestP2P(sqlTxs, false);
+  ingestP2P(dbTxs, false);
+
+  const ledger = Array.from(txMap.values())
+    .map((tx: any) => normalizeTxTimestampIST(tx))
+    .sort((a: any, b: any) => extractTxEpochMs(b) - extractTxEpochMs(a));
+
+  // If recovering or if SQLite/disk missed P2P records found in PostgreSQL/Archives, hydrate locally & backfill PostgreSQL
+  let pushedToPostgres = 0;
+  if (ledger.length > 0 && (syncBackToDb || ledger.length > sqlTxs.filter(isP2PTransactionRecord).length)) {
+    for (const tx of ledger) {
+      try {
+        upsertTransactionInSql(tx);
+      } catch {}
+    }
+    const mergedAllDisk = mergeTxListsForRead(backupTxs, ledger);
+    saveServerTransactions(mergedAllDisk);
+
+    if (syncBackToDb && isSqlConfigured) {
+      const existingPgRefs = new Set<string>(
+        dbTxs.map((t: any) => String(t.referenceNo || '').trim()).filter(Boolean)
+      );
+      for (const tx of ledger) {
+        const ref = String(tx.referenceNo || '').trim();
+        if (!ref || !existingPgRefs.has(ref)) {
+          const inserted = await createTransaction(tx).catch(() => null);
+          if (inserted) {
+            pushedToPostgres++;
+            if (ref) existingPgRefs.add(ref);
+          }
+        }
+      }
+    }
+  }
+
+  // Group paired -OUT and -IN records into unified Sender -> Receiver transfer items (including deleted users & archived records!)
+  const pairMap = new Map<string, any>();
+  for (const tx of ledger) {
+    const rawRef = String(tx.referenceNo || tx.id || '').trim();
+    const baseRef = rawRef.replace(/-(OUT|IN)$/i, '');
+    const existing = pairMap.get(baseRef) || {
+      referenceNo: baseRef,
+      amount: Math.abs(Number(tx.amount) || 0),
+      sourceWallet: tx.sourceWallet || 'withdrawalBalance',
+      targetWallet: tx.targetWallet || 'rechargeBalance',
+      status: tx.status || 'completed',
+      timestamp: tx.timestamp || '',
+      createdAt: extractTxEpochMs(tx) || Number(tx.createdAt) || 0,
+      note: tx.note || '',
+      initiatedBy: tx.initiatedBy || (baseRef.startsWith('AP2P') ? 'admin' : 'user'),
+      senderId: tx.senderId || '',
+      senderName: tx.senderName || '',
+      senderPhone: tx.senderPhone || '',
+      recipientId: tx.recipientId || '',
+      recipientName: tx.recipientName || '',
+      recipientPhone: tx.recipientPhone || '',
+      isRecoveredFromArchive: Boolean(tx.isRecoveredFromArchive),
+    };
+
+    if (tx.type === 'p2p_send') {
+      const sId = String(tx.userId || tx.senderId || existing.senderId || '').trim();
+      const rId = String(tx.counterpartyId || tx.recipientId || existing.recipientId || '').trim();
+      const sUser = usersById.get(sId);
+      const rUser = usersById.get(rId);
+      existing.senderId = sId;
+      existing.senderName = sUser?.nickname || tx.senderName || existing.senderName || (sId ? `ID ${sId}` : 'Member');
+      existing.senderPhone = sUser?.phone || tx.senderPhone || existing.senderPhone || '';
+      if (rId) existing.recipientId = rId;
+      existing.recipientName = rUser?.nickname || tx.counterpartyName || tx.recipientName || existing.recipientName || (rId ? `ID ${rId}` : 'Member');
+      existing.recipientPhone = rUser?.phone || tx.counterpartyPhone || tx.recipientPhone || existing.recipientPhone || '';
+      if (tx.sourceWallet) existing.sourceWallet = tx.sourceWallet;
+      if (tx.targetWallet) existing.targetWallet = tx.targetWallet;
+    } else if (tx.type === 'p2p_receive') {
+      const rId = String(tx.userId || tx.recipientId || existing.recipientId || '').trim();
+      const sId = String(tx.counterpartyId || tx.senderId || existing.senderId || '').trim();
+      const rUser = usersById.get(rId);
+      const sUser = usersById.get(sId);
+      existing.recipientId = rId;
+      existing.recipientName = rUser?.nickname || tx.recipientName || existing.recipientName || (rId ? `ID ${rId}` : 'Member');
+      existing.recipientPhone = rUser?.phone || tx.recipientPhone || existing.recipientPhone || '';
+      if (sId) existing.senderId = sId;
+      existing.senderName = sUser?.nickname || tx.counterpartyName || tx.senderName || existing.senderName || (sId ? `ID ${sId}` : 'Member');
+      existing.senderPhone = sUser?.phone || tx.counterpartyPhone || tx.senderPhone || existing.senderPhone || '';
+      if (tx.targetWallet) existing.targetWallet = tx.targetWallet;
     }
 
-    const transfers = Array.from(pairMap.values()).sort(
-      (a: any, b: any) => extractTxEpochMs(b) - extractTxEpochMs(a)
+    if (!existing.note && tx.note) existing.note = tx.note;
+    if (!existing.timestamp && tx.timestamp) existing.timestamp = tx.timestamp;
+    const txEpoch = extractTxEpochMs(tx);
+    if (!existing.createdAt && txEpoch) existing.createdAt = txEpoch;
+    if (tx.isRecoveredFromArchive) existing.isRecoveredFromArchive = true;
+
+    // Flag whether sender or receiver account was deleted (while keeping their full P2P history visible!)
+    const sIdClean = String(existing.senderId || '').trim();
+    const rIdClean = String(existing.recipientId || '').trim();
+    const sPhoneClean = String(existing.senderPhone || '').replace(/\D/g, '').slice(-10);
+    const rPhoneClean = String(existing.recipientPhone || '').replace(/\D/g, '').slice(-10);
+    existing.senderDeleted = Boolean(
+      sIdClean &&
+        !usersById.has(sIdClean) &&
+        (!sPhoneClean || !usersById.has(sPhoneClean) || deletedUsersSet.has(sIdClean) || deletedUsersSet.has(sPhoneClean))
+    );
+    existing.recipientDeleted = Boolean(
+      rIdClean &&
+        !usersById.has(rIdClean) &&
+        (!rPhoneClean || !usersById.has(rPhoneClean) || deletedUsersSet.has(rIdClean) || deletedUsersSet.has(rPhoneClean))
     );
 
-    let totalVolume = 0;
-    let chargedSourceVolume = 0;
-    let withdrawalSourceVolume = 0;
-    let chargedSourceCount = 0;
-    let withdrawalSourceCount = 0;
+    pairMap.set(baseRef, normalizeTxTimestampIST(existing));
+  }
 
-    for (const tr of transfers) {
-      const amt = Number(tr.amount) || 0;
-      totalVolume += amt;
-      if (tr.sourceWallet === 'rechargeBalance') {
-        chargedSourceVolume += amt;
-        chargedSourceCount += 1;
-      } else {
-        withdrawalSourceVolume += amt;
-        withdrawalSourceCount += 1;
-      }
+  const transfers = Array.from(pairMap.values()).sort(
+    (a: any, b: any) => extractTxEpochMs(b) - extractTxEpochMs(a)
+  );
+
+  let totalVolume = 0;
+  let chargedSourceVolume = 0;
+  let withdrawalSourceVolume = 0;
+  let chargedSourceCount = 0;
+  let withdrawalSourceCount = 0;
+  let deletedUserTransfersCount = 0;
+  let archivedCount = 0;
+
+  for (const tr of transfers) {
+    const amt = Number(tr.amount) || 0;
+    totalVolume += amt;
+    if (tr.sourceWallet === 'rechargeBalance') {
+      chargedSourceVolume += amt;
+      chargedSourceCount += 1;
+    } else {
+      withdrawalSourceVolume += amt;
+      withdrawalSourceCount += 1;
     }
+    if (tr.senderDeleted || tr.recipientDeleted) deletedUserTransfersCount += 1;
+    if (tr.isRecoveredFromArchive) archivedCount += 1;
+  }
 
-    return res.json({
-      success: true,
-      transfers,
-      ledger,
-      stats: {
-        totalTransfers: transfers.length,
-        totalVolume: Number(totalVolume.toFixed(2)),
-        chargedSourceVolume: Number(chargedSourceVolume.toFixed(2)),
-        withdrawalSourceVolume: Number(withdrawalSourceVolume.toFixed(2)),
-        chargedSourceCount,
-        withdrawalSourceCount,
-      },
-    });
+  return {
+    success: true,
+    postgresConnected: isSqlConfigured,
+    pushedToPostgres,
+    sources: {
+      postgresLive: dbTxs.filter(isP2PTransactionRecord).length,
+      postgresArchive: pgArchivedTxs.filter(isP2PTransactionRecord).length,
+      sqliteLive: sqlTxs.filter(isP2PTransactionRecord).length,
+      sqliteArchive: sqlArchivedTxs.filter(isP2PTransactionRecord).length,
+      diskBackup: backupTxs.filter(isP2PTransactionRecord).length,
+      browserCache: validExtraP2P.length,
+    },
+    transfers,
+    ledger,
+    stats: {
+      totalTransfers: transfers.length,
+      totalVolume: Number(totalVolume.toFixed(2)),
+      chargedSourceVolume: Number(chargedSourceVolume.toFixed(2)),
+      withdrawalSourceVolume: Number(withdrawalSourceVolume.toFixed(2)),
+      chargedSourceCount,
+      withdrawalSourceCount,
+      deletedUserTransfersCount,
+      archivedCount,
+    },
+  };
+}
+
+// Admin API: Consolidated P2P Transfer History & Analytics (includes PostgreSQL, SQLite, Archives & Deleted Users)
+app.get('/api/admin/p2p/history', async (_req, res) => {
+  try {
+    const payload = await buildUnifiedAdminP2PHistory([], false);
+    return res.json(payload);
   } catch (err: any) {
     console.error('[Admin P2P History Error]:', err);
     return res.status(500).json({ success: false, error: err.message || 'Failed to fetch P2P history' });
   }
 });
 
+// Admin API: Recover & Sync All P2P History (PostgreSQL + Archives + SQLite + Disk + Browser Cache)
+app.post('/api/admin/p2p/recover-sync', async (req, res) => {
+  try {
+    const cachedTxs = Array.isArray(req.body?.cachedTransactions) ? req.body.cachedTransactions : [];
+    const payload = await buildUnifiedAdminP2PHistory(cachedTxs, true);
+    return res.json(payload);
+  } catch (err: any) {
+    console.error('[Admin P2P Recover Sync Error]:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to recover P2P history' });
+  }
+});
+
 // Admin API: Execute P2P Transfer between any two platform users
 app.post('/api/admin/p2p/transfer', async (req, res) => {
+  await waitForBootCloudSync();
   const { senderQuery, recipientQuery, amount, sourceWallet, targetWallet, note } = req.body || {};
   const cleanSender = String(senderQuery || '').trim();
   const cleanRecipient = String(recipientQuery || '').trim();
