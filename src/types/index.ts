@@ -71,6 +71,9 @@ export interface PlatformSettings {
   showUpiVpaDetails?: boolean; // When false, hides raw UPI ID and app intent buttons (QR scan only)
   minRecharge: number;
   minWithdrawal: number;
+  isDailyWithdrawalLimitEnabled?: boolean; // When true, users are capped by maxWithdrawal24h / maxWithdrawalsPer24h per rolling 24h
+  maxWithdrawal24h?: number; // Max total USD amount a user can withdraw within a rolling 24-hour window
+  maxWithdrawalsPer24h?: number; // Max number of withdrawals allowed per 24 hours (0 = unlimited count within amount cap)
   withdrawalFeePercent?: number; // Configurable platform withdrawal handling fee % (e.g. 5 for 5%, 0 for free)
   isWithdrawalEnabled: boolean;
   isRechargeEnabled: boolean;

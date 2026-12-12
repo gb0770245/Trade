@@ -87,6 +87,20 @@ export function initSqliteTransactionsTable(): void {
         amount REAL DEFAULT 0,
         settled_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS transactions_archive (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'completed',
+        reference_no TEXT,
+        created_at INTEGER DEFAULT 0,
+        archived_at TEXT NOT NULL,
+        raw_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tx_archive_type ON transactions_archive(type);
+      CREATE INDEX IF NOT EXISTS idx_tx_archive_created ON transactions_archive(created_at DESC);
     `);
     initialized = true;
 
@@ -414,8 +428,52 @@ export function deleteTransactionInSql(txId: string): void {
   }
 }
 
+export function getArchivedTransactionsFromSql(): any[] {
+  initSqliteTransactionsTable();
+  const db = getSqliteDb();
+  try {
+    const rows = db.prepare('SELECT raw_json FROM transactions_archive ORDER BY created_at DESC').all() as any[];
+    const out: any[] = [];
+    for (const r of rows) {
+      try {
+        if (r?.raw_json) out.push(JSON.parse(r.raw_json));
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function purgeAllTransactionsFromSql(): void {
   initSqliteTransactionsTable();
   const db = getSqliteDb();
+  const nowIso = new Date().toISOString();
+  try {
+    const existing = db.prepare('SELECT * FROM transactions_ledger').all() as any[];
+    const insertArchive = db.prepare(`
+      INSERT INTO transactions_archive (id, user_id, type, amount, status, reference_no, created_at, archived_at, raw_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        archived_at = excluded.archived_at,
+        raw_json = excluded.raw_json
+    `);
+    for (const row of existing) {
+      try {
+        insertArchive.run(
+          String(row.id),
+          String(row.user_id || ''),
+          String(row.type || 'recharge'),
+          Number(row.amount) || 0,
+          String(row.status || 'completed'),
+          row.reference_no || null,
+          Number(row.created_at) || 0,
+          nowIso,
+          String(row.raw_json || '{}')
+        );
+      } catch {}
+    }
+  } catch {}
   db.exec('DELETE FROM transactions_ledger; DELETE FROM settled_recharge_guards;');
 }

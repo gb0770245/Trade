@@ -122,11 +122,6 @@ export async function sendLiveLocationUpdate(
       }),
     });
     const data = (await res.json().catch(() => null)) as LiveLocationServerResponse | null;
-    if (res.status === 429 || data?.quotaExceeded) {
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-      }
-    }
     return data;
   } catch {
     return null;

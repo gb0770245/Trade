@@ -271,9 +271,10 @@ export const mergeTxListsSafe = (lists: Transaction[][]): Transaction[] => {
       const rawSqlId = (t as any).sqlId ? String((t as any).sqlId).trim() : '';
       const rawRef = t.referenceNo ? String(t.referenceNo).trim() : '';
       const rawUtr = t.utrNumber ? String(t.utrNumber).trim() : '';
+      const txTimeMs = getTransactionTime(t);
       const withdrawBucket =
-        t.type === 'withdraw' && t.userId
-          ? `w:${String(t.userId).trim()}_${Number(t.amount || 0).toFixed(2)}_${Math.floor(getTransactionTime(t) / 45000)}`
+        t.type === 'withdraw' && t.userId && !rawRef && txTimeMs > 1600000000000
+          ? `w:${String(t.userId).trim()}_${Number(t.amount || 0).toFixed(2)}_${Math.floor(txTimeMs / 45000)}`
           : '';
       const rechargeBucket =
         t.type === 'recharge' && t.userId && (rawUtr || rawRef).length >= 6
@@ -1772,6 +1773,55 @@ export const dbService = {
 
     // Merge and deduplicate cleanly with terminal status dominance (completed/rejected always beats processing)
     return mergeTxListsSafe([apiList, firestoreList]);
+  },
+
+  // Automatic client-cache recovery bridge: pushes any genuine local transactions missing from server
+  async recoverBatchTransactions(txs: Transaction[]): Promise<{
+    success: boolean;
+    restoredCount?: number;
+    restoredWithdrawals?: number;
+  }> {
+    if (!Array.isArray(txs) || txs.length === 0) {
+      return { success: true, restoredCount: 0, restoredWithdrawals: 0 };
+    }
+    try {
+      const res = await fetch('/api/cloudsql/transactions/recover-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactions: txs }),
+      });
+      if (!res.ok) return { success: false };
+      return await res.json();
+    } catch {
+      return { success: false };
+    }
+  },
+
+  // Admin: Recover & unify transactions across PostgreSQL, Archives, SQLite, Disk Backup, and Browser Cache
+  async adminRecoverAndSyncTransactions(cachedTransactions: Transaction[] = []): Promise<{
+    success: boolean;
+    postgresConnected?: boolean;
+    totalTransactions?: number;
+    totalWithdrawals?: number;
+    pushedToPostgres?: number;
+    sources?: Record<string, number>;
+    transactions?: Transaction[];
+    error?: string;
+  }> {
+    try {
+      const res = await fetch('/api/admin/transactions/recover-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cachedTransactions }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        return { success: false, error: json?.error || 'Recovery sync failed' };
+      }
+      return json;
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Network error during recovery sync' };
+    }
   },
 
   // Real-time listener for all admin transactions

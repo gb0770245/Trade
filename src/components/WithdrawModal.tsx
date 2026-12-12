@@ -1,6 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { X, Building2, AlertCircle, ArrowDownToLine, ShieldCheck, Smartphone } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, Building2, AlertCircle, ArrowDownToLine, ShieldCheck, Smartphone, Clock } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import {
+  evaluateWithdrawal24hLimit,
+  validateWithdrawalAgainst24hLimit,
+  formatCountdownClock,
+  type WithdrawalLimitStatus,
+} from '../utils/withdrawalLimits';
 
 const POPULAR_BANKS = [
   'State Bank of India',
@@ -104,6 +110,116 @@ export const WithdrawModal: React.FC = () => {
   const minWithdraw = platformSettings?.minWithdrawal || 2;
   const isWithdrawAllowed = platformSettings?.isWithdrawalEnabled !== false;
 
+  const [serverLimitStatus, setServerLimitStatus] = useState<WithdrawalLimitStatus | null>(null);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+
+  // Fetch authoritative 24-hour withdrawal status from server database
+  useEffect(() => {
+    if (!user?.id && !user?.phone) return;
+    let cancelled = false;
+    const params = new URLSearchParams();
+    if (user?.id) params.set('userId', user.id);
+    if (user?.phone) params.set('phone', user.phone);
+    fetch(`/api/user/withdrawal-limit-status?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.success && data.status) {
+          setServerLimitStatus(data.status);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user?.id,
+    user?.phone,
+    transactions.length,
+    platformSettings?.isDailyWithdrawalLimitEnabled,
+    platformSettings?.maxWithdrawal24h,
+    platformSettings?.maxWithdrawalsPer24h,
+  ]);
+
+  const limitStatus24h = useMemo(() => {
+    const localStatus = evaluateWithdrawal24hLimit(
+      transactions,
+      user?.id,
+      user?.phone,
+      {
+        isDailyWithdrawalLimitEnabled: Boolean(platformSettings?.isDailyWithdrawalLimitEnabled),
+        maxWithdrawal24h: Number(platformSettings?.maxWithdrawal24h) || 0,
+        maxWithdrawalsPer24h: Number(platformSettings?.maxWithdrawalsPer24h) || 0,
+        minWithdrawal: minWithdraw,
+      },
+      nowTickMs
+    );
+
+    if (!localStatus.enabled) return localStatus;
+    if (!serverLimitStatus || !serverLimitStatus.enabled) return localStatus;
+
+    // Recompute live retryAfterMs using server's recentWithdrawals merged with local transactions
+    const mergedTxs = [
+      ...transactions,
+      ...(Array.isArray(serverLimitStatus.recentWithdrawals)
+        ? serverLimitStatus.recentWithdrawals.map((w) => ({
+            id: w.id,
+            userId: user?.id,
+            phone: user?.phone,
+            type: 'withdraw',
+            amount: w.amount,
+            createdAt: w.createdAtMs,
+            status: w.status,
+          }))
+        : []),
+    ];
+
+    return evaluateWithdrawal24hLimit(
+      mergedTxs,
+      user?.id,
+      user?.phone,
+      {
+        isDailyWithdrawalLimitEnabled: Boolean(platformSettings?.isDailyWithdrawalLimitEnabled),
+        maxWithdrawal24h: Number(platformSettings?.maxWithdrawal24h) || 0,
+        maxWithdrawalsPer24h: Number(platformSettings?.maxWithdrawalsPer24h) || 0,
+        minWithdrawal: minWithdraw,
+      },
+      nowTickMs
+    );
+  }, [
+    transactions,
+    serverLimitStatus,
+    user?.id,
+    user?.phone,
+    platformSettings?.isDailyWithdrawalLimitEnabled,
+    platformSettings?.maxWithdrawal24h,
+    platformSettings?.maxWithdrawalsPer24h,
+    minWithdraw,
+    nowTickMs,
+  ]);
+
+  // Live 1-second countdown ticker while 24h cooldown is active
+  useEffect(() => {
+    if (!limitStatus24h.enabled || !limitStatus24h.nextUnlockAt) return;
+    const interval = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [limitStatus24h.enabled, limitStatus24h.nextUnlockAt]);
+
+  const is24hLimitLocked = limitStatus24h.enabled && limitStatus24h.isLocked;
+  const effectiveMaxWithdraw = useMemo(() => {
+    const walletBal = Number(user?.withdrawalBalance || 0);
+    if (limitStatus24h.enabled && limitStatus24h.remainingAmount24h !== null) {
+      return Math.max(0, Number(Math.min(walletBal, limitStatus24h.remainingAmount24h).toFixed(2)));
+    }
+    return walletBal;
+  }, [user?.withdrawalBalance, limitStatus24h.enabled, limitStatus24h.remainingAmount24h]);
+
+  const exceeds24hAmountNow =
+    limitStatus24h.enabled &&
+    limitStatus24h.remainingAmount24h !== null &&
+    numAmount > limitStatus24h.remainingAmount24h + 1e-6;
+
   const handleSaveBankOnly = async () => {
     if (!user) return;
     const cleanHolder = accountHolder.trim();
@@ -192,6 +308,16 @@ export const WithdrawModal: React.FC = () => {
       isSubmittingRef.current = false;
       return;
     }
+
+    if (limitStatus24h.enabled) {
+      const check24h = validateWithdrawalAgainst24hLimit(limitStatus24h, numAmount, minWithdraw, Date.now());
+      if (!check24h.allowed) {
+        showToast(check24h.error || '24-hour withdrawal limit reached. Please try again after 24 hours.', 'error');
+        isSubmittingRef.current = false;
+        return;
+      }
+    }
+
     if (numAmount > user.withdrawalBalance) {
       showToast('Requested amount exceeds current Withdrawal Balance', 'error');
       isSubmittingRef.current = false;
@@ -367,6 +493,36 @@ export const WithdrawModal: React.FC = () => {
           </div>
         )}
 
+        {/* 24-Hour Withdrawal Limit Cooldown Banner */}
+        {is24hLimitLocked && (
+          <div className="mt-3 p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-start gap-2.5 text-xs text-rose-200">
+            <Clock className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="flex-1 min-w-0">
+              <div className="font-bold text-rose-300">24-Hour Withdrawal Limit Reached</div>
+              <div className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                {limitStatus24h.lockReason === 'count' ? (
+                  <>
+                    You have used <strong>{limitStatus24h.usedCount24h}/{limitStatus24h.maxCount24h}</strong> allowed withdrawal
+                    {limitStatus24h.maxCount24h === 1 ? '' : 's'} in the last 24 hours.
+                  </>
+                ) : (
+                  <>
+                    You have withdrawn <strong>${limitStatus24h.usedAmount24h.toFixed(2)}</strong> out of the{' '}
+                    <strong>${limitStatus24h.maxAmount24h.toFixed(2)}</strong> 24-hour withdrawal limit.
+                  </>
+                )}{' '}
+                You can submit your next withdrawal once the 24-hour cooldown ends.
+              </div>
+              {limitStatus24h.retryAfterMs > 0 && (
+                <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/70 border border-rose-500/35 text-rose-300 font-mono text-[11px] font-extrabold tabular-nums">
+                  <Clock className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Next withdrawal unlocks in {formatCountdownClock(limitStatus24h.retryAfterMs)}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Balance Overview Card */}
         <div className="mt-4 p-4 rounded-2xl bg-gradient-to-r from-teal-900 via-emerald-800 to-teal-800 text-white shadow-lg border border-teal-500/30">
           <div className="flex justify-between items-center text-xs opacity-90">
@@ -382,6 +538,46 @@ export const WithdrawModal: React.FC = () => {
             <span>Minimum: <strong>${minWithdraw.toFixed(2)}</strong></span>
             <span>Fee: <strong>{feePercent}%</strong> {feePercent === 0 ? '(Free)' : ''}</span>
           </div>
+
+          {limitStatus24h.enabled && (
+            <div className="mt-2.5 pt-2.5 border-t border-white/15 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between text-teal-100">
+                <span className="inline-flex items-center gap-1 font-semibold">
+                  <Clock className="w-3.5 h-3.5 text-amber-300" />
+                  <span>24-Hour Limit</span>
+                </span>
+                <span className="font-mono font-bold text-white">
+                  {limitStatus24h.maxAmount24h > 0
+                    ? `$${limitStatus24h.usedAmount24h.toFixed(2)} / $${limitStatus24h.maxAmount24h.toFixed(2)}`
+                    : `${limitStatus24h.usedCount24h} / ${limitStatus24h.maxCount24h} times`}
+                </span>
+              </div>
+              {limitStatus24h.maxAmount24h > 0 && limitStatus24h.remainingAmount24h !== null && (
+                <>
+                  <div className="w-full h-1.5 rounded-full bg-black/30 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        is24hLimitLocked ? 'bg-rose-400' : 'bg-amber-300'
+                      }`}
+                      style={{
+                        width: `${Math.min(100, Math.round((limitStatus24h.usedAmount24h / Math.max(0.01, limitStatus24h.maxAmount24h)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-teal-100/90">
+                    <span>
+                      Remaining now: <strong className="text-amber-200 font-mono">${limitStatus24h.remainingAmount24h.toFixed(2)}</strong>
+                    </span>
+                    {limitStatus24h.maxCount24h > 0 && (
+                      <span>
+                        Count: <strong className="font-mono">{limitStatus24h.usedCount24h}/{limitStatus24h.maxCount24h}</strong>
+                      </span>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleWithdrawSubmit} className="mt-4 space-y-4">
@@ -391,26 +587,39 @@ export const WithdrawModal: React.FC = () => {
               <span>Withdrawal Amount ($)</span>
               <button
                 type="button"
-                onClick={() => setAmount((user?.withdrawalBalance || 0).toString())}
-                className="text-teal-400 hover:text-teal-300 font-bold hover:underline text-[11px]"
+                disabled={is24hLimitLocked}
+                onClick={() => setAmount(effectiveMaxWithdraw.toString())}
+                className="text-teal-400 hover:text-teal-300 font-bold hover:underline text-[11px] disabled:opacity-40 cursor-pointer"
               >
-                Withdraw All (${(user?.withdrawalBalance || 0).toFixed(2)})
+                {limitStatus24h.enabled && limitStatus24h.remainingAmount24h !== null && limitStatus24h.remainingAmount24h < (user?.withdrawalBalance || 0)
+                  ? `Max Allowed Now ($${effectiveMaxWithdraw.toFixed(2)})`
+                  : `Withdraw All ($${(user?.withdrawalBalance || 0).toFixed(2)})`}
               </button>
             </div>
-            <div className="flex items-center rounded-xl border border-slate-700 bg-slate-800/80 px-3.5 py-2.5 focus-within:border-teal-500 focus-within:ring-1 focus-within:ring-teal-500 transition-all">
+            <div className={`flex items-center rounded-xl border bg-slate-800/80 px-3.5 py-2.5 transition-all ${
+              exceeds24hAmountNow
+                ? 'border-rose-500 ring-1 ring-rose-500/50'
+                : 'border-slate-700 focus-within:border-teal-500 focus-within:ring-1 focus-within:ring-teal-500'
+            }`}>
               <span className="text-base font-bold text-teal-400 mr-2">$</span>
               <input
                 type="number"
                 step="0.01"
                 min={minWithdraw}
-                max={user?.withdrawalBalance || 0}
+                max={effectiveMaxWithdraw}
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder={`Enter amount (min $${minWithdraw})`}
-                className="w-full text-base font-bold outline-none bg-transparent text-white font-mono"
+                disabled={is24hLimitLocked}
+                className="w-full text-base font-bold outline-none bg-transparent text-white font-mono disabled:opacity-50"
                 required
               />
             </div>
+            {exceeds24hAmountNow && !is24hLimitLocked && limitStatus24h.remainingAmount24h !== null && (
+              <p className="text-[11px] text-amber-400 font-medium mt-1.5">
+                Maximum allowed in your remaining 24-hour limit is <strong>${limitStatus24h.remainingAmount24h.toFixed(2)}</strong>.
+              </p>
+            )}
           </div>
 
           {/* Bank Destination Header */}
@@ -593,7 +802,7 @@ export const WithdrawModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleSendOtp}
-                  disabled={otpCountdown > 0 || isSendingOtp || hasPendingWithdrawal || !isKycApproved}
+                  disabled={otpCountdown > 0 || isSendingOtp || hasPendingWithdrawal || !isKycApproved || is24hLimitLocked}
                   className="min-h-[44px] px-4 rounded-xl text-xs font-bold bg-teal-500/20 text-teal-300 border border-teal-500/35 hover:bg-teal-500/30 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
                 >
                   {isSendingOtp
@@ -631,9 +840,9 @@ export const WithdrawModal: React.FC = () => {
           {/* Submit Button */}
           <button
             type="submit"
-            disabled={isSubmitting || !isWithdrawAllowed || hasPendingWithdrawal || !isKycApproved}
+            disabled={isSubmitting || !isWithdrawAllowed || hasPendingWithdrawal || !isKycApproved || is24hLimitLocked}
             className={`w-full py-3.5 rounded-2xl font-bold text-white transition-all flex items-center justify-center gap-2 shadow-xl ${
-              hasPendingWithdrawal || !isKycApproved
+              hasPendingWithdrawal || !isKycApproved || is24hLimitLocked
                 ? 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-80'
                 : 'bg-gradient-to-r from-teal-600 via-emerald-600 to-teal-500 hover:from-teal-500 hover:to-emerald-500 active:scale-[0.99] shadow-teal-950/50 disabled:opacity-50 cursor-pointer'
             }`}
@@ -650,6 +859,16 @@ export const WithdrawModal: React.FC = () => {
               <span>Withdrawals Currently Paused by Admin</span>
             ) : hasPendingWithdrawal ? (
               <span>Previous Withdrawal Pending Approval (${Number(pendingWithdrawal?.amount || 0).toFixed(2)})</span>
+            ) : is24hLimitLocked ? (
+              <span className="inline-flex items-center gap-1.5 font-mono text-xs">
+                <Clock className="w-4 h-4 text-rose-400" />
+                <span>
+                  24h Limit Reached
+                  {limitStatus24h.retryAfterMs > 0
+                    ? ` · Unlocks in ${formatCountdownClock(limitStatus24h.retryAfterMs)}`
+                    : ''}
+                </span>
+              </span>
             ) : (
               <>
                 <ArrowDownToLine className="w-4 h-4" />

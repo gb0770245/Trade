@@ -246,7 +246,6 @@ const MainContent: React.FC = () => {
 
   return (
     <div className={`min-h-screen relative flex flex-col items-center justify-start overflow-x-hidden transition-colors duration-500 ${getRootThemeClasses()}`}>
-      {gmpQuotaBanner}
       {/* Animated Constellation Network Background */}
       <NetworkBackground theme={theme} />
 

@@ -1,5 +1,5 @@
-import { db, isSqlConfigured, initPostgresSchema } from './index.ts';
-export { initPostgresSchema };
+import { db, isSqlConfigured, initPostgresSchema, createPool, ensureTransactionsSchemaSafe } from './index.ts';
+export { initPostgresSchema, ensureTransactionsSchemaSafe };
 import {
   users,
   transactions,
@@ -334,38 +334,155 @@ export async function relinkUpline(userId: string, uplineCode: string) {
   }
 }
 
-// Fetch all transactions (for Admin)
+function parseBankDetailsSafe(raw: any): any {
+  if (!raw) return undefined;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function normalizePgTransactionRow(row: any): any {
+  if (!row || typeof row !== 'object') return null;
+  const rawSqlId = row.id !== undefined && row.id !== null && /^\d+$/.test(String(row.id)) ? Number(row.id) : undefined;
+  const txUid = row.tx_uid || row.txUid || row.original_id;
+  const canonicalId = txUid ? String(txUid).trim() : row.id !== undefined && row.id !== null ? String(row.id) : '';
+  const createdRaw = row.created_at ?? row.createdAt;
+  const createdAt = extractTxEpochMs({
+    createdAt: createdRaw !== undefined && createdRaw !== null ? Number(createdRaw) : undefined,
+    timestamp: row.timestamp,
+    id: canonicalId,
+    referenceNo: row.reference_no ?? row.referenceNo,
+  });
+
+  const normalized: any = {
+    id: canonicalId || `tx-${createdAt || Date.now()}`,
+    ...(rawSqlId ? { sqlId: rawSqlId } : {}),
+    userId: String(row.user_id ?? row.userId ?? '').trim(),
+    type: String(row.type ?? 'recharge').trim(),
+    amount: Number(row.amount ?? 0),
+    title: String(row.title ?? '').trim() || (row.type === 'withdraw' ? 'Bank Withdrawal' : 'Transaction'),
+    timestamp: String(row.timestamp ?? '').trim() || formatISTTimestamp(createdAt || Date.now()),
+    createdAt: createdAt || Date.now(),
+    status: String(row.status ?? 'completed').trim(),
+    referenceNo: String(row.reference_no ?? row.referenceNo ?? '').trim(),
+  };
+
+  const pm = row.payment_method ?? row.paymentMethod;
+  if (pm) normalized.paymentMethod = String(pm);
+  const fee = row.fee_amount ?? row.feeAmount;
+  if (fee !== undefined && fee !== null) normalized.feeAmount = Number(fee) || 0;
+  const net = row.net_amount ?? row.netAmount;
+  if (net !== undefined && net !== null) normalized.netAmount = Number(net) || 0;
+  const bank = parseBankDetailsSafe(row.bank_details ?? row.bankDetails);
+  if (bank) normalized.bankDetails = bank;
+  const balAfter = row.balance_after ?? row.balanceAfter;
+  if (balAfter !== undefined && balAfter !== null) normalized.balanceAfter = Number(balAfter);
+  const rechAfter = row.recharge_balance_after ?? row.rechargeBalanceAfter;
+  if (rechAfter !== undefined && rechAfter !== null) normalized.rechargeBalanceAfter = Number(rechAfter);
+  const wthAfter = row.withdrawal_balance_after ?? row.withdrawalBalanceAfter;
+  if (wthAfter !== undefined && wthAfter !== null) normalized.withdrawalBalanceAfter = Number(wthAfter);
+  const utr = row.utr_number ?? row.utrNumber;
+  if (utr) normalized.utrNumber = String(utr);
+  const rej = row.reject_reason ?? row.rejectReason;
+  if (rej) normalized.rejectReason = String(rej);
+  const phone = row.phone;
+  if (phone) normalized.phone = String(phone);
+  const upd = row.updated_at ?? row.updatedAt;
+  if (upd) normalized.updatedAt = String(upd);
+
+  return normalized;
+}
+
+// Fetch all transactions (for Admin) with resilient raw-SQL fallback so schema drift NEVER hides rows
 export async function getAllTransactionsFromDb() {
   if (!isSqlConfigured) return [];
   try {
-    return await db
-      .select()
-      .from(transactions)
-      .orderBy(desc(transactions.createdAt));
-  } catch (err) {
-    console.warn('Error fetching all transactions from DB:', err);
-    return [];
+    const pool = createPool();
+    const res = await pool.query(`SELECT * FROM transactions ORDER BY COALESCE(created_at, 0) DESC, id DESC`);
+    return (res.rows || []).map((r) => normalizePgTransactionRow(r)).filter(Boolean);
+  } catch (err: any) {
+    console.warn('[PostgreSQL] Primary SELECT * FROM transactions failed, retrying after schema check:', err?.message || err);
+    try {
+      await ensureTransactionsSchemaSafe();
+      const pool = createPool();
+      const res = await pool.query(`SELECT * FROM transactions ORDER BY id DESC`);
+      return (res.rows || []).map((r) => normalizePgTransactionRow(r)).filter(Boolean);
+    } catch (retryErr: any) {
+      console.warn('[PostgreSQL] Fallback getAllTransactionsFromDb error:', retryErr?.message || retryErr);
+      try {
+        return await db.select().from(transactions).orderBy(desc(transactions.createdAt));
+      } catch {
+        return [];
+      }
+    }
   }
 }
 
-// Fetch transactions for a user
-export async function getUserTransactions(userId: string) {
+// Fetch archived transactions (for Admin History Recovery)
+export async function getArchivedTransactionsFromDb() {
   if (!isSqlConfigured) return [];
   try {
-    const cleanId = String(userId).trim();
-    return await db
-      .select()
-      .from(transactions)
-      .where(eq(transactions.userId, cleanId))
-      .orderBy(desc(transactions.createdAt));
+    const pool = createPool();
+    const res = await pool.query(`SELECT * FROM transactions_archive ORDER BY COALESCE(created_at, 0) DESC, archive_id DESC`);
+    const out: any[] = [];
+    for (const row of res.rows || []) {
+      if (row.raw_json && typeof row.raw_json === 'object') {
+        out.push(normalizePgTransactionRow({ ...row, ...row.raw_json }));
+      } else {
+        out.push(normalizePgTransactionRow(row));
+      }
+    }
+    return out.filter(Boolean);
   } catch {
     return [];
   }
 }
 
-// Insert transaction
+// Fetch transactions for a user (with resilient raw-SQL fallback)
+export async function getUserTransactions(userId: string) {
+  if (!isSqlConfigured) return [];
+  const cleanId = String(userId).trim();
+  if (!cleanId) return [];
+  try {
+    const pool = createPool();
+    const res = await pool.query(
+      `SELECT * FROM transactions WHERE user_id = $1 OR phone = $1 ORDER BY COALESCE(created_at, 0) DESC, id DESC`,
+      [cleanId]
+    );
+    return (res.rows || []).map((r) => normalizePgTransactionRow(r)).filter(Boolean);
+  } catch {
+    try {
+      const pool = createPool();
+      const res = await pool.query(
+        `SELECT * FROM transactions WHERE user_id = $1 ORDER BY id DESC`,
+        [cleanId]
+      );
+      return (res.rows || []).map((r) => normalizePgTransactionRow(r)).filter(Boolean);
+    } catch {
+      try {
+        return await db
+          .select()
+          .from(transactions)
+          .where(eq(transactions.userId, cleanId))
+          .orderBy(desc(transactions.createdAt));
+      } catch {
+        return [];
+      }
+    }
+  }
+}
+
+// Insert transaction (with schema self-heal & raw-SQL fallback so withdrawals are NEVER silently dropped)
 export async function createTransaction(tx: {
+  id?: string;
   userId: string;
+  phone?: string;
   type: string;
   amount: number;
   title: string;
@@ -373,6 +490,8 @@ export async function createTransaction(tx: {
   createdAt?: number;
   status?: string;
   referenceNo?: string;
+  utrNumber?: string;
+  rejectReason?: string;
   paymentMethod?: string;
   feeAmount?: number;
   netAmount?: number;
@@ -380,57 +499,112 @@ export async function createTransaction(tx: {
   balanceAfter?: number;
   rechargeBalanceAfter?: number;
   withdrawalBalanceAfter?: number;
+  updatedAt?: string;
 }) {
   if (!isSqlConfigured) return null;
-  try {
-    const refNo = tx.referenceNo || `TX${Date.now()}${Math.floor(1000 + Math.random() * 9000)}`;
+  const refNo = String(tx.referenceNo || `TX${Date.now()}${Math.floor(1000 + Math.random() * 9000)}`).trim();
+  const resolvedCreatedAt = extractTxEpochMs(tx) || Date.now();
+  const resolvedTimestamp = /\bIST$/i.test(String(tx.timestamp || '').trim())
+    ? String(tx.timestamp).trim()
+    : formatISTTimestamp(resolvedCreatedAt);
+  const txUid = tx.id && !/^\d+$/.test(String(tx.id).trim()) ? String(tx.id).trim() : null;
 
+  const attemptInsert = async () => {
+    const pool = createPool();
     if (tx.referenceNo) {
-      const existing = await db
-        .select()
-        .from(transactions)
-        .where(eq(transactions.referenceNo, tx.referenceNo))
-        .limit(1);
-      if (existing && existing.length > 0) {
-        return existing[0];
+      const existingRes = await pool.query(
+        `SELECT * FROM transactions WHERE reference_no = $1 LIMIT 1`,
+        [refNo]
+      );
+      if (existingRes.rows && existingRes.rows.length > 0) {
+        return normalizePgTransactionRow(existingRes.rows[0]);
       }
     }
 
-    const resolvedCreatedAt = extractTxEpochMs(tx) || Date.now();
-    const resolvedTimestamp = /\bIST$/i.test(String(tx.timestamp || '').trim())
-      ? String(tx.timestamp).trim()
-      : formatISTTimestamp(resolvedCreatedAt);
+    const insertRes = await pool.query(
+      `INSERT INTO transactions (
+        user_id, type, amount, title, timestamp, created_at, status, reference_no,
+        payment_method, fee_amount, net_amount, bank_details,
+        balance_after, recharge_balance_after, withdrawal_balance_after,
+        utr_number, reject_reason, updated_at, phone, tx_uid
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12,
+        $13, $14, $15,
+        $16, $17, $18, $19, $20
+      ) RETURNING *`,
+      [
+        String(tx.userId).trim(),
+        String(tx.type || 'recharge').trim(),
+        Number(tx.amount) || 0,
+        String(tx.title || 'Transaction'),
+        resolvedTimestamp,
+        resolvedCreatedAt,
+        String(tx.status || 'completed').trim(),
+        refNo,
+        tx.paymentMethod || null,
+        Number(tx.feeAmount) || 0,
+        Number(tx.netAmount) || Number(tx.amount) || 0,
+        tx.bankDetails ? JSON.stringify(tx.bankDetails) : null,
+        tx.balanceAfter !== undefined && tx.balanceAfter !== null ? Number(tx.balanceAfter) : null,
+        tx.rechargeBalanceAfter !== undefined && tx.rechargeBalanceAfter !== null
+          ? Number(tx.rechargeBalanceAfter)
+          : null,
+        tx.withdrawalBalanceAfter !== undefined && tx.withdrawalBalanceAfter !== null
+          ? Number(tx.withdrawalBalanceAfter)
+          : null,
+        tx.utrNumber ? String(tx.utrNumber).trim() : null,
+        tx.rejectReason ? String(tx.rejectReason).trim() : null,
+        tx.updatedAt || new Date().toISOString(),
+        tx.phone ? String(tx.phone).trim() : null,
+        txUid,
+      ]
+    );
+    return insertRes.rows?.[0] ? normalizePgTransactionRow(insertRes.rows[0]) : null;
+  };
 
-    const result = await db
-      .insert(transactions)
-      .values({
-        userId: String(tx.userId).trim(),
-        type: tx.type,
-        amount: Number(tx.amount) || 0,
-        title: tx.title,
-        timestamp: resolvedTimestamp,
-        createdAt: resolvedCreatedAt,
-        status: tx.status || 'completed',
-        referenceNo: refNo,
-        paymentMethod: tx.paymentMethod || null,
-        feeAmount: Number(tx.feeAmount) || 0,
-        netAmount: Number(tx.netAmount) || Number(tx.amount) || 0,
-        bankDetails: tx.bankDetails || null,
-        balanceAfter: tx.balanceAfter !== undefined && tx.balanceAfter !== null ? Number(tx.balanceAfter) : null,
-        rechargeBalanceAfter:
-          tx.rechargeBalanceAfter !== undefined && tx.rechargeBalanceAfter !== null
-            ? Number(tx.rechargeBalanceAfter)
-            : null,
-        withdrawalBalanceAfter:
-          tx.withdrawalBalanceAfter !== undefined && tx.withdrawalBalanceAfter !== null
-            ? Number(tx.withdrawalBalanceAfter)
-            : null,
-      })
-      .returning();
-    return result[0];
-  } catch (err) {
-    console.warn('Error creating transaction in DB:', err);
-    return null;
+  try {
+    return await attemptInsert();
+  } catch (err: any) {
+    console.warn('[PostgreSQL] createTransaction failed, healing schema & retrying:', err?.message || err);
+    try {
+      await ensureTransactionsSchemaSafe();
+      return await attemptInsert();
+    } catch (retryErr: any) {
+      console.error('[PostgreSQL] createTransaction retry failed, trying Drizzle fallback:', retryErr?.message || retryErr);
+      try {
+        const result = await db
+          .insert(transactions)
+          .values({
+            userId: String(tx.userId).trim(),
+            type: tx.type,
+            amount: Number(tx.amount) || 0,
+            title: tx.title,
+            timestamp: resolvedTimestamp,
+            createdAt: resolvedCreatedAt,
+            status: tx.status || 'completed',
+            referenceNo: refNo,
+            paymentMethod: tx.paymentMethod || null,
+            feeAmount: Number(tx.feeAmount) || 0,
+            netAmount: Number(tx.netAmount) || Number(tx.amount) || 0,
+            bankDetails: tx.bankDetails || null,
+            balanceAfter: tx.balanceAfter !== undefined && tx.balanceAfter !== null ? Number(tx.balanceAfter) : null,
+            rechargeBalanceAfter:
+              tx.rechargeBalanceAfter !== undefined && tx.rechargeBalanceAfter !== null
+                ? Number(tx.rechargeBalanceAfter)
+                : null,
+            withdrawalBalanceAfter:
+              tx.withdrawalBalanceAfter !== undefined && tx.withdrawalBalanceAfter !== null
+                ? Number(tx.withdrawalBalanceAfter)
+                : null,
+          })
+          .returning();
+        return result[0] || null;
+      } catch (finalErr) {
+        console.error('[PostgreSQL] Fatal createTransaction failure:', finalErr);
+        return null;
+      }
+    }
   }
 }
 
@@ -667,12 +841,68 @@ export async function purgeAllOrdersFromDb(): Promise<void> {
   }
 }
 
-// Purge all transactions from Cloud SQL PostgreSQL
+// Archive all transactions into transactions_archive before any purge (safety net so history can always be recovered)
+export async function archiveAllTransactionsInDb(): Promise<number> {
+  if (!isSqlConfigured) return 0;
+  try {
+    await ensureTransactionsSchemaSafe();
+    const pool = createPool();
+    const rows = await getAllTransactionsFromDb();
+    let archived = 0;
+    for (const tx of rows) {
+      try {
+        await pool.query(
+          `INSERT INTO transactions_archive (
+            original_id, user_id, type, amount, title, timestamp, created_at, status,
+            reference_no, payment_method, fee_amount, net_amount, bank_details,
+            balance_after, recharge_balance_after, withdrawal_balance_after,
+            utr_number, reject_reason, phone, raw_json
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11, $12, $13,
+            $14, $15, $16,
+            $17, $18, $19, $20
+          )`,
+          [
+            String(tx.id || ''),
+            String(tx.userId || ''),
+            String(tx.type || 'recharge'),
+            Number(tx.amount) || 0,
+            String(tx.title || ''),
+            String(tx.timestamp || ''),
+            Number(tx.createdAt) || Date.now(),
+            String(tx.status || 'completed'),
+            String(tx.referenceNo || ''),
+            tx.paymentMethod || null,
+            Number(tx.feeAmount) || 0,
+            Number(tx.netAmount) || 0,
+            tx.bankDetails ? JSON.stringify(tx.bankDetails) : null,
+            tx.balanceAfter !== undefined && tx.balanceAfter !== null ? Number(tx.balanceAfter) : null,
+            tx.rechargeBalanceAfter !== undefined && tx.rechargeBalanceAfter !== null ? Number(tx.rechargeBalanceAfter) : null,
+            tx.withdrawalBalanceAfter !== undefined && tx.withdrawalBalanceAfter !== null ? Number(tx.withdrawalBalanceAfter) : null,
+            tx.utrNumber || null,
+            tx.rejectReason || null,
+            tx.phone || null,
+            JSON.stringify(tx),
+          ]
+        );
+        archived++;
+      } catch {}
+    }
+    return archived;
+  } catch (err) {
+    console.warn('[PostgreSQL] archiveAllTransactionsInDb note:', err);
+    return 0;
+  }
+}
+
+// Purge all transactions from Cloud SQL PostgreSQL (automatically archives first for recovery safety)
 export async function purgeAllTransactionsFromDb(): Promise<void> {
   if (!isSqlConfigured) return;
   try {
+    await archiveAllTransactionsInDb();
     await db.delete(transactions);
-    console.log('[PostgreSQL] Successfully purged all transactions from DB');
+    console.log('[PostgreSQL] Archived and purged transactions from main table.');
   } catch (err) {
     console.warn('Error purging transactions from DB:', err);
   }

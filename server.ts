@@ -12,6 +12,7 @@ import {
   relinkUpline,
   getUserTransactions,
   getAllTransactionsFromDb,
+  getArchivedTransactionsFromDb,
   createTransaction,
   findTransactionsInDbByIdentifiers,
   updateTransactionStatusInDb,
@@ -37,10 +38,15 @@ import {
   purgeAllTransactionsFromDb,
   resetAllUsersBalancesInDb,
   initPostgresSchema,
+  ensureTransactionsSchemaSafe,
   formatISTTimestamp,
   extractTxEpochMs,
   normalizeTxTimestampIST,
 } from './src/db/queries.ts';
+import {
+  evaluateWithdrawal24hLimit,
+  validateWithdrawalAgainst24hLimit,
+} from './src/utils/withdrawalLimits.ts';
 import {
   getSqliteDb,
   upsertOrderInSql,
@@ -148,6 +154,7 @@ import {
   markRechargeSettledInSql,
   updateTransactionStatusInSql,
   buildRechargeGuardKeys,
+  getArchivedTransactionsFromSql,
   purgeAllTransactionsFromSql,
 } from './src/db/sqliteTransactions.ts';
 import {
@@ -290,6 +297,9 @@ const DEFAULT_SERVER_PLATFORM_SETTINGS: Record<string, any> = {
   showUpiVpaDetails: true,
   minRecharge: 0.01,
   minWithdrawal: 2,
+  isDailyWithdrawalLimitEnabled: false,
+  maxWithdrawal24h: 50,
+  maxWithdrawalsPer24h: 0,
   withdrawalFeePercent: 5,
   isWithdrawalEnabled: true,
   isRechargeEnabled: true,
@@ -427,6 +437,17 @@ function saveServerPlatformSettings(next: Record<string, any>): Record<string, a
   if ('tier1Commission' in next) nextNormalized.tier1Commission = parseRate(next.tier1Commission, Number(current.tier1Commission ?? 10));
   if ('tier2Commission' in next) nextNormalized.tier2Commission = parseRate(next.tier2Commission, Number(current.tier2Commission ?? 3));
   if ('tier3Commission' in next) nextNormalized.tier3Commission = parseRate(next.tier3Commission, Number(current.tier3Commission ?? 1));
+  if ('isDailyWithdrawalLimitEnabled' in next) {
+    nextNormalized.isDailyWithdrawalLimitEnabled = Boolean(next.isDailyWithdrawalLimitEnabled);
+  }
+  if ('maxWithdrawal24h' in next) {
+    const rawMax24h = Number(next.maxWithdrawal24h);
+    nextNormalized.maxWithdrawal24h = Number.isFinite(rawMax24h) && rawMax24h >= 0 ? Number(rawMax24h.toFixed(2)) : Number(current.maxWithdrawal24h ?? 50);
+  }
+  if ('maxWithdrawalsPer24h' in next) {
+    const rawCount24h = Number(next.maxWithdrawalsPer24h);
+    nextNormalized.maxWithdrawalsPer24h = Number.isFinite(rawCount24h) && rawCount24h >= 0 ? Math.floor(rawCount24h) : Number(current.maxWithdrawalsPer24h ?? 0);
+  }
 
   if ('adMobPlacements' in next && next.adMobPlacements && typeof next.adMobPlacements === 'object') {
     nextNormalized.adMobPlacements = {
@@ -2185,10 +2206,66 @@ app.post(['/api/user/save', '/api/user/update'], async (req, res) => {
   }
 });
 
+// API Route: Authoritative 24-Hour Withdrawal Limit Status for a User
+app.get('/api/user/withdrawal-limit-status', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    const cleanUserId = String(req.query.userId || '').trim();
+    const cleanPhone = String(req.query.phone || '').trim();
+    if (!cleanUserId && !cleanPhone) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required' });
+    }
+
+    const liveSettings = loadServerPlatformSettings();
+    let user = getUserByIdOrPhoneFromSql(cleanUserId || cleanPhone);
+    const resolvedId = user?.id || cleanUserId;
+    const resolvedPhone = user?.phone || cleanPhone;
+
+    const serverTxs = loadServerTransactions();
+    const sqlUserTxs = resolvedId ? getTransactionsForUserFromSql(resolvedId) : [];
+    let dbUserTxs: any[] = [];
+    try {
+      if (resolvedId) {
+        dbUserTxs = await getUserTransactions(resolvedId);
+      }
+    } catch {}
+
+    const combinedTxs = [
+      ...serverTxs,
+      ...(Array.isArray(sqlUserTxs) ? sqlUserTxs : []),
+      ...(Array.isArray(dbUserTxs) ? dbUserTxs : []),
+    ];
+
+    const nowMs = Date.now();
+    const status = evaluateWithdrawal24hLimit(
+      combinedTxs,
+      resolvedId,
+      resolvedPhone,
+      {
+        isDailyWithdrawalLimitEnabled: Boolean(liveSettings.isDailyWithdrawalLimitEnabled),
+        maxWithdrawal24h: Number(liveSettings.maxWithdrawal24h) || 0,
+        maxWithdrawalsPer24h: Number(liveSettings.maxWithdrawalsPer24h) || 0,
+        minWithdrawal: Number(liveSettings.minWithdrawal) || 2,
+      },
+      nowMs
+    );
+
+    return res.json({
+      success: true,
+      serverTimeMs: nowMs,
+      status,
+    });
+  } catch (err: any) {
+    console.error('[Withdrawal 24h Status Error]:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to check 24h withdrawal status' });
+  }
+});
+
 // API Route: Authoritative Atomic User Withdrawal (SQLite BEGIN IMMEDIATE + Pending Check + Persistent Ledger)
 const withdrawRequestLocks = new Set<string>();
 
 app.post('/api/user/withdraw', async (req, res) => {
+  await waitForBootCloudSync();
   const { userId, amount, bankDetails } = req.body || {};
   const cleanUserId = String(userId || '').trim();
   if (!cleanUserId) {
@@ -2280,12 +2357,17 @@ app.post('/api/user/withdraw', async (req, res) => {
     };
 
     const serverTxs = loadServerTransactions();
+    const sqlUserTxs = getTransactionsForUserFromSql(user.id);
     let dbUserTxs: any[] = [];
     try {
       dbUserTxs = await getUserTransactions(user.id);
     } catch {}
 
-    const allUserTxs = [...serverTxs, ...(Array.isArray(dbUserTxs) ? dbUserTxs : [])];
+    const allUserTxs = [
+      ...serverTxs,
+      ...(Array.isArray(sqlUserTxs) ? sqlUserTxs : []),
+      ...(Array.isArray(dbUserTxs) ? dbUserTxs : []),
+    ];
     const hasPending = allUserTxs.some(
       (t) => t && t.type === 'withdraw' && t.status === 'processing' && matchesTargetUser(t.userId)
     );
@@ -2304,6 +2386,31 @@ app.post('/api/user/withdraw', async (req, res) => {
       return res.status(429).json({
         success: false,
         error: 'Withdrawal request already received. Processing...',
+      });
+    }
+
+    // Strict Server-Side Rolling 24-Hour Withdrawal Limit Enforcement
+    const limitStatus24h = evaluateWithdrawal24hLimit(
+      allUserTxs,
+      user.id,
+      user.phone,
+      {
+        isDailyWithdrawalLimitEnabled: Boolean(liveSettings.isDailyWithdrawalLimitEnabled),
+        maxWithdrawal24h: Number(liveSettings.maxWithdrawal24h) || 0,
+        maxWithdrawalsPer24h: Number(liveSettings.maxWithdrawalsPer24h) || 0,
+        minWithdrawal: minWth,
+      },
+      nowMs
+    );
+    const limitValidation24h = validateWithdrawalAgainst24hLimit(limitStatus24h, reqAmount, minWth, nowMs);
+    if (!limitValidation24h.allowed) {
+      return res.status(400).json({
+        success: false,
+        code: 'WITHDRAWAL_24H_LIMIT_REACHED',
+        error: limitValidation24h.error || '24-hour withdrawal limit reached. Please try again after 24 hours.',
+        limitStatus: limitStatus24h,
+        nextUnlockAt: limitValidation24h.nextUnlockAt ?? limitStatus24h.nextUnlockAt,
+        retryAfterMs: limitValidation24h.retryAfterMs ?? limitStatus24h.retryAfterMs,
       });
     }
 
@@ -2471,7 +2578,20 @@ app.post('/api/user/withdraw', async (req, res) => {
     const backupTxs = loadServerTransactions();
     backupTxs.unshift(newTx);
     saveServerTransactions(backupTxs);
-    await createTransaction(newTx).catch(() => {});
+    try {
+      upsertTransactionInSql(newTx);
+    } catch (sqlTxErr: any) {
+      console.warn('[Atomic Withdrawal] SQLite ledger write note:', sqlTxErr?.message || sqlTxErr);
+    }
+    const createdPgTx = await createTransaction(newTx).catch((pgErr: any) => {
+      console.error('[Atomic Withdrawal] PostgreSQL transaction write error:', pgErr?.message || pgErr);
+      return null;
+    });
+    if (createdPgTx?.sqlId) {
+      try {
+        upsertTransactionInSql({ ...newTx, sqlId: createdPgTx.sqlId });
+      } catch {}
+    }
 
     if (isWithdrawOtpRequired && userCleanPhone) {
       consumeOtpAfterAction(userCleanPhone, reqOtp);
@@ -7810,7 +7930,8 @@ function mergeTxListsForRead(backupTxs: any[], dbTxs: any[]): any[] {
       const uId = String(tx.userId || '').trim();
       const amt = Number(tx.amount || 0).toFixed(2);
       const ref = String(tx.referenceNo || '').trim();
-      const timeBucket = Math.floor((Number(tx.createdAt) || Date.now()) / 45000);
+      const txEpoch = extractTxEpochMs(tx);
+      const timeBucket = txEpoch > 1600000000000 ? Math.floor(txEpoch / 45000) : String(tx.id || Date.now());
       const dedupeKey = ref || `${uId}_${amt}_${timeBucket}`;
 
       if (withdrawMap.has(dedupeKey)) {
@@ -7841,14 +7962,37 @@ function mergeTxListsForRead(backupTxs: any[], dbTxs: any[]): any[] {
     .sort((a: any, b: any) => extractTxEpochMs(b) - extractTxEpochMs(a));
 }
 
+// Helper: Persist a unified transaction list across SQLite ledger & disk backup without losing records
+function persistMergedTransactionsLocally(mergedTxs: any[]): void {
+  if (!Array.isArray(mergedTxs) || mergedTxs.length === 0) return;
+  try {
+    initSqliteTransactionsTable();
+    for (const tx of mergedTxs) {
+      if (tx && (tx.id || tx.referenceNo)) {
+        try {
+          upsertTransactionInSql(tx);
+        } catch {}
+      }
+    }
+    saveServerTransactions(mergedTxs);
+  } catch (err: any) {
+    console.warn('[Transactions Local Sync] Warning:', err?.message || err);
+  }
+}
+
 // API Route: Get all transactions (for Admin) from Cloud SQL, SQLite & backup
 app.get(['/api/cloudsql/transactions', '/api/admin/transactions'], async (_req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteTransactionsTable();
     const dbTxs = await getAllTransactionsFromDb();
     const sqlTxs = getAllTransactionsFromSql();
     const backupTxs = loadServerTransactions();
     const merged = mergeTxListsForRead(backupTxs, [...sqlTxs, ...dbTxs]);
+
+    if (merged.length > sqlTxs.length || merged.length > backupTxs.length) {
+      persistMergedTransactionsLocally(merged);
+    }
 
     return res.json({ success: true, count: merged.length, transactions: merged });
   } catch (err: any) {
@@ -7856,9 +8000,160 @@ app.get(['/api/cloudsql/transactions', '/api/admin/transactions'], async (_req, 
   }
 });
 
+// API Route: Browser-cache automatic recovery bridge (restores any genuine local/cached transactions missing from server)
+app.post('/api/cloudsql/transactions/recover-batch', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSqliteTransactionsTable();
+    const incoming = Array.isArray(req.body?.transactions) ? req.body.transactions : [];
+    const validIncoming = incoming
+      .filter(
+        (t: any) =>
+          t &&
+          typeof t === 'object' &&
+          t.userId &&
+          t.type &&
+          Number.isFinite(Number(t.amount)) &&
+          (t.id || t.referenceNo)
+      )
+      .slice(0, 1500)
+      .map((t: any) => {
+        const epoch = extractTxEpochMs(t) || Date.now();
+        return normalizeTxTimestampIST({
+          ...t,
+          id: String(t.id || t.referenceNo || `tx-${epoch}`).trim(),
+          userId: String(t.userId).trim(),
+          type: String(t.type).trim(),
+          amount: Number(t.amount) || 0,
+          createdAt: epoch,
+          timestamp: t.timestamp || formatISTTimestamp(epoch),
+          status: String(t.status || (t.type === 'withdraw' ? 'processing' : 'completed')).trim(),
+          referenceNo: String(t.referenceNo || t.id || `TX${epoch}`).trim(),
+        });
+      });
+
+    if (validIncoming.length === 0) {
+      return res.json({ success: true, restoredCount: 0, restoredWithdrawals: 0 });
+    }
+
+    const dbTxs = await getAllTransactionsFromDb();
+    const sqlTxs = getAllTransactionsFromSql();
+    const backupTxs = loadServerTransactions();
+    const beforeMerged = mergeTxListsForRead(backupTxs, [...sqlTxs, ...dbTxs]);
+    const existingKeys = new Set<string>();
+    for (const et of beforeMerged) {
+      if (et.id) existingKeys.add(`id:${String(et.id).trim()}`);
+      if (et.referenceNo) existingKeys.add(`ref:${String(et.referenceNo).trim()}`);
+    }
+
+    const missingToRestore = validIncoming.filter((t: any) => {
+      const hasId = t.id && existingKeys.has(`id:${String(t.id).trim()}`);
+      const hasRef = t.referenceNo && existingKeys.has(`ref:${String(t.referenceNo).trim()}`);
+      return !hasId && !hasRef;
+    });
+
+    let restoredCount = 0;
+    let restoredWithdrawals = 0;
+    if (missingToRestore.length > 0) {
+      for (const tx of missingToRestore) {
+        try {
+          upsertTransactionInSql(tx);
+          if (isSqlConfigured) {
+            await createTransaction(tx).catch(() => {});
+          }
+          restoredCount++;
+          if (tx.type === 'withdraw') restoredWithdrawals++;
+        } catch {}
+      }
+      const afterMerged = mergeTxListsForRead(beforeMerged, missingToRestore);
+      saveServerTransactions(afterMerged);
+    }
+
+    return res.json({
+      success: true,
+      restoredCount,
+      restoredWithdrawals,
+      totalTransactions: beforeMerged.length + restoredCount,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Batch recovery failed' });
+  }
+});
+
+// API Route: Admin Comprehensive Transaction & Withdrawal History Recovery + Sync
+app.post('/api/admin/transactions/recover-sync', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSqliteTransactionsTable();
+    if (isSqlConfigured) {
+      await ensureTransactionsSchemaSafe();
+    }
+
+    const browserTxs = Array.isArray(req.body?.cachedTransactions)
+      ? req.body.cachedTransactions.filter(
+          (t: any) => t && typeof t === 'object' && t.userId && t.type && (t.id || t.referenceNo)
+        )
+      : [];
+
+    const dbTxs = await getAllTransactionsFromDb();
+    const pgArchivedTxs = await getArchivedTransactionsFromDb();
+    const sqlTxs = getAllTransactionsFromSql();
+    const sqlArchivedTxs = getArchivedTransactionsFromSql();
+    const backupTxs = loadServerTransactions();
+
+    const unified = mergeTxListsForRead(
+      [...backupTxs, ...sqlArchivedTxs, ...browserTxs],
+      [...sqlTxs, ...dbTxs, ...pgArchivedTxs]
+    );
+
+    // Hydrate every unified record into SQLite & disk backup
+    persistMergedTransactionsLocally(unified);
+
+    // Backfill any records missing in PostgreSQL
+    let pushedToPostgres = 0;
+    if (isSqlConfigured && unified.length > 0) {
+      const existingPgRefs = new Set<string>(
+        dbTxs.map((t: any) => String(t.referenceNo || '').trim()).filter(Boolean)
+      );
+      for (const tx of unified) {
+        const ref = String(tx.referenceNo || '').trim();
+        if (!ref || !existingPgRefs.has(ref)) {
+          const saved = await createTransaction(tx).catch(() => null);
+          if (saved) {
+            pushedToPostgres++;
+            if (ref) existingPgRefs.add(ref);
+          }
+        }
+      }
+    }
+
+    const withdrawals = unified.filter((t: any) => t.type === 'withdraw');
+    return res.json({
+      success: true,
+      postgresConnected: isSqlConfigured,
+      sources: {
+        postgresLive: dbTxs.length,
+        postgresArchive: pgArchivedTxs.length,
+        sqliteLive: sqlTxs.length,
+        sqliteArchive: sqlArchivedTxs.length,
+        diskBackup: backupTxs.length,
+        browserCache: browserTxs.length,
+      },
+      pushedToPostgres,
+      totalTransactions: unified.length,
+      totalWithdrawals: withdrawals.length,
+      transactions: unified,
+    });
+  } catch (err: any) {
+    console.error('[Admin Transaction Recovery Error]:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Transaction recovery sync failed' });
+  }
+});
+
 // API Route: Transactions history for a specific user
 app.get('/api/cloudsql/transactions/:userId', async (req, res) => {
   try {
+    await waitForBootCloudSync();
     initSqliteTransactionsTable();
     const { userId } = req.params;
     const cleanId = String(userId).trim();
@@ -7921,6 +8216,37 @@ app.post('/api/cloudsql/transactions', async (req, res) => {
       );
       if (existingRecent) {
         return res.json({ success: true, transaction: existingRecent, message: 'Existing withdrawal returned (anti-duplicate)' });
+      }
+
+      const liveSettingsForTx = loadServerPlatformSettings();
+      if (liveSettingsForTx.isDailyWithdrawalLimitEnabled) {
+        const sqlTxsForLimit = getTransactionsForUserFromSql(cleanUserId);
+        const nowForTx = Date.now();
+        const txLimitStatus = evaluateWithdrawal24hLimit(
+          [...backupTxs, ...(Array.isArray(sqlTxsForLimit) ? sqlTxsForLimit : [])],
+          cleanUserId,
+          tx.phone,
+          {
+            isDailyWithdrawalLimitEnabled: true,
+            maxWithdrawal24h: Number(liveSettingsForTx.maxWithdrawal24h) || 0,
+            maxWithdrawalsPer24h: Number(liveSettingsForTx.maxWithdrawalsPer24h) || 0,
+            minWithdrawal: Number(liveSettingsForTx.minWithdrawal) || 2,
+          },
+          nowForTx
+        );
+        const txLimitCheck = validateWithdrawalAgainst24hLimit(
+          txLimitStatus,
+          Number(tx.amount) || 0,
+          Number(liveSettingsForTx.minWithdrawal) || 2,
+          nowForTx
+        );
+        if (!txLimitCheck.allowed) {
+          return res.status(400).json({
+            success: false,
+            code: 'WITHDRAWAL_24H_LIMIT_REACHED',
+            error: txLimitCheck.error || '24-hour withdrawal limit reached.',
+          });
+        }
       }
     }
 
@@ -8214,6 +8540,9 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
         }
       }
       if (dirty) saveServerTransactions(backupTxs);
+      try {
+        upsertTransactionInSql({ ...settledMatch, status: targetStatus, updatedAt: new Date().toISOString() });
+      } catch {}
 
       if (action === 'approve' && targetStatus === 'completed') {
         return res.json({
@@ -8248,7 +8577,7 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
           : basePm || (finalUtr ? `UTR: ${finalUtr}` : undefined);
 
       // 1. Update ALL matching rows in Cloud SQL (preserve original referenceNo like WTH... so keys never split!)
-      await updateTransactionStatusInDb(cleanId, 'completed', {
+      const dbApproved = await updateTransactionStatusInDb(cleanId, 'completed', {
         originalReferenceNo,
         paymentMethod: nextPm,
         identifiers: Array.from(candidateIds),
@@ -8309,6 +8638,12 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
         backupTxs.unshift(updatedTx);
       }
       saveServerTransactions(backupTxs);
+      try {
+        upsertTransactionInSql(updatedTx);
+      } catch {}
+      if (!dbApproved && isSqlConfigured) {
+        await createTransaction(updatedTx).catch(() => {});
+      }
 
       return res.json({
         success: true,
@@ -8362,7 +8697,7 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
         : {};
 
       // 2. Update ALL matching rows in Cloud SQL with refunded balanceAfter snapshot
-      await updateTransactionStatusInDb(cleanId, 'rejected', {
+      const dbRejected = await updateTransactionStatusInDb(cleanId, 'rejected', {
         originalReferenceNo,
         reason: rejectMsg,
         identifiers: Array.from(candidateIds),
@@ -8422,6 +8757,12 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
         backupTxs.unshift(updatedTx);
       }
       saveServerTransactions(backupTxs);
+      try {
+        upsertTransactionInSql(updatedTx);
+      } catch {}
+      if (!dbRejected && isSqlConfigured) {
+        await createTransaction(updatedTx).catch(() => {});
+      }
 
       return res.json({
         success: true,
@@ -12161,6 +12502,8 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
 }
 
 // Helper: Server-side Google Geocoding API v4 Reverse Geocoding (avoids client CORS & protects quota)
+let geocodeQuotaBackoffUntilMs = 0;
+
 async function reverseGeocodeCoordinatesServer(
   lat: number,
   lng: number
@@ -12168,6 +12511,9 @@ async function reverseGeocodeCoordinatesServer(
   const apiKey = String(process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '').trim();
   if (!apiKey) {
     return { address: '', quotaExceeded: false };
+  }
+  if (Date.now() < geocodeQuotaBackoffUntilMs) {
+    return { address: '', quotaExceeded: true };
   }
   try {
     const url = new URL('https://geocode.googleapis.com/v4/geocode/location');
@@ -12185,11 +12531,13 @@ async function reverseGeocodeCoordinatesServer(
     });
 
     if (response.status === 429) {
+      geocodeQuotaBackoffUntilMs = Date.now() + 15 * 60 * 1000;
       return { address: '', quotaExceeded: true };
     }
 
     const data: any = await response.json().catch(() => null);
     if (data?.error?.status === 'RESOURCE_EXHAUSTED') {
+      geocodeQuotaBackoffUntilMs = Date.now() + 15 * 60 * 1000;
       return { address: '', quotaExceeded: true };
     }
     if (!response.ok || !Array.isArray(data?.results) || data.results.length === 0) {
@@ -13700,6 +14048,41 @@ async function startServer() {
           }
           saveServerOrders(validOrders);
           console.log(`[Cloud SQL] Preserved & synced ${validOrders.length} live persistent orders from database.`);
+
+          // 3B. Transactions & Withdrawals: Bidirectional PostgreSQL <-> SQLite <-> Disk sync so history NEVER disappears across deploys/restarts
+          try {
+            initSqliteTransactionsTable();
+            const pgTxs = await getAllTransactionsFromDb();
+            const sqlTxs = getAllTransactionsFromSql();
+            const diskTxs = loadServerTransactions();
+            const mergedBootTxs = mergeTxListsForRead(diskTxs, [...sqlTxs, ...pgTxs]);
+
+            if (mergedBootTxs.length > 0) {
+              persistMergedTransactionsLocally(mergedBootTxs);
+            }
+
+            // Backfill any SQLite/disk transactions missing from PostgreSQL
+            const pgRefSet = new Set<string>(
+              pgTxs.map((t: any) => String(t.referenceNo || '').trim()).filter(Boolean)
+            );
+            let seededPgTxs = 0;
+            for (const tx of mergedBootTxs) {
+              const ref = String(tx.referenceNo || '').trim();
+              if (!ref || !pgRefSet.has(ref)) {
+                const inserted = await createTransaction(tx).catch(() => null);
+                if (inserted) {
+                  seededPgTxs++;
+                  if (ref) pgRefSet.add(ref);
+                }
+              }
+            }
+            const bootWithdrawCount = mergedBootTxs.filter((t: any) => t.type === 'withdraw').length;
+            console.log(
+              `[Cloud SQL Transactions] Unified ${mergedBootTxs.length} persistent transactions (${bootWithdrawCount} withdrawals, ${pgTxs.length} from PostgreSQL, ${seededPgTxs} backfilled).`
+            );
+          } catch (txBootErr: any) {
+            console.warn('[Cloud SQL Transactions] Boot sync warning:', txBootErr?.message || txBootErr);
+          }
 
           // 4. Promo Codes: Cloud SQL is the persistent source of truth + auto-expire any past-midnight codes
           const sqlPromos = await getAllDbPromoCodes();

@@ -3779,7 +3779,43 @@ export const AdminPanel: React.FC = () => {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const cachedPool: any[] = [...adminTransactions];
+                      for (const key of ['hd_energy_txs_v2', 'nexa_admin_txs_backup_v1']) {
+                        try {
+                          const raw = localStorage.getItem(key);
+                          if (raw) {
+                            const parsed = JSON.parse(raw);
+                            if (Array.isArray(parsed)) cachedPool.push(...parsed);
+                          }
+                        } catch {}
+                      }
+                      const rec = await dbService.adminRecoverAndSyncTransactions(cachedPool);
+                      await Promise.all([loadAdminTransactions(), loadAdminUsers()]);
+                      if (rec.success) {
+                        const pgNote = rec.postgresConnected ? 'PostgreSQL + Archive + SQLite' : 'SQLite + Archive + Cache';
+                        showToast(
+                          `Synced ${rec.totalWithdrawals ?? 0} withdrawals (${rec.totalTransactions ?? 0} total records) from ${pgNote}`,
+                          'success'
+                        );
+                      } else {
+                        showToast(rec.error || 'Could not complete recovery sync', 'error');
+                      }
+                    } catch {
+                      showToast('Network error during history recovery sync', 'error');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  title="Recover & sync withdrawal history from PostgreSQL, Archive, SQLite & Browser Cache"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Recover &amp; Sync History</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={async () => {
@@ -3792,29 +3828,6 @@ export const AdminPanel: React.FC = () => {
                   <span>Refresh</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (window.confirm('Are you sure you want to permanently clear all transaction history (Recharges, Withdrawals, Commissions) to 0?')) {
-                      try {
-                        const res = await fetch('/api/admin/transactions/purge-all', { method: 'POST' });
-                        if (res.ok) {
-                          await loadAdminTransactions();
-                          showToast('All transaction history has been permanently cleared!', 'success');
-                        } else {
-                          showToast('Error clearing transaction history', 'error');
-                        }
-                      } catch {
-                        showToast('Network error: Could not clear transaction history', 'error');
-                      }
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all shrink-0"
-                  title="Purge all transactions history permanently"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Purge History</span>
-                </button>
                 <select
                   value={txFilterStatus}
                   onChange={(e) => setTxFilterStatus(e.target.value as any)}
@@ -3825,6 +3838,203 @@ export const AdminPanel: React.FC = () => {
                   <option value="completed">Completed</option>
                   <option value="rejected">Rejected & Refunded</option>
                 </select>
+              </div>
+            </div>
+
+            {/* 24-Hour Withdrawal Limit & Cooldown Control Card */}
+            <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3.5 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className={`p-2 rounded-xl border ${
+                    localSettings.isDailyWithdrawalLimitEnabled
+                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-400'
+                      : 'bg-slate-800 border-slate-700 text-slate-400'
+                  }`}>
+                    <Clock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-xs font-bold text-white">24-Hour Withdrawal Limit &amp; Cooldown</h4>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                        localSettings.isDailyWithdrawalLimitEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-400 border border-slate-700'
+                      }`}>
+                        {localSettings.isDailyWithdrawalLimitEnabled ? 'Active' : 'OFF (Unlimited)'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Restrict how much a user can withdraw in 24 hours; once reached, next withdrawal unlocks after 24 hours.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const nextEnabled = !localSettings.isDailyWithdrawalLimitEnabled;
+                    const cleanMax24h = Math.max(0, parseFloat(String(localSettings.maxWithdrawal24h ?? 50)) || 50);
+                    const cleanCount24h = Math.max(0, parseInt(String(localSettings.maxWithdrawalsPer24h ?? 0), 10) || 0);
+                    const updated = {
+                      ...localSettings,
+                      isDailyWithdrawalLimitEnabled: nextEnabled,
+                      maxWithdrawal24h: cleanMax24h,
+                      maxWithdrawalsPer24h: cleanCount24h,
+                    };
+                    setLocalSettings(updated);
+                    await updatePlatformSettings({
+                      isDailyWithdrawalLimitEnabled: nextEnabled,
+                      maxWithdrawal24h: cleanMax24h,
+                      maxWithdrawalsPer24h: cleanCount24h,
+                    });
+                    showToast(
+                      nextEnabled
+                        ? `24-Hour Withdrawal Limit ENABLED ($${cleanMax24h.toFixed(2)} / 24h)`
+                        : '24-Hour Withdrawal Limit turned OFF (Unlimited)',
+                      'success'
+                    );
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer border ${
+                    localSettings.isDailyWithdrawalLimitEnabled
+                      ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  {localSettings.isDailyWithdrawalLimitEnabled ? 'Turn OFF Limit' : 'Enable 24h Limit'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-semibold text-slate-300">
+                      Max Withdrawal Amount in 24 Hours ($)
+                    </label>
+                    <span className="text-[10px] font-mono font-bold text-amber-400">
+                      ${Number(localSettings.maxWithdrawal24h ?? 50).toFixed(2)} (₹{Math.round(Number(localSettings.maxWithdrawal24h ?? 50) * 100).toLocaleString('en-IN')})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">$</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={localSettings.maxWithdrawal24h !== undefined ? localSettings.maxWithdrawal24h : 50}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setLocalSettings({ ...localSettings, maxWithdrawal24h: isNaN(val) ? 0 : Math.max(0, val) });
+                        }}
+                        className="w-full pl-7 pr-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono font-bold text-amber-300 focus:outline-none focus:border-amber-500"
+                        placeholder="e.g. 50"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const cleanMax = Math.max(0, Number((parseFloat(String(localSettings.maxWithdrawal24h ?? 50)) || 0).toFixed(2)));
+                        const cleanCount = Math.max(0, parseInt(String(localSettings.maxWithdrawalsPer24h ?? 0), 10) || 0);
+                        const shouldEnable = cleanMax > 0 || cleanCount > 0 ? true : Boolean(localSettings.isDailyWithdrawalLimitEnabled);
+                        setLocalSettings({
+                          ...localSettings,
+                          isDailyWithdrawalLimitEnabled: shouldEnable,
+                          maxWithdrawal24h: cleanMax,
+                          maxWithdrawalsPer24h: cleanCount,
+                        });
+                        await updatePlatformSettings({
+                          isDailyWithdrawalLimitEnabled: shouldEnable,
+                          maxWithdrawal24h: cleanMax,
+                          maxWithdrawalsPer24h: cleanCount,
+                        });
+                        showToast(`24-Hour Withdrawal Limit saved: $${cleanMax.toFixed(2)} / 24h`, 'success');
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition-colors cursor-pointer shrink-0 flex items-center gap-1"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Save</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                    <span className="text-[10px] text-slate-500">Quick:</span>
+                    {[5, 10, 20, 50, 100, 250, 500].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={async () => {
+                          setLocalSettings({
+                            ...localSettings,
+                            isDailyWithdrawalLimitEnabled: true,
+                            maxWithdrawal24h: amt,
+                          });
+                          await updatePlatformSettings({
+                            isDailyWithdrawalLimitEnabled: true,
+                            maxWithdrawal24h: amt,
+                          });
+                          showToast(`24-Hour Withdrawal Limit set to $${amt} (₹${(amt * 100).toLocaleString('en-IN')})`, 'success');
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer ${
+                          localSettings.isDailyWithdrawalLimitEnabled && Number(localSettings.maxWithdrawal24h) === amt
+                            ? 'bg-amber-500 text-slate-950 font-black'
+                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
+                        }`}
+                      >
+                        ${amt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-semibold text-slate-300">
+                      Max Withdrawals Count in 24 Hours (Optional)
+                    </label>
+                    <span className="text-[10px] font-mono font-bold text-cyan-400">
+                      {Number(localSettings.maxWithdrawalsPer24h || 0) > 0
+                        ? `${localSettings.maxWithdrawalsPer24h} / 24h`
+                        : 'Amount Cap Only'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { val: 0, label: 'Amount Limit Only' },
+                      { val: 1, label: '1 per 24h (Strict)' },
+                      { val: 2, label: '2 per 24h' },
+                      { val: 3, label: '3 per 24h' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        onClick={async () => {
+                          setLocalSettings({
+                            ...localSettings,
+                            maxWithdrawalsPer24h: opt.val,
+                          });
+                          await updatePlatformSettings({
+                            maxWithdrawalsPer24h: opt.val,
+                          });
+                          showToast(
+                            opt.val === 0
+                              ? 'Withdrawal count set to Amount Limit Only'
+                              : `Users limited to ${opt.val} withdrawal${opt.val === 1 ? '' : 's'} per 24 hours`,
+                            'success'
+                          );
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition-colors cursor-pointer border ${
+                          Number(localSettings.maxWithdrawalsPer24h || 0) === opt.val
+                            ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border-slate-700'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-1.5">
+                    Rejected withdrawals automatically free the user&apos;s 24h quota back so they are never stuck.
+                  </p>
+                </div>
               </div>
             </div>
 
@@ -5267,6 +5477,137 @@ Contact & Grievance: ${domain}/?policy=contact`;
                     Direct admin access to set withdrawal charge. Deducted automatically on every cashout.
                   </p>
                 </div>
+
+                {/* 24-Hour Max Withdrawal Limit ($) */}
+                <div className="md:col-span-2 p-4 rounded-xl bg-slate-800/50 border border-amber-500/25 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-amber-400" />
+                      <div>
+                        <span className="text-xs font-bold text-white">24-Hour Withdrawal Limit (Cooldown Control)</span>
+                        <p className="text-[10px] text-slate-400">
+                          When ON, users can withdraw up to the configured limit in 24 hours, then must wait 24 hours for the next withdrawal.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextEnabled = !localSettings.isDailyWithdrawalLimitEnabled;
+                        setLocalSettings({ ...localSettings, isDailyWithdrawalLimitEnabled: nextEnabled });
+                        await updatePlatformSettings({ isDailyWithdrawalLimitEnabled: nextEnabled });
+                        showToast(
+                          nextEnabled ? '24-Hour Withdrawal Limit Enabled' : '24-Hour Withdrawal Limit Disabled',
+                          'success'
+                        );
+                      }}
+                      className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer border ${
+                        localSettings.isDailyWithdrawalLimitEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-900 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {localSettings.isDailyWithdrawalLimitEnabled ? 'ON — Limit Active' : 'OFF — Unlimited'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-semibold text-slate-300">
+                          Max Withdrawal in 24 Hours ($)
+                        </label>
+                        <span className="text-[10px] text-amber-400 font-mono font-bold">
+                          ${Number(localSettings.maxWithdrawal24h ?? 50).toFixed(2)} (₹{Math.round(Number(localSettings.maxWithdrawal24h ?? 50) * 100).toLocaleString('en-IN')})
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">$</span>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={localSettings.maxWithdrawal24h !== undefined ? localSettings.maxWithdrawal24h : 50}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setLocalSettings({ ...localSettings, maxWithdrawal24h: isNaN(val) ? 0 : Math.max(0, val) });
+                          }}
+                          onBlur={() => {
+                            const val = Math.max(0, Number((parseFloat(String(localSettings.maxWithdrawal24h ?? 50)) || 0).toFixed(2)));
+                            setLocalSettings({ ...localSettings, maxWithdrawal24h: val });
+                            updatePlatformSettings({ maxWithdrawal24h: val });
+                          }}
+                          className="w-full pl-7 pr-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono font-bold text-amber-300 focus:outline-none focus:border-amber-500"
+                          placeholder="e.g. 50"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                        <span className="text-[10px] text-slate-400">Presets:</span>
+                        {[5, 10, 20, 50, 100, 250, 500].map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={async () => {
+                              setLocalSettings({
+                                ...localSettings,
+                                isDailyWithdrawalLimitEnabled: true,
+                                maxWithdrawal24h: amt,
+                              });
+                              await updatePlatformSettings({
+                                isDailyWithdrawalLimitEnabled: true,
+                                maxWithdrawal24h: amt,
+                              });
+                              showToast(`24-Hour Withdrawal Limit set to $${amt}`, 'success');
+                            }}
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer ${
+                              localSettings.isDailyWithdrawalLimitEnabled && Number(localSettings.maxWithdrawal24h) === amt
+                                ? 'bg-amber-500 text-slate-950 font-black'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
+                            }`}
+                          >
+                            ${amt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-semibold text-slate-300">
+                          Max Withdrawals Count / 24h
+                        </label>
+                        <span className="text-[10px] text-cyan-400 font-mono font-bold">
+                          {Number(localSettings.maxWithdrawalsPer24h || 0) > 0
+                            ? `${localSettings.maxWithdrawalsPer24h} per 24h`
+                            : 'Unlimited Count'}
+                        </span>
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={localSettings.maxWithdrawalsPer24h !== undefined ? localSettings.maxWithdrawalsPer24h : 0}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          setLocalSettings({
+                            ...localSettings,
+                            maxWithdrawalsPer24h: isNaN(val) ? 0 : Math.max(0, val),
+                          });
+                        }}
+                        onBlur={() => {
+                          const val = Math.max(0, parseInt(String(localSettings.maxWithdrawalsPer24h ?? 0), 10) || 0);
+                          setLocalSettings({ ...localSettings, maxWithdrawalsPer24h: val });
+                          updatePlatformSettings({ maxWithdrawalsPer24h: val });
+                        }}
+                        className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono font-bold text-cyan-300 focus:outline-none focus:border-cyan-500"
+                        placeholder="0 = Amount limit only, 1 = 1 per 24h"
+                      />
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Set <strong>0</strong> for amount-based 24h cap only, or <strong>1</strong> to allow strictly 1 withdrawal every 24 hours.
+                      </p>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* Dedicated Save Button for Financial Limits */}
@@ -5283,15 +5624,20 @@ Contact & Grievance: ${domain}/?policy=contact`;
                       const cleanMinRecharge = Math.max(0.01, parseFloat(String(localSettings.minRecharge)) || 0.01);
                       const cleanMinWithdrawal = Math.max(0.01, parseFloat(String(localSettings.minWithdrawal)) || 2);
                       const cleanFee = Math.max(0, parseFloat(String(localSettings.withdrawalFeePercent)) || 0);
+                      const cleanMax24h = Math.max(0, Number((parseFloat(String(localSettings.maxWithdrawal24h ?? 50)) || 0).toFixed(2)));
+                      const cleanCount24h = Math.max(0, parseInt(String(localSettings.maxWithdrawalsPer24h ?? 0), 10) || 0);
                       const payload = {
                         ...localSettings,
                         minRecharge: cleanMinRecharge,
                         minWithdrawal: cleanMinWithdrawal,
                         withdrawalFeePercent: cleanFee,
+                        isDailyWithdrawalLimitEnabled: Boolean(localSettings.isDailyWithdrawalLimitEnabled),
+                        maxWithdrawal24h: cleanMax24h,
+                        maxWithdrawalsPer24h: cleanCount24h,
                       };
                       setLocalSettings(payload);
                       await updatePlatformSettings(payload);
-                      showToast('Financial Limits & PIN saved successfully!', 'success');
+                      showToast('Financial Limits & 24h Withdrawal Controls saved successfully!', 'success');
                     } finally {
                       setIsSavingSettings(false);
                     }

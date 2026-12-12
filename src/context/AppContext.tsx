@@ -5,6 +5,10 @@ import { INITIAL_NOTICES, INVESTMENT_PRODUCTS, SPIN_PRIZES, DEFAULT_HOME_BANNERS
 import { dbService, getTransactionTime, mergeUserSafe, mergeTxListsSafe, buildUserBalanceSnapshot, formatISTDateTime } from '../services/dbService';
 import { getOrderClaimStatus, formatCountdownHuman } from '../utils/dividendUtils';
 import {
+  evaluateWithdrawal24hLimit,
+  validateWithdrawalAgainst24hLimit,
+} from '../utils/withdrawalLimits';
+import {
   trackSecurityEvent,
   sendLiveIpHeartbeat,
   checkIpSecurityAccess,
@@ -232,6 +236,7 @@ const STORAGE_KEY_USER = 'hd_energy_user_v2';
 const STORAGE_KEY_LOGGED_OUT = 'hd_energy_logged_out_v1';
 const STORAGE_KEY_ORDERS = 'hd_energy_orders_v2';
 const STORAGE_KEY_TXS = 'hd_energy_txs_v2';
+const STORAGE_KEY_ADMIN_TXS = 'nexa_admin_txs_backup_v1';
 const STORAGE_KEY_THEME = 'hd_energy_theme_v2';
 
 function isExplicitlyLoggedOut(): boolean {
@@ -792,6 +797,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showUpiVpaDetails: true, // enables 1-tap UPI app launch & Copy UPI ID to avoid ₹2,000 gallery QR screenshot limits
     minRecharge: 0.01,
     minWithdrawal: 2,
+    isDailyWithdrawalLimitEnabled: false,
+    maxWithdrawal24h: 50,
+    maxWithdrawalsPer24h: 0,
     withdrawalFeePercent: 5, // Configurable admin fee % (default 5%)
     isWithdrawalEnabled: true,
     isRechargeEnabled: true,
@@ -2102,7 +2110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .getTransactions(user.id)
               .then((freshTxs) => {
                 if (Array.isArray(freshTxs) && freshTxs.length > 0 && isMounted) {
-                  setTransactions(deduplicateTransactions(freshTxs));
+                  setTransactions((prev) => deduplicateTransactions([...prev, ...freshTxs]));
                 }
               })
               .catch(() => {});
@@ -3038,6 +3046,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const minWth = platformSettings.minWithdrawal || 2;
       if (amount < minWth) {
         return { success: false, message: `Minimum withdrawal amount is $${minWth.toFixed(2)}` };
+      }
+      if (platformSettings.isDailyWithdrawalLimitEnabled) {
+        const clientLimitStatus = evaluateWithdrawal24hLimit(
+          transactions,
+          currentUser.id,
+          currentUser.phone,
+          {
+            isDailyWithdrawalLimitEnabled: true,
+            maxWithdrawal24h: Number(platformSettings.maxWithdrawal24h) || 0,
+            maxWithdrawalsPer24h: Number(platformSettings.maxWithdrawalsPer24h) || 0,
+            minWithdrawal: minWth,
+          }
+        );
+        const clientLimitCheck = validateWithdrawalAgainst24hLimit(clientLimitStatus, amount, minWth);
+        if (!clientLimitCheck.allowed) {
+          const msg = clientLimitCheck.error || '24-hour withdrawal limit reached. Please try again after 24 hours.';
+          showToast(msg, 'error');
+          return { success: false, message: msg };
+        }
       }
       if (amount > currentUser.withdrawalBalance) {
         return { success: false, message: 'Insufficient withdrawal balance' };
@@ -4748,13 +4775,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const hasAutoRecoveredCacheRef = React.useRef(false);
+
+  // Auto-sync any genuine browser-cached transactions (e.g. user withdrawals) back to server if missing
+  useEffect(() => {
+    if (hasAutoRecoveredCacheRef.current || typeof window === 'undefined') return;
+    hasAutoRecoveredCacheRef.current = true;
+    try {
+      const localPool: Transaction[] = [];
+      for (const key of [STORAGE_KEY_TXS, STORAGE_KEY_ADMIN_TXS]) {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (item && item.userId && item.type && (item.id || item.referenceNo)) {
+                localPool.push(item);
+              }
+            }
+          }
+        }
+      }
+      if (localPool.length > 0) {
+        const uniqueLocal = deduplicateTransactions(localPool);
+        dbService.recoverBatchTransactions(uniqueLocal).catch(() => {});
+      }
+    } catch {}
+  }, []);
+
   const loadAdminTransactions = async () => {
     try {
       const list = await dbService.getAllTransactions();
       if (list.length > 0) {
-        setAdminTransactions((prev) => deduplicateTransactions([...prev, ...list]));
+        setAdminTransactions((prev) => {
+          const merged = deduplicateTransactions([...prev, ...list]);
+          try {
+            localStorage.setItem(STORAGE_KEY_ADMIN_TXS, JSON.stringify(merged.slice(0, 1000)));
+          } catch {}
+          return merged;
+        });
       } else {
-        setAdminTransactions(transactions);
+        setAdminTransactions((prev) => (prev.length > 0 ? prev : transactions));
       }
     } catch (err) {
       console.warn('Failed to load admin transactions:', err);
