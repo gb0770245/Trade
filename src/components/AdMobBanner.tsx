@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { AdMobPlacementConfig, PlatformSettings } from '../types';
+import { AdMobPlacementConfig, LiveAdCampaign, PlatformSettings } from '../types';
+import { trackLiveAdEvent, useLiveAdsFeed } from '../utils/liveAdsClient';
 
 export type AdMobScreenPlacement = keyof AdMobPlacementConfig;
 
@@ -9,6 +10,7 @@ interface AdMobBannerProps {
   placement: AdMobScreenPlacement;
   variant?: 'inline' | 'docked-top' | 'docked-bottom';
   previewSettings?: Partial<PlatformSettings>;
+  previewAd?: LiveAdCampaign | null;
   forceVisible?: boolean;
   className?: string;
 }
@@ -48,6 +50,7 @@ declare global {
 
 const LIVE_DEFAULT_APP_ID = 'ca-app-pub-6701253514262817~4453946322';
 const LIVE_DEFAULT_BANNER_UNIT_ID = 'ca-app-pub-6701253514262817/2657487227';
+const VERIFIED_WEB_ADSENSE_PUB_ID = 'pub-1415688772193653';
 const TEST_BANNER_UNIT_ID = 'ca-app-pub-3940256099942544/6300978111';
 const TEST_PUB_ID = 'pub-3940256099942544';
 
@@ -77,24 +80,57 @@ export function deriveAdMobPublisherId(settings?: Partial<PlatformSettings>): st
   return TEST_PUB_ID;
 }
 
-const SAMPLE_CREATIVES = [
+const FALLBACK_HOUSE_CREATIVES: LiveAdCampaign[] = [
   {
-    headline: 'Clean Grid Cloud Analytics',
+    id: 'house-clean-grid',
+    title: 'Clean Grid Cloud Analytics',
     description: 'Track solar & hydrogen hardware output in real time on Android & iOS.',
-    cta: 'Explore',
-    actionModal: 'invest' as const,
+    ctaText: 'Explore',
+    badgeText: 'Ad',
+    imageUrl: '',
+    actionType: 'invest',
+    actionUrl: '',
+    placements: { home: true, invest: true, notice: true, blog: true, account: true },
+    priority: 1,
+    isActive: true,
+    impressions: 0,
+    clicks: 0,
+    createdAt: 0,
+    updatedAt: 0,
   },
   {
-    headline: 'Instant P2P & Wallet Protection',
+    id: 'house-p2p-wallet',
+    title: 'Instant P2P & Wallet Protection',
     description: 'Zero-fee internal wallet transfers with instant verification.',
-    cta: 'Open P2P',
-    actionModal: 'p2p' as const,
+    ctaText: 'Open P2P',
+    badgeText: 'Ad',
+    imageUrl: '',
+    actionType: 'p2p',
+    actionUrl: '',
+    placements: { home: true, invest: true, notice: true, blog: true, account: true },
+    priority: 1,
+    isActive: true,
+    impressions: 0,
+    clicks: 0,
+    createdAt: 0,
+    updatedAt: 0,
   },
   {
-    headline: 'Official Mobile App',
+    id: 'house-official-app',
+    title: 'Official Mobile App',
     description: 'Install Nexa AI PWA on your home screen for one-tap access.',
-    cta: 'Install',
-    actionModal: 'download' as const,
+    ctaText: 'Install',
+    badgeText: 'Ad',
+    imageUrl: '',
+    actionType: 'download',
+    actionUrl: '',
+    placements: { home: true, invest: true, notice: true, blog: true, account: true },
+    priority: 1,
+    isActive: true,
+    impressions: 0,
+    clicks: 0,
+    createdAt: 0,
+    updatedAt: 0,
   },
 ];
 
@@ -105,20 +141,26 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
   placement,
   variant = 'inline',
   previewSettings,
+  previewAd = null,
   forceVisible = false,
   className = '',
 }) => {
-  const { platformSettings, theme, setActiveTab, openModal, showToast } = useApp();
+  const { platformSettings, user, theme, setActiveTab, openModal, showToast } = useApp();
+  const liveFeed = useLiveAdsFeed();
   const [dismissed, setDismissed] = useState(false);
   const [creativeIndex, setCreativeIndex] = useState(0);
   const [showAdInfo, setShowAdInfo] = useState(false);
   const [adSenseStatus, setAdSenseStatus] = useState<'loading' | 'filled' | 'unfilled'>('loading');
   const adContainerRef = useRef<HTMLDivElement | null>(null);
   const insRef = useRef<HTMLModElement | null>(null);
+  const trackedImpressionKeyRef = useRef<string>('');
 
-  const effective = useMemo(
-    () => ({
+  // Merge real-time SSE config over AppContext settings so Admin updates take effect in < 1 second
+  const effective = useMemo(() => {
+    const liveCfg = !forceVisible && liveFeed.config ? liveFeed.config : null;
+    return {
       ...platformSettings,
+      ...(liveCfg || {}),
       ...(previewSettings || {}),
       adMobPlacements: {
         home: true,
@@ -127,11 +169,21 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
         blog: true,
         account: true,
         ...(platformSettings.adMobPlacements || {}),
+        ...(liveCfg?.adMobPlacements || {}),
         ...(previewSettings?.adMobPlacements || {}),
       },
-    }),
-    [platformSettings, previewSettings]
-  );
+    };
+  }, [platformSettings, liveFeed.config, previewSettings, forceVisible]);
+
+  // If Admin re-enables ads or pushes a brand new campaign, un-dismiss so real-time changes show immediately
+  const lastUpdatedAt = liveFeed.lastUpdatedAt;
+  const prevUpdatedRef = useRef<number>(lastUpdatedAt);
+  useEffect(() => {
+    if (lastUpdatedAt > 0 && prevUpdatedRef.current > 0 && lastUpdatedAt !== prevUpdatedRef.current) {
+      setDismissed(false);
+    }
+    prevUpdatedRef.current = lastUpdatedAt;
+  }, [lastUpdatedAt]);
 
   const isEnabled = effective.isAdMobEnabled !== false;
   const isPlacementAllowed = effective.adMobPlacements?.[placement] !== false;
@@ -151,7 +203,7 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
   const publisherId = deriveAdMobPublisherId(effective);
   const adSenseSlot = effective.adSenseBannerSlot?.trim() || '';
   const bannerSize = effective.adMobBannerSize || 'ADAPTIVE_BANNER';
-  const refreshSeconds = Math.max(30, Number(effective.adMobRefreshSeconds || 60));
+  const refreshSeconds = Math.max(15, Number(effective.adMobRefreshSeconds || 60));
 
   const isNativeAdMobAvailable =
     typeof window !== 'undefined' &&
@@ -161,23 +213,58 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
         window.ReactNativeWebView
     );
 
+  // Active Admin-created Live Sponsored Ads matching this screen placement
+  const eligibleSponsoredAds = useMemo(() => {
+    if (previewAd) return [previewAd];
+    return liveFeed.ads.filter(
+      (ad) => ad.isActive && ad.placements?.[placement] !== false
+    );
+  }, [liveFeed.ads, placement, previewAd]);
+
+  const hasSponsoredAds = eligibleSponsoredAds.length > 0;
+  const activePool = hasSponsoredAds ? eligibleSponsoredAds : FALLBACK_HOUSE_CREATIVES;
+
   const shouldRenderWebAdSense =
     !forceVisible &&
     !isNativeAdMobAvailable &&
     !isTestMode &&
     Boolean(adSenseSlot) &&
-    publisherId !== 'pub-3940256099942544';
+    publisherId !== TEST_PUB_ID;
 
-  // Auto-refresh rotating creative index for web preview/test mode
+  // Keep creativeIndex within bounds when Admin adds/deletes campaigns in real time
   useEffect(() => {
-    if (!isEnabled || !isPlacementAllowed || !matchesVariant || dismissed || shouldRenderWebAdSense) {
+    if (activePool.length > 0 && creativeIndex >= activePool.length) {
+      setCreativeIndex(0);
+    }
+  }, [activePool.length, creativeIndex]);
+
+  // Auto-rotate through active live campaigns based on Admin refresh interval
+  useEffect(() => {
+    if (!isEnabled || !isPlacementAllowed || !matchesVariant || dismissed) {
+      return;
+    }
+    if (shouldRenderWebAdSense && adSenseStatus === 'filled') {
+      return;
+    }
+    if (activePool.length <= 1) {
       return;
     }
     const timer = setInterval(() => {
-      setCreativeIndex((prev) => (prev + 1) % SAMPLE_CREATIVES.length);
+      setCreativeIndex((prev) => (prev + 1) % activePool.length);
     }, refreshSeconds * 1000);
     return () => clearInterval(timer);
-  }, [isEnabled, isPlacementAllowed, matchesVariant, dismissed, shouldRenderWebAdSense, refreshSeconds]);
+  }, [
+    isEnabled,
+    isPlacementAllowed,
+    matchesVariant,
+    dismissed,
+    shouldRenderWebAdSense,
+    adSenseStatus,
+    activePool.length,
+    refreshSeconds,
+  ]);
+
+  const currentCreative = activePool[creativeIndex % activePool.length] || FALLBACK_HOUSE_CREATIVES[0];
 
   // Native Hybrid AdMob Bridge (Capacitor / Android WebView / React Native WebView)
   useEffect(() => {
@@ -212,6 +299,13 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
               margin: configuredPosition === 'bottom' ? 68 : 0,
               isTesting: isTestMode,
             });
+            trackLiveAdEvent({
+              adId: bannerUnitId,
+              eventType: 'impression',
+              placement,
+              source: 'admob',
+              userId: user?.id,
+            });
           }
         } catch (err) {
           console.warn('Capacitor AdMob showBanner notice:', err);
@@ -231,6 +325,13 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
           nativePos,
           isTestMode
         );
+        trackLiveAdEvent({
+          adId: bannerUnitId,
+          eventType: 'impression',
+          placement,
+          source: 'admob',
+          userId: user?.id,
+        });
       } catch {}
       return () => {
         try {
@@ -251,6 +352,13 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
             isTesting: isTestMode,
           })
         );
+        trackLiveAdEvent({
+          adId: bannerUnitId,
+          eventType: 'impression',
+          placement,
+          source: 'admob',
+          userId: user?.id,
+        });
       } catch {}
       return () => {
         try {
@@ -269,6 +377,8 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
     bannerUnitId,
     bannerSize,
     configuredPosition,
+    placement,
+    user?.id,
   ]);
 
   // Expose live AdMob config globally for hybrid Android/iOS WebView wrappers
@@ -286,21 +396,19 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
     };
   }, [forceVisible, isEnabled, isTestMode, appId, bannerUnitId, publisherId, adSenseSlot, bannerSize, configuredPosition]);
 
-  // Dynamic Google AdSense account meta & Auto Ads / slot script injection when Live Mode + non-test Publisher ID
+  // Dynamic Google AdSense account meta & Auto Ads / slot script injection when Live Mode
+  const webAdSenseClient = `ca-${VERIFIED_WEB_ADSENSE_PUB_ID}`;
   useEffect(() => {
-    if (forceVisible || !isEnabled || isTestMode || publisherId === TEST_PUB_ID) {
+    if (forceVisible || !isEnabled || isTestMode) {
       return;
     }
     if (typeof document === 'undefined') return;
-    const clientAttr = `ca-${publisherId}`;
     let meta = document.querySelector<HTMLMetaElement>('meta[name="google-adsense-account"]');
     if (!meta) {
       meta = document.createElement('meta');
       meta.name = 'google-adsense-account';
+      meta.content = webAdSenseClient;
       document.head.appendChild(meta);
-    }
-    if (meta.content !== clientAttr) {
-      meta.content = clientAttr;
     }
 
     if (!isNativeAdMobAvailable) {
@@ -313,24 +421,25 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
         script.crossOrigin = 'anonymous';
         script.dataset.nexaAdsense = 'true';
         script.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(
-          clientAttr
+          webAdSenseClient
         )}`;
         document.head.appendChild(script);
       }
 
-      if (webAutoAdsInitializedForClient !== clientAttr) {
-        webAutoAdsInitializedForClient = clientAttr;
+      if (webAutoAdsInitializedForClient !== webAdSenseClient) {
+        webAutoAdsInitializedForClient = webAdSenseClient;
         try {
           window.adsbygoogle = window.adsbygoogle || [];
           window.adsbygoogle.push({
-            google_ad_client: clientAttr,
+            google_ad_client: webAdSenseClient,
             enable_page_level_ads: true,
           });
         } catch {}
       }
     }
-  }, [forceVisible, isEnabled, isTestMode, publisherId, isNativeAdMobAvailable]);
+  }, [forceVisible, isEnabled, isTestMode, webAdSenseClient, isNativeAdMobAvailable]);
 
+  // Web AdSense slot rendering + auto-fallback to Live Sponsored Ads if AdSense doesn't fill within 4s
   useEffect(() => {
     if (!shouldRenderWebAdSense || !isEnabled || !isPlacementAllowed || !matchesVariant || dismissed) {
       return;
@@ -339,12 +448,22 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
 
     setAdSenseStatus('loading');
     const el = insRef.current;
+    let settled = false;
 
     const observer = new MutationObserver(() => {
       const status = el.getAttribute('data-ad-status');
       if (status === 'filled') {
+        settled = true;
         setAdSenseStatus('filled');
+        trackLiveAdEvent({
+          adId: `adsense-${adSenseSlot}`,
+          eventType: 'impression',
+          placement,
+          source: 'adsense',
+          userId: user?.id,
+        });
       } else if (status === 'unfilled') {
+        settled = true;
         setAdSenseStatus('unfilled');
       }
     });
@@ -357,7 +476,17 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
       } catch {}
     }
 
-    return () => observer.disconnect();
+    // If Google AdSense takes too long or is blocked by adblocker/domain approval, fall back seamlessly to Live Sponsored Ads
+    const fallbackTimer = setTimeout(() => {
+      if (!settled && el.getAttribute('data-ad-status') !== 'filled') {
+        setAdSenseStatus('unfilled');
+      }
+    }, 4500);
+
+    return () => {
+      clearTimeout(fallbackTimer);
+      observer.disconnect();
+    };
   }, [
     shouldRenderWebAdSense,
     isEnabled,
@@ -368,6 +497,60 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
     adSenseSlot,
     placement,
     variant,
+    user?.id,
+  ]);
+
+  // Real-time impression tracking when Sponsored/House Banner is visibly displayed
+  const showingCustomBanner =
+    !forceVisible &&
+    isEnabled &&
+    isPlacementAllowed &&
+    matchesVariant &&
+    !dismissed &&
+    !isNativeAdMobAvailable &&
+    (!shouldRenderWebAdSense || adSenseStatus === 'unfilled');
+
+  useEffect(() => {
+    if (!showingCustomBanner || !currentCreative) return;
+    const key = `${placement}:${variant}:${currentCreative.id}:${creativeIndex}`;
+    if (trackedImpressionKeyRef.current === key) return;
+
+    const fireImpression = () => {
+      if (trackedImpressionKeyRef.current === key) return;
+      trackedImpressionKeyRef.current = key;
+      trackLiveAdEvent({
+        adId: currentCreative.id,
+        eventType: 'impression',
+        placement,
+        source: hasSponsoredAds ? 'sponsored' : 'fallback',
+        userId: user?.id,
+      });
+    };
+
+    const el = adContainerRef.current;
+    if (el && typeof IntersectionObserver !== 'undefined') {
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            fireImpression();
+            io.disconnect();
+          }
+        },
+        { threshold: 0.25 }
+      );
+      io.observe(el);
+      return () => io.disconnect();
+    }
+
+    fireImpression();
+  }, [
+    showingCustomBanner,
+    currentCreative,
+    creativeIndex,
+    placement,
+    variant,
+    hasSponsoredAds,
+    user?.id,
   ]);
 
   if (!isEnabled || !isPlacementAllowed || !matchesVariant || dismissed) {
@@ -430,21 +613,67 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
   };
 
   const styles = getThemeCardClasses();
-  const creative = SAMPLE_CREATIVES[creativeIndex % SAMPLE_CREATIVES.length];
 
   const handleCreativeClick = () => {
     if (forceVisible) {
       showToast('Preview banner clicked — opens configured destination in User App', 'info');
       return;
     }
-    if (creative.actionModal === 'invest') {
-      setActiveTab('invest');
-    } else if (creative.actionModal === 'p2p') {
-      openModal('p2p');
-    } else {
-      openModal('download');
+
+    trackLiveAdEvent({
+      adId: currentCreative.id,
+      eventType: 'click',
+      placement,
+      source: hasSponsoredAds ? 'sponsored' : 'fallback',
+      userId: user?.id,
+    });
+
+    if (currentCreative.actionType === 'url' && currentCreative.actionUrl) {
+      try {
+        const parsed = new URL(currentCreative.actionUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          const anchor = document.createElement('a');
+          anchor.href = parsed.toString();
+          anchor.target = '_blank';
+          anchor.rel = 'noopener noreferrer';
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+          return;
+        }
+      } catch {}
+    }
+
+    switch (currentCreative.actionType) {
+      case 'invest':
+        setActiveTab('invest');
+        break;
+      case 'notice':
+        setActiveTab('notice');
+        break;
+      case 'recharge':
+        openModal('recharge');
+        break;
+      case 'p2p':
+        openModal('p2p');
+        break;
+      case 'rewards':
+        openModal('rewards');
+        break;
+      case 'support':
+        openModal('support');
+        break;
+      case 'shop':
+        openModal('shop');
+        break;
+      case 'download':
+      default:
+        openModal('download');
+        break;
     }
   };
+
+  const isLargeBanner = effectiveSize === 'LARGE_BANNER_320x100';
 
   const bannerContent = (
     <div
@@ -454,6 +683,7 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
       data-admob-publisher={publisherId}
       data-admob-mode={isTestMode ? 'test' : 'live'}
       data-admob-placement={placement}
+      data-live-ad-id={currentCreative.id}
       className={`w-full rounded-xl border ${styles.shell} ${heightClass} px-3 py-2 flex items-center justify-between gap-2.5 relative overflow-hidden transition-colors`}
     >
       {shouldRenderWebAdSense && adSenseStatus !== 'unfilled' ? (
@@ -473,10 +703,10 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
           </div>
           <ins
             ref={insRef}
-            key={`${publisherId}:${adSenseSlot}:${placement}:${variant}`}
+            key={`${webAdSenseClient}:${adSenseSlot}:${placement}:${variant}`}
             className="adsbygoogle block w-full overflow-hidden"
             style={{ display: 'block', minHeight: effectiveSize === 'BANNER_320x50' ? 50 : 60 }}
-            data-ad-client={`ca-${publisherId}`}
+            data-ad-client={webAdSenseClient}
             data-ad-slot={adSenseSlot}
             data-ad-format="auto"
             data-full-width-responsive="true"
@@ -484,27 +714,44 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
         </div>
       ) : (
         <>
-          {/* Google AdMob Adaptive / Test Banner Layout */}
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-emerald-600 to-teal-700 text-white flex items-center justify-center shrink-0 shadow-sm">
-              <Sparkles className="w-4 h-4 text-amber-300" />
-            </div>
+          <div
+            onClick={handleCreativeClick}
+            className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
+          >
+            {currentCreative.imageUrl ? (
+              <img
+                src={currentCreative.imageUrl}
+                alt={currentCreative.title}
+                className={`${
+                  isLargeBanner ? 'w-14 h-14' : 'w-10 h-10'
+                } rounded-lg object-cover shrink-0 border border-slate-200/40 dark:border-slate-700 shadow-sm`}
+              />
+            ) : (
+              <div
+                className={`${
+                  isLargeBanner ? 'w-12 h-12' : 'w-9 h-9'
+                } rounded-lg bg-gradient-to-br from-emerald-600 to-teal-700 text-white flex items-center justify-center shrink-0 shadow-sm`}
+              >
+                <Sparkles className="w-4 h-4 text-amber-300" />
+              </div>
+            )}
 
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${styles.badge}`}>
-                  Ad
+                  {currentCreative.badgeText || 'Ad'}
                 </span>
                 <span className="text-[11px] font-bold truncate">
-                  {isTestMode ? `AdMob Test Banner · ${creative.headline}` : creative.headline}
+                  {isTestMode && !hasSponsoredAds
+                    ? `AdMob Test · ${currentCreative.title}`
+                    : currentCreative.title}
                 </span>
               </div>
-              <p className={`text-[10px] truncate mt-0.5 ${styles.subtext}`}>
-                {effectiveSize === 'LARGE_BANNER_320x100'
-                  ? creative.description
-                  : isTestMode
-                  ? `Unit: ${bannerUnitId.slice(-14)} • Adaptive ${effectiveSize === 'BANNER_320x50' ? '320×50' : 'Banner'}`
-                  : creative.description}
+              <p className={`text-[10px] ${isLargeBanner ? 'line-clamp-2' : 'truncate'} mt-0.5 ${styles.subtext}`}>
+                {currentCreative.description ||
+                  (isTestMode
+                    ? `Unit: ${bannerUnitId.slice(-14)} • Adaptive Banner`
+                    : 'Tap to learn more')}
               </p>
             </div>
           </div>
@@ -515,7 +762,7 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
               onClick={handleCreativeClick}
               className={`px-2.5 py-1.5 rounded-lg text-[10px] font-extrabold flex items-center gap-1 transition-colors cursor-pointer ${styles.cta}`}
             >
-              <span>{creative.cta}</span>
+              <span>{currentCreative.ctaText || 'Open'}</span>
               <ExternalLink className="w-2.5 h-2.5" />
             </button>
 
@@ -550,7 +797,7 @@ export const AdMobBanner: React.FC<AdMobBannerProps> = ({
           className="absolute inset-0 bg-slate-950/92 text-white px-3 py-1.5 flex items-center justify-between gap-2 text-[10px] z-10 cursor-pointer"
         >
           <span className="truncate font-mono text-emerald-300">
-            AdMob {isTestMode ? 'Test' : 'Live'} • {publisherId} • Unit {bannerUnitId}
+            {hasSponsoredAds ? 'Sponsored Live Ad' : `AdMob ${isTestMode ? 'Test' : 'Live'}`} • {publisherId}
           </span>
           <span className="text-slate-300 font-bold shrink-0">Tap to close</span>
         </div>

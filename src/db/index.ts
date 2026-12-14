@@ -311,6 +311,33 @@ export async function initPostgresSchema() {
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_user ON user_security_events(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_ip ON user_security_events(ip_address)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_created ON user_security_events(created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS sub_admins (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      role_name TEXT NOT NULL DEFAULT 'Staff',
+      password_hash TEXT NOT NULL,
+      permissions_json TEXT NOT NULL DEFAULT '[]',
+      is_active BOOLEAN DEFAULT TRUE,
+      last_login_at BIGINT,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_sub_admins_username ON sub_admins(username)`,
+    `CREATE TABLE IF NOT EXISTS user_notifications (
+      id TEXT PRIMARY KEY,
+      target_user_id TEXT NOT NULL DEFAULT 'ALL',
+      category TEXT NOT NULL DEFAULT 'system',
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      action_tab TEXT DEFAULT '',
+      meta_json TEXT DEFAULT '{}',
+      read_by_json TEXT DEFAULT '[]',
+      dismissed_by_json TEXT DEFAULT '[]',
+      created_at BIGINT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_user_notifs_target ON user_notifications(target_user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_user_notifs_created ON user_notifications(created_at DESC)`,
     `CREATE TABLE IF NOT EXISTS user_live_presence (
       user_id TEXT PRIMARY KEY,
       user_phone TEXT DEFAULT '',
@@ -400,6 +427,37 @@ export async function initPostgresSchema() {
       size_bytes INTEGER NOT NULL DEFAULT 0,
       created_at BIGINT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS live_ads (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      cta_text TEXT NOT NULL DEFAULT 'Open',
+      badge_text TEXT NOT NULL DEFAULT 'Ad',
+      image_url TEXT NOT NULL DEFAULT '',
+      action_type TEXT NOT NULL DEFAULT 'invest',
+      action_url TEXT NOT NULL DEFAULT '',
+      placements_json TEXT NOT NULL DEFAULT '{"home":true,"invest":true,"notice":true,"blog":true,"account":true}',
+      priority INTEGER NOT NULL DEFAULT 10,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      impressions INTEGER NOT NULL DEFAULT 0,
+      clicks INTEGER NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_live_ads_active ON live_ads(is_active, priority DESC, updated_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS ad_events (
+      id SERIAL PRIMARY KEY,
+      event_uid TEXT UNIQUE NOT NULL,
+      ad_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      placement TEXT NOT NULL DEFAULT 'home',
+      source TEXT NOT NULL DEFAULT 'sponsored',
+      user_id TEXT NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_ad_events_created ON ad_events(created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_ad_events_ad_id ON ad_events(ad_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_pg_ad_events_type ON ad_events(event_type)`,
   ];
 
   // Run transactions schema FIRST and independently
@@ -416,7 +474,7 @@ export async function initPostgresSchema() {
 }
 
 // Create or retrieve the pool instance.
-const pool = createPool();
+export const pool = createPool();
 
 // Initialize Drizzle with the pool and schema.
 export const db = drizzle(pool, { schema });

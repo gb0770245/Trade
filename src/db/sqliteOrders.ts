@@ -493,9 +493,41 @@ export function getAllProductsFromSql(): any[] {
       warranty: r.warranty,
       inStock: r.in_stock === 1,
       maxPurchasePerUser: Math.max(0, Math.floor(Number(rawObj.maxPurchasePerUser ?? 0) || 0)),
+      blockIfHasAnyOrder: Boolean(rawObj.blockIfHasAnyOrder),
+      blocksOneLimitProducts: Boolean(rawObj.blocksOneLimitProducts),
+      isFlashSale: Boolean(rawObj.isFlashSale),
+      flashSaleLabel: rawObj.flashSaleLabel ? String(rawObj.flashSaleLabel) : '',
+      flashSaleStartAt:
+        rawObj.flashSaleStartAt !== undefined && rawObj.flashSaleStartAt !== null && Number(rawObj.flashSaleStartAt) > 0
+          ? Number(rawObj.flashSaleStartAt)
+          : null,
+      flashSaleEndAt:
+        rawObj.flashSaleEndAt !== undefined && rawObj.flashSaleEndAt !== null && Number(rawObj.flashSaleEndAt) > 0
+          ? Number(rawObj.flashSaleEndAt)
+          : null,
+      flashSaleTotalSlots: Math.max(0, Math.floor(Number(rawObj.flashSaleTotalSlots ?? 0) || 0)),
       updatedAt: Number(r.updated_at) || undefined,
     };
   });
+}
+
+export function getActiveOrderCountsByProductFromSql(): Record<string, number> {
+  const db = getSqliteDb();
+  const deletedSet = loadDeletedOrders();
+  const rows = db
+    .prepare(`SELECT id, product_id, status FROM investment_orders`)
+    .all() as any[];
+  const counts: Record<string, number> = {};
+  for (const r of rows) {
+    if (!r || !r.product_id) continue;
+    const idLower = String(r.id || '').trim().toLowerCase();
+    if (idLower && deletedSet.has(idLower)) continue;
+    const status = String(r.status || 'active').toLowerCase();
+    if (status === 'cancelled') continue;
+    const pid = String(r.product_id).trim();
+    counts[pid] = (counts[pid] || 0) + 1;
+  }
+  return counts;
 }
 
 export function deleteProductFromSql(productId: string): boolean {

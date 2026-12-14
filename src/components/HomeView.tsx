@@ -23,6 +23,7 @@ import {
   Users,
   ShoppingBag,
   AlertCircle,
+  Flame,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 import { HomeBannerSlider } from './HomeBannerSlider';
@@ -30,6 +31,11 @@ import { AdMobBanner } from './AdMobBanner';
 import { NexaTokenComingSoon } from './NexaTokenComingSoon';
 import { InvestmentProduct } from '../types';
 import { getOrderClaimStatus, formatCountdown } from '../utils/dividendUtils';
+import { evaluateProductPurchaseEligibility } from '../utils/productPurchaseRules';
+import {
+  openNotificationCenterDrawer,
+  useInAppNotifications,
+} from '../utils/inAppNotificationsClient';
 
 export const HomeView: React.FC = () => {
   const {
@@ -50,6 +56,7 @@ export const HomeView: React.FC = () => {
     platformSettings,
   } = useApp();
 
+  const { unreadCount } = useInAppNotifications(user?.id, user?.phone);
   const [homeQuickGiftCode, setHomeQuickGiftCode] = useState('');
 
   const primaryHelpUrl = normalizeRedirectUrl(
@@ -134,12 +141,16 @@ export const HomeView: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setActiveTab('notice')}
-            className="w-8 h-8 rounded-full bg-white/80 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:text-teal-600 relative transition-colors shadow-sm"
-            aria-label="Notices"
+            onClick={openNotificationCenterDrawer}
+            className="w-8 h-8 rounded-full bg-white/80 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:text-teal-600 relative transition-colors shadow-sm cursor-pointer"
+            aria-label="Notification Center"
           >
             <Bell className="w-4 h-4" />
-            <span className="w-2 h-2 rounded-full bg-rose-500 absolute top-1.5 right-1.5" />
+            {unreadCount > 0 && (
+              <span className="min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center absolute -top-1 -right-1 shadow-sm num-tabular">
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
           </button>
 
           {primaryHelpUrl ? (
@@ -546,16 +557,21 @@ export const HomeView: React.FC = () => {
             const sku = product.sku || `NEXA-${product.id.toUpperCase().slice(0, 10)}`;
             const mrp = product.mrp || Math.round(product.price * 1.25);
             const discountPct = Math.round(((mrp - product.price) / mrp) * 100);
-            const maxPerUser = Math.max(0, Math.floor(Number(product.maxPurchasePerUser) || 0));
-            const userBoughtCount = (orders || []).filter(
-              (o) => String(o.productId).trim() === String(product.id).trim() && o.status !== 'cancelled'
-            ).length;
-            const isLimitReached = maxPerUser > 0 && userBoughtCount >= maxPerUser;
+            const eligibility = evaluateProductPurchaseEligibility(product, products, orders, now);
+            const flash = eligibility.flashSale;
+            const maxPerUser = eligibility.maxPurchasePerUser;
+            const userBoughtCount = eligibility.userBoughtCount;
+            const isBlocked = !eligibility.allowed;
+            const isFlashBlocked = eligibility.reasonCode.startsWith('FLASH_SALE_');
 
             return (
               <div
                 key={product.id}
-                className="rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden transition-all hover:shadow-md"
+                className={`rounded-3xl border bg-white dark:bg-slate-900 shadow-sm overflow-hidden transition-all hover:shadow-md ${
+                  flash.isFlashSale && flash.phase === 'live'
+                    ? 'border-orange-400/70 dark:border-orange-500/50 ring-1 ring-orange-500/20'
+                    : 'border-slate-200/80 dark:border-slate-800'
+                }`}
               >
                 {/* Product Header Image */}
                 <div className="relative h-44 bg-slate-900 overflow-hidden">
@@ -567,10 +583,25 @@ export const HomeView: React.FC = () => {
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
 
-                  {/* SKU Badge */}
-                  <span className="absolute top-3 left-3 bg-black/60 backdrop-blur-md border border-white/20 text-white font-mono font-bold text-[10px] px-2.5 py-0.5 rounded-lg shadow-md">
-                    {sku}
-                  </span>
+                  {/* SKU or Flash Sale Badge */}
+                  {flash.isFlashSale ? (
+                    <span
+                      className={`absolute top-3 left-3 text-white font-black text-[10px] px-2.5 py-0.5 rounded-lg shadow-md flex items-center gap-1 uppercase tracking-wider ${
+                        flash.phase === 'live'
+                          ? 'bg-gradient-to-r from-orange-600 to-rose-600'
+                          : flash.phase === 'upcoming'
+                          ? 'bg-amber-600'
+                          : 'bg-slate-800/90'
+                      }`}
+                    >
+                      <Flame className="w-3 h-3" />
+                      <span>{flash.label}</span>
+                    </span>
+                  ) : (
+                    <span className="absolute top-3 left-3 bg-black/60 backdrop-blur-md border border-white/20 text-white font-mono font-bold text-[10px] px-2.5 py-0.5 rounded-lg shadow-md">
+                      {sku}
+                    </span>
+                  )}
 
                   {/* Warranty Badge */}
                   <span className="absolute top-3 right-3 bg-gradient-to-r from-emerald-600 to-teal-700 text-white font-bold text-[10px] px-2.5 py-0.5 rounded-lg shadow-md flex items-center gap-1">
@@ -652,18 +683,105 @@ export const HomeView: React.FC = () => {
                     );
                   })()}
 
-                  {/* Per-user purchase limit indicator if configured by Admin */}
-                  {maxPerUser > 0 && (
+                  {/* Scheduled Flash Sale Live Countdown & Limited Slots Bar */}
+                  {flash.isFlashSale && (
+                    <div
+                      className={`mt-2.5 p-2.5 rounded-2xl border ${
+                        flash.phase === 'live'
+                          ? 'bg-gradient-to-r from-orange-500/15 via-rose-500/10 to-amber-500/15 border-orange-500/40'
+                          : flash.phase === 'upcoming'
+                          ? 'bg-amber-500/10 border-amber-500/35'
+                          : 'bg-slate-100 dark:bg-slate-800/80 border-slate-300/60 dark:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={`font-black flex items-center gap-1 uppercase tracking-wide ${
+                            flash.phase === 'live'
+                              ? 'text-orange-600 dark:text-orange-400'
+                              : flash.phase === 'upcoming'
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <Flame className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {flash.phase === 'live'
+                              ? `${flash.label} • LIVE`
+                              : flash.phase === 'upcoming'
+                              ? `${flash.label} • UPCOMING`
+                              : flash.phase === 'sold_out'
+                              ? `${flash.label} • SOLD OUT`
+                              : `${flash.label} • ENDED`}
+                          </span>
+                        </span>
+                        <span className="font-mono font-black text-slate-900 dark:text-white bg-white/80 dark:bg-slate-900/90 px-2 py-0.5 rounded-lg border border-orange-500/25 num-tabular">
+                          {flash.phase === 'upcoming'
+                            ? `Starts ${flash.formattedCountdown}`
+                            : flash.phase === 'live'
+                            ? flash.endAt
+                              ? `Ends ${flash.formattedCountdown}`
+                              : 'LIVE NOW'
+                            : flash.phase === 'sold_out'
+                            ? '0 Left'
+                            : 'Ended'}
+                        </span>
+                      </div>
+                      {flash.totalSlots > 0 && (
+                        <div className="mt-2">
+                          <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300 mb-1 num-tabular">
+                            <span>
+                              Limited Slots: {flash.soldSlots} / {flash.totalSlots} Claimed
+                            </span>
+                            <span
+                              className={
+                                (flash.remainingSlots ?? 0) <= 5
+                                  ? 'text-rose-600 dark:text-rose-400 font-black'
+                                  : 'text-orange-600 dark:text-orange-400'
+                              }
+                            >
+                              {flash.remainingSlots ?? 0} Left
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-500 ${
+                                flash.phase === 'sold_out'
+                                  ? 'bg-rose-500'
+                                  : 'bg-gradient-to-r from-orange-500 to-rose-500'
+                              }`}
+                              style={{ width: `${flash.progressPercent}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Per-user purchase limit / eligibility indicator if configured by Admin */}
+                  {(maxPerUser > 0 || product.blockIfHasAnyOrder || (isBlocked && !isFlashBlocked)) && (
                     <div
                       className={`mt-2.5 px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-between border ${
-                        isLimitReached
+                        isBlocked && !isFlashBlocked
                           ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400'
                           : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
                       }`}
                     >
-                      <span>Buy Limit per User:</span>
+                      <span>
+                        {eligibility.reasonCode === 'BLOCKED_BY_OTHER_ORDER'
+                          ? '1-Limit Rule:'
+                          : product.blockIfHasAnyOrder && maxPerUser === 0
+                          ? 'Eligibility:'
+                          : 'Buy Limit per User:'}
+                      </span>
                       <span className="num-tabular">
-                        {user ? `${userBoughtCount} / ${maxPerUser} Bought` : `Max ${maxPerUser}x / User`}
+                        {isBlocked && !isFlashBlocked
+                          ? eligibility.shortLabel
+                          : maxPerUser > 0
+                          ? user
+                            ? `${userBoughtCount} / ${maxPerUser} Bought`
+                            : `Max ${maxPerUser}x / User`
+                          : 'First-Order Only'}
                       </span>
                     </div>
                   )}
@@ -672,17 +790,17 @@ export const HomeView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handleDirectBuy(product)}
-                    disabled={isLimitReached}
+                    disabled={isBlocked}
                     className={`w-full mt-3 py-3 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                      isLimitReached
+                      isBlocked
                         ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
                         : 'text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-800 hover:to-emerald-700 shadow-md shadow-teal-700/25 active:scale-[0.99] cursor-pointer'
                     }`}
                   >
-                    {isLimitReached ? (
+                    {isBlocked ? (
                       <>
                         <AlertCircle className="w-4 h-4 text-rose-500" />
-                        <span>Purchase Limit Reached ({userBoughtCount}/{maxPerUser})</span>
+                        <span>{eligibility.shortLabel || 'Not Eligible'}</span>
                       </>
                     ) : (
                       <>

@@ -1165,6 +1165,19 @@ export async function getAllDbProducts(): Promise<any[] | null> {
           warranty: specsObj.warranty || '25 Years Performance Guarantee',
           inStock: specsObj.inStock !== false,
           maxPurchasePerUser: Math.max(0, Math.floor(Number(specsObj.maxPurchasePerUser ?? 0) || 0)),
+          blockIfHasAnyOrder: Boolean(specsObj.blockIfHasAnyOrder),
+          blocksOneLimitProducts: Boolean(specsObj.blocksOneLimitProducts),
+          isFlashSale: Boolean(specsObj.isFlashSale),
+          flashSaleLabel: specsObj.flashSaleLabel ? String(specsObj.flashSaleLabel) : '',
+          flashSaleStartAt:
+            specsObj.flashSaleStartAt !== undefined && specsObj.flashSaleStartAt !== null && Number(specsObj.flashSaleStartAt) > 0
+              ? Number(specsObj.flashSaleStartAt)
+              : null,
+          flashSaleEndAt:
+            specsObj.flashSaleEndAt !== undefined && specsObj.flashSaleEndAt !== null && Number(specsObj.flashSaleEndAt) > 0
+              ? Number(specsObj.flashSaleEndAt)
+              : null,
+          flashSaleTotalSlots: Math.max(0, Math.floor(Number(specsObj.flashSaleTotalSlots ?? 0) || 0)),
           isHot: Boolean(p.isHot),
           isPopular: Boolean(p.isPopular),
           updatedAt: Number(specsObj.updatedAt || (p.createdAt ? new Date(p.createdAt).getTime() : Date.now())),
@@ -1215,6 +1228,19 @@ export async function upsertDbProduct(prod: any) {
       vipRequirement: numOr(prod.vipRequirement ?? prod.minVip, 0),
       totalUnits: numOr(prod.totalUnits ?? prod.stock, 5000),
       maxPurchasePerUser: Math.max(0, Math.floor(numOr(prod.maxPurchasePerUser, 0))),
+      blockIfHasAnyOrder: Boolean(prod.blockIfHasAnyOrder),
+      blocksOneLimitProducts: Boolean(prod.blocksOneLimitProducts),
+      isFlashSale: Boolean(prod.isFlashSale),
+      flashSaleLabel: prod.flashSaleLabel ? String(prod.flashSaleLabel).trim().slice(0, 40) : '',
+      flashSaleStartAt:
+        prod.flashSaleStartAt !== undefined && prod.flashSaleStartAt !== null && Number(prod.flashSaleStartAt) > 0
+          ? Number(prod.flashSaleStartAt)
+          : null,
+      flashSaleEndAt:
+        prod.flashSaleEndAt !== undefined && prod.flashSaleEndAt !== null && Number(prod.flashSaleEndAt) > 0
+          ? Number(prod.flashSaleEndAt)
+          : null,
+      flashSaleTotalSlots: Math.max(0, Math.floor(numOr(prod.flashSaleTotalSlots, 0))),
       updatedAt: updatedAtMs,
     };
 

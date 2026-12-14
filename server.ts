@@ -50,6 +50,7 @@ import {
   evaluateWithdrawal24hLimit,
   validateWithdrawalAgainst24hLimit,
 } from './src/utils/withdrawalLimits.ts';
+import { evaluateProductPurchaseEligibility, evaluateFlashSaleStatus } from './src/utils/productPurchaseRules.ts';
 import {
   getSqliteDb,
   upsertOrderInSql,
@@ -62,11 +63,32 @@ import {
   saveDeletedOrder,
   upsertProductInSql,
   getAllProductsFromSql,
+  getActiveOrderCountsByProductFromSql,
   deleteProductFromSql,
   replaceAllProductsInSql,
   initAndSyncSqlProducts,
   syncAllRealUserOrders,
 } from './src/db/sqliteOrders.ts';
+import {
+  ALL_SUB_ADMIN_PERMISSIONS,
+  initSubAdminAndNotificationTables,
+  listSubAdminsFromSql,
+  getSubAdminRowById,
+  createSubAdminRecord,
+  updateSubAdminRecord,
+  deleteSubAdminRecord,
+  authenticateSubAdmin,
+  syncSubAdminsWithPostgres,
+  createUserNotification,
+  listNotificationsForUser,
+  listAllNotificationsForAdmin,
+  markNotificationsReadForUser,
+  dismissNotificationForUser,
+  deleteAdminNotification,
+  syncNotificationsWithPostgres,
+  registerNotificationPushListener,
+} from './src/db/sqliteSubAdminsAndNotifs.ts';
+import type { AdminSessionInfo, AdminTabKey } from './src/types/index.ts';
 import {
   initSqliteNoticesTable,
   getAllNoticesFromSql,
@@ -74,6 +96,20 @@ import {
   upsertNoticeInSql,
   deleteNoticeFromSql,
 } from './src/db/sqliteNotices.ts';
+import {
+  initSqliteAdsTables,
+  listLiveAdsFromSql,
+  getLiveAdByIdFromSql,
+  upsertLiveAdInSql,
+  toggleLiveAdActiveInSql,
+  deleteLiveAdFromSql,
+  recordAdEventInSql,
+  getAdsAnalyticsSummaryFromSql,
+  upsertLiveAdToPostgres,
+  deleteLiveAdFromPostgres,
+  recordAdEventToPostgres,
+  syncAdsWithPostgres,
+} from './src/db/sqliteAds.ts';
 import * as webpushMod from 'web-push';
 const webpush = ((webpushMod as any).default || webpushMod) as typeof webpushMod;
 import {
@@ -910,6 +946,20 @@ app.post('/api/platform-settings', async (req, res) => {
     } catch (dbErr) {
       console.warn('Could not persist platform settings to Cloud SQL:', dbErr);
     }
+    if (
+      'isAdMobEnabled' in body ||
+      'adMobTestMode' in body ||
+      'adMobAppId' in body ||
+      'adMobBannerUnitId' in body ||
+      'adMobPublisherId' in body ||
+      'adSenseBannerSlot' in body ||
+      'adMobBannerSize' in body ||
+      'adMobPosition' in body ||
+      'adMobPlacements' in body ||
+      'adMobRefreshSeconds' in body
+    ) {
+      broadcastLiveAdsUpdate('config', updated).catch(() => {});
+    }
     return res.json({
       success: true,
       message: 'Platform settings saved permanently in Cloud SQL database and disk!',
@@ -929,6 +979,20 @@ app.post('/api/admin/platform-settings', async (req, res) => {
     } catch (dbErr) {
       console.warn('Could not persist platform settings to Cloud SQL:', dbErr);
     }
+    if (
+      'isAdMobEnabled' in body ||
+      'adMobTestMode' in body ||
+      'adMobAppId' in body ||
+      'adMobBannerUnitId' in body ||
+      'adMobPublisherId' in body ||
+      'adSenseBannerSlot' in body ||
+      'adMobBannerSize' in body ||
+      'adMobPosition' in body ||
+      'adMobPlacements' in body ||
+      'adMobRefreshSeconds' in body
+    ) {
+      broadcastLiveAdsUpdate('config', updated).catch(() => {});
+    }
     return res.json({
       success: true,
       message: 'Platform settings saved permanently in Cloud SQL database and disk!',
@@ -939,33 +1003,377 @@ app.post('/api/admin/platform-settings', async (req, res) => {
   }
 });
 
-// API Routes: Google AdMob Configuration & Permanent Storage
-app.get('/api/admob/config', async (_req, res) => {
+// =========================================================
+// REAL-TIME ADS STREAM (SSE) + LIVE CAMPAIGNS + ANALYTICS
+// =========================================================
+interface AdSseClient {
+  id: string;
+  res: express.Response;
+  role: 'user' | 'admin';
+  connectedAt: number;
+}
+const adSseClients = new Set<AdSseClient>();
+let analyticsBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getConnectedAdViewerCount(): number {
+  let viewers = 0;
+  for (const c of adSseClients) {
+    if (c.role === 'user') viewers += 1;
+  }
+  return viewers;
+}
+
+function buildLiveAdsRuntimeConfig(settings: Record<string, any>) {
+  const publisherId = deriveAdMobPublisherIdServer(settings);
+  return {
+    isAdMobEnabled: settings.isAdMobEnabled !== false,
+    adMobTestMode: settings.adMobTestMode === true,
+    adMobAppId: String(settings.adMobAppId || PERMANENT_LIVE_ADMOB_APP_ID).trim(),
+    adMobBannerUnitId: String(settings.adMobBannerUnitId || PERMANENT_LIVE_ADMOB_BANNER_ID).trim(),
+    adMobPublisherId: publisherId,
+    adSenseBannerSlot: String(settings.adSenseBannerSlot || '').trim(),
+    adMobBannerSize: (settings.adMobBannerSize || 'ADAPTIVE_BANNER') as
+      | 'BANNER_320x50'
+      | 'ADAPTIVE_BANNER'
+      | 'LARGE_BANNER_320x100',
+    adMobPosition: (settings.adMobPosition || 'inline') as 'inline' | 'top' | 'bottom',
+    adMobPlacements: {
+      home: true,
+      invest: true,
+      notice: true,
+      blog: true,
+      account: true,
+      ...(settings.adMobPlacements || {}),
+    },
+    adMobRefreshSeconds: Math.max(15, Math.min(300, Number(settings.adMobRefreshSeconds || 60))),
+  };
+}
+
+function writeSsePacket(client: AdSseClient, eventName: string, payload: unknown): boolean {
+  try {
+    client.res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (typeof (client.res as any).flush === 'function') {
+      (client.res as any).flush();
+    }
+    return true;
+  } catch {
+    adSseClients.delete(client);
+    return false;
+  }
+}
+
+async function broadcastLiveAdsUpdate(
+  reason: string,
+  settingsOverride?: Record<string, any>,
+  onlyAdmins = false
+) {
+  if (adSseClients.size === 0) return;
+  try {
+    const settings = settingsOverride || (await getEffectivePlatformSettingsServer());
+    const config = buildLiveAdsRuntimeConfig(settings);
+    const activeAds = listLiveAdsFromSql(true);
+    const allAds = listLiveAdsFromSql(false);
+    const activeViewers = getConnectedAdViewerCount();
+    const stats = getAdsAnalyticsSummaryFromSql(activeViewers);
+    const ts = Date.now();
+
+    const userPayload = {
+      type: 'ads_update',
+      reason,
+      config,
+      ads: activeAds,
+      activeViewers,
+      ts,
+    };
+
+    const adminPayload = {
+      type: 'ads_update',
+      reason,
+      config,
+      ads: activeAds,
+      allAds,
+      activeViewers,
+      stats,
+      ts,
+    };
+
+    for (const client of Array.from(adSseClients)) {
+      if (onlyAdmins && client.role !== 'admin') continue;
+      writeSsePacket(client, 'ads_update', client.role === 'admin' ? adminPayload : userPayload);
+    }
+  } catch (err) {
+    console.warn('[Real-Time Ads SSE] Broadcast note:', err);
+  }
+}
+
+function scheduleAdminAnalyticsBroadcast() {
+  if (analyticsBroadcastTimer) return;
+  analyticsBroadcastTimer = setTimeout(() => {
+    analyticsBroadcastTimer = null;
+    broadcastLiveAdsUpdate('analytics', undefined, true).catch(() => {});
+  }, 600);
+}
+
+// Keep SSE connections alive through proxies/CDNs
+setInterval(() => {
+  if (adSseClients.size === 0) return;
+  const pingData = JSON.stringify({ ts: Date.now(), activeViewers: getConnectedAdViewerCount() });
+  for (const client of Array.from(adSseClients)) {
+    try {
+      client.res.write(`event: ping\ndata: ${pingData}\n\n`);
+    } catch {
+      adSseClients.delete(client);
+    }
+  }
+}, 25000);
+
+// Real-time Server-Sent Events stream for User App, Chrome Web, and Admin Panel
+app.get('/api/ads/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const role: 'user' | 'admin' = String(req.query.role || '').toLowerCase() === 'admin' ? 'admin' : 'user';
+  const client: AdSseClient = {
+    id: `ads-sse-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    res,
+    role,
+    connectedAt: Date.now(),
+  };
+  adSseClients.add(client);
+
   try {
     const settings = await getEffectivePlatformSettingsServer();
-    const publisherId = deriveAdMobPublisherIdServer(settings);
+    const config = buildLiveAdsRuntimeConfig(settings);
+    const activeAds = listLiveAdsFromSql(true);
+    const activeViewers = getConnectedAdViewerCount();
+    if (role === 'admin') {
+      const allAds = listLiveAdsFromSql(false);
+      const stats = getAdsAnalyticsSummaryFromSql(activeViewers);
+      writeSsePacket(client, 'ads_update', {
+        type: 'ads_update',
+        reason: 'initial',
+        config,
+        ads: activeAds,
+        allAds,
+        activeViewers,
+        stats,
+        ts: Date.now(),
+      });
+    } else {
+      writeSsePacket(client, 'ads_update', {
+        type: 'ads_update',
+        reason: 'initial',
+        config,
+        ads: activeAds,
+        activeViewers,
+        ts: Date.now(),
+      });
+      // Notify any connected Admin panels that live viewer count changed
+      scheduleAdminAnalyticsBroadcast();
+    }
+  } catch (err) {
+    console.warn('[Real-Time Ads SSE] Initial payload error:', err);
+  }
+
+  req.on('close', () => {
+    const wasUser = client.role === 'user';
+    adSseClients.delete(client);
+    if (wasUser) {
+      scheduleAdminAnalyticsBroadcast();
+    }
+  });
+});
+
+// Cache-free instant JSON snapshot for user devices (initial hydration & visibility resume)
+app.get('/api/ads/live', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const config = buildLiveAdsRuntimeConfig(settings);
+    const ads = listLiveAdsFromSql(true);
     return res.json({
       success: true,
-      config: {
-        isAdMobEnabled: settings.isAdMobEnabled !== false,
-        adMobTestMode: settings.adMobTestMode !== false,
-        adMobAppId: String(settings.adMobAppId || GOOGLE_TEST_ADMOB_APP_ID).trim(),
-        adMobBannerUnitId: String(settings.adMobBannerUnitId || GOOGLE_TEST_ADMOB_BANNER_ID).trim(),
-        adMobPublisherId: publisherId,
-        adSenseBannerSlot: String(settings.adSenseBannerSlot || '').trim(),
-        adMobBannerSize: settings.adMobBannerSize || 'ADAPTIVE_BANNER',
-        adMobPosition: settings.adMobPosition || 'inline',
-        adMobPlacements: {
-          home: true,
-          invest: true,
-          notice: true,
-          blog: true,
-          account: true,
-          ...(settings.adMobPlacements || {}),
-        },
-        adMobRefreshSeconds: Math.max(30, Number(settings.adMobRefreshSeconds || 60)),
-      },
-      appAdsTxtLine: `google.com, ${publisherId}, DIRECT, f08c47fec0942fa0`,
+      config,
+      ads,
+      activeViewers: getConnectedAdViewerCount(),
+      ts: Date.now(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Real-time Ad Impression & Click Tracker (PostgreSQL + SQLite + Live Admin Push)
+app.post('/api/ads/track', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const body = req.body || {};
+    const eventType = body.eventType === 'click' ? 'click' : 'impression';
+    const adId = String(body.adId || 'network-ad').trim().slice(0, 80);
+    const placement = String(body.placement || 'home').trim().slice(0, 24);
+    const source: 'sponsored' | 'adsense' | 'admob' | 'fallback' =
+      body.source === 'adsense' || body.source === 'admob' || body.source === 'fallback'
+        ? body.source
+        : 'sponsored';
+    const userId = String(body.userId || '').trim().slice(0, 64);
+
+    const recorded = recordAdEventInSql({
+      adId,
+      eventType,
+      placement,
+      source,
+      userId,
+    });
+
+    recordAdEventToPostgres({
+      eventUid: recorded.eventUid,
+      adId,
+      eventType,
+      placement,
+      source,
+      userId,
+      createdAt: recorded.createdAt,
+    }).catch(() => {});
+
+    scheduleAdminAnalyticsBroadcast();
+
+    return res.json({ success: true, eventUid: recorded.eventUid, ts: recorded.createdAt });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin: Get all Live Ad campaigns, runtime config & real-time analytics
+app.get('/api/admin/ads', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const config = buildLiveAdsRuntimeConfig(settings);
+    const ads = listLiveAdsFromSql(false);
+    const activeViewers = getConnectedAdViewerCount();
+    const stats = getAdsAnalyticsSummaryFromSql(activeViewers);
+    return res.json({
+      success: true,
+      config,
+      ads,
+      stats,
+      activeViewers,
+      ts: Date.now(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin: Create or Update a Live Ad Campaign & push immediately to all users
+app.post('/api/admin/ads', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    if (!title) {
+      return res.status(400).json({ success: false, error: 'Ad headline/title is required.' });
+    }
+    if (body.actionType === 'url') {
+      const rawUrl = String(body.actionUrl || '').trim();
+      if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Valid external URL starting with https:// or http:// is required.',
+        });
+      }
+    }
+
+    const saved = upsertLiveAdInSql({
+      id: body.id ? String(body.id).trim() : undefined,
+      title,
+      description: String(body.description || '').trim(),
+      ctaText: String(body.ctaText || 'Explore').trim(),
+      badgeText: String(body.badgeText || 'Ad').trim(),
+      imageUrl: String(body.imageUrl || '').trim(),
+      actionType: body.actionType,
+      actionUrl: String(body.actionUrl || '').trim(),
+      placements: body.placements,
+      priority: Number(body.priority) || 10,
+      isActive: body.isActive !== false,
+    });
+
+    await upsertLiveAdToPostgres(saved);
+    broadcastLiveAdsUpdate('campaign_saved').catch(() => {});
+
+    return res.json({
+      success: true,
+      message: 'Live Ad saved and pushed in real time to all connected users!',
+      ad: saved,
+      ads: listLiveAdsFromSql(false),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin: Instant 1-tap Active/Paused toggle with real-time broadcast
+app.put('/api/admin/ads/:id/toggle', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const id = String(req.params.id || '').trim();
+    const existing = getLiveAdByIdFromSql(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Ad campaign not found.' });
+    }
+    const nextActive =
+      typeof req.body?.isActive === 'boolean' ? req.body.isActive : !existing.isActive;
+    const updated = toggleLiveAdActiveInSql(id, nextActive);
+    if (updated) {
+      await upsertLiveAdToPostgres(updated);
+      broadcastLiveAdsUpdate('campaign_toggled').catch(() => {});
+    }
+    return res.json({
+      success: true,
+      ad: updated,
+      ads: listLiveAdsFromSql(false),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin: Delete Live Ad permanently & remove immediately from all connected users
+app.delete('/api/admin/ads/:id', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const id = String(req.params.id || '').trim();
+    const deleted = deleteLiveAdFromSql(id);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Ad campaign not found.' });
+    }
+    await deleteLiveAdFromPostgres(id);
+    broadcastLiveAdsUpdate('campaign_deleted').catch(() => {});
+    return res.json({
+      success: true,
+      message: 'Live Ad deleted and removed in real time!',
+      ads: listLiveAdsFromSql(false),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// API Routes: Google AdMob Configuration & Permanent Storage
+app.get('/api/admob/config', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    const settings = await getEffectivePlatformSettingsServer();
+    const config = buildLiveAdsRuntimeConfig(settings);
+    return res.json({
+      success: true,
+      config,
+      appAdsTxtLine: `google.com, ${config.adMobPublisherId}, DIRECT, f08c47fec0942fa0`,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -978,8 +1386,12 @@ app.post('/api/admin/admob-settings', async (req, res) => {
     const adMobPayload: Record<string, any> = {};
     if ('isAdMobEnabled' in body) adMobPayload.isAdMobEnabled = Boolean(body.isAdMobEnabled);
     if ('adMobTestMode' in body) adMobPayload.adMobTestMode = Boolean(body.adMobTestMode);
-    if (typeof body.adMobAppId === 'string') adMobPayload.adMobAppId = body.adMobAppId.trim() || GOOGLE_TEST_ADMOB_APP_ID;
-    if (typeof body.adMobBannerUnitId === 'string') adMobPayload.adMobBannerUnitId = body.adMobBannerUnitId.trim() || GOOGLE_TEST_ADMOB_BANNER_ID;
+    if (typeof body.adMobAppId === 'string') {
+      adMobPayload.adMobAppId = body.adMobAppId.trim() || PERMANENT_LIVE_ADMOB_APP_ID;
+    }
+    if (typeof body.adMobBannerUnitId === 'string') {
+      adMobPayload.adMobBannerUnitId = body.adMobBannerUnitId.trim() || PERMANENT_LIVE_ADMOB_BANNER_ID;
+    }
     if (typeof body.adMobPublisherId === 'string') adMobPayload.adMobPublisherId = body.adMobPublisherId.trim();
     if (typeof body.adSenseBannerSlot === 'string') adMobPayload.adSenseBannerSlot = body.adSenseBannerSlot.trim();
     if (body.adMobBannerSize === 'BANNER_320x50' || body.adMobBannerSize === 'ADAPTIVE_BANNER' || body.adMobBannerSize === 'LARGE_BANNER_320x100') {
@@ -998,7 +1410,7 @@ app.post('/api/admin/admob-settings', async (req, res) => {
       };
     }
     if ('adMobRefreshSeconds' in body) {
-      adMobPayload.adMobRefreshSeconds = Math.max(30, Math.min(300, Number(body.adMobRefreshSeconds) || 60));
+      adMobPayload.adMobRefreshSeconds = Math.max(15, Math.min(300, Number(body.adMobRefreshSeconds) || 60));
     }
 
     const updated = saveServerPlatformSettings(adMobPayload);
@@ -1007,10 +1419,11 @@ app.post('/api/admin/admob-settings', async (req, res) => {
     } catch (dbErr) {
       console.warn('Could not persist AdMob settings to Cloud SQL:', dbErr);
     }
+    broadcastLiveAdsUpdate('config', updated).catch(() => {});
     const publisherId = deriveAdMobPublisherIdServer(updated);
     return res.json({
       success: true,
-      message: 'Google AdMob settings saved permanently!',
+      message: 'Google AdMob settings saved and broadcast in real time!',
       settings: updated,
       appAdsTxtLine: `google.com, ${publisherId}, DIRECT, f08c47fec0942fa0`,
     });
@@ -3016,24 +3429,71 @@ app.post('/api/user/purchase-product', async (req, res) => {
       });
     }
 
-    // Enforce Admin Per-User Product Purchase Limit (Authoritative DB check across PostgreSQL + SQLite)
+    // Enforce Admin Product Purchase Rules (Authoritative DB check across PostgreSQL + SQLite):
+    // 0) Scheduled Flash Sale countdown window & limited global slots
+    // 1) Per-user buy limit (`maxPurchasePerUser`)
+    // 2) First-order-only lock (`blockIfHasAnyOrder`)
+    // 3) Cross-order rule: if user already bought an order with `blocksOneLimitProducts`, block all 1-limit products
     const cleanProductId = String(product.id || '').trim();
     const authoritativeProducts = await getAuthoritativeProductsList().catch(() => []);
     const dbMatchedProduct = authoritativeProducts.find(
       (p: any) => String(p?.id || '').trim() === cleanProductId
     );
-    const maxPurchasePerUser = Math.max(
-      0,
-      Math.floor(
-        Number(
-          dbMatchedProduct?.maxPurchasePerUser !== undefined
-            ? dbMatchedProduct.maxPurchasePerUser
-            : product.maxPurchasePerUser
-        ) || 0
-      )
-    );
+    const effectiveTargetProduct = {
+      ...(product || {}),
+      ...(dbMatchedProduct || {}),
+      id: cleanProductId,
+      name: String(dbMatchedProduct?.name || product.name || 'this product'),
+      maxPurchasePerUser: Math.max(
+        0,
+        Math.floor(
+          Number(
+            dbMatchedProduct?.maxPurchasePerUser !== undefined
+              ? dbMatchedProduct.maxPurchasePerUser
+              : product.maxPurchasePerUser
+          ) || 0
+        )
+      ),
+      blockIfHasAnyOrder:
+        dbMatchedProduct?.blockIfHasAnyOrder !== undefined
+          ? Boolean(dbMatchedProduct.blockIfHasAnyOrder)
+          : Boolean(product.blockIfHasAnyOrder),
+      blocksOneLimitProducts:
+        dbMatchedProduct?.blocksOneLimitProducts !== undefined
+          ? Boolean(dbMatchedProduct.blocksOneLimitProducts)
+          : Boolean(product.blocksOneLimitProducts),
+      isFlashSale:
+        dbMatchedProduct?.isFlashSale !== undefined
+          ? Boolean(dbMatchedProduct.isFlashSale)
+          : Boolean(product.isFlashSale),
+      flashSaleLabel: String(dbMatchedProduct?.flashSaleLabel || product.flashSaleLabel || 'Flash Sale'),
+      flashSaleStartAt:
+        dbMatchedProduct?.flashSaleStartAt !== undefined
+          ? dbMatchedProduct.flashSaleStartAt
+          : product.flashSaleStartAt || null,
+      flashSaleEndAt:
+        dbMatchedProduct?.flashSaleEndAt !== undefined
+          ? dbMatchedProduct.flashSaleEndAt
+          : product.flashSaleEndAt || null,
+      flashSaleTotalSlots: Math.max(
+        0,
+        Math.floor(
+          Number(
+            dbMatchedProduct?.flashSaleTotalSlots !== undefined
+              ? dbMatchedProduct.flashSaleTotalSlots
+              : product.flashSaleTotalSlots
+          ) || 0
+        )
+      ),
+      flashSaleSoldCount: Number(dbMatchedProduct?.flashSaleSoldCount || 0),
+    };
 
-    if (maxPurchasePerUser > 0 && cleanProductId) {
+    const needsOrderRuleCheck =
+      effectiveTargetProduct.isFlashSale ||
+      effectiveTargetProduct.maxPurchasePerUser > 0 ||
+      effectiveTargetProduct.blockIfHasAnyOrder;
+
+    if (needsOrderRuleCheck && cleanProductId) {
       const deletedSetForLimit = loadDeletedOrders();
       const userOrdersMap = new Map<string, any>();
       try {
@@ -3056,20 +3516,30 @@ app.post('/api/user/purchase-product', async (req, res) => {
         } catch {}
       }
 
-      const purchasedCount = Array.from(userOrdersMap.values()).filter((o: any) => {
-        const oProdId = String(o.productId || '').trim();
-        const oStatus = String(o.status || 'active').toLowerCase();
-        return oProdId === cleanProductId && oStatus !== 'cancelled';
-      }).length;
+      // Fresh global flash sale slot count across SQLite + PostgreSQL when flashSaleTotalSlots > 0
+      let liveFlashSoldSlots = effectiveTargetProduct.flashSaleSoldCount;
+      if (effectiveTargetProduct.isFlashSale && effectiveTargetProduct.flashSaleTotalSlots > 0) {
+        const slotCounts = await getGlobalActiveOrderCountsByProduct();
+        liveFlashSoldSlots = Number(slotCounts[cleanProductId] || 0);
+      }
 
-      if (purchasedCount >= maxPurchasePerUser) {
-        const prodTitle = String(dbMatchedProduct?.name || product.name || 'this product');
+      const eligibility = evaluateProductPurchaseEligibility(
+        effectiveTargetProduct,
+        authoritativeProducts,
+        Array.from(userOrdersMap.values()),
+        Date.now(),
+        liveFlashSoldSlots
+      );
+
+      if (!eligibility.allowed) {
         return res.status(400).json({
           success: false,
-          code: 'PURCHASE_LIMIT_REACHED',
-          maxPurchasePerUser,
-          purchasedCount,
-          error: `Purchase limit reached! You can buy "${prodTitle}" maximum ${maxPurchasePerUser} time${maxPurchasePerUser > 1 ? 's' : ''} per account (already bought ${purchasedCount}/${maxPurchasePerUser}).`,
+          code: eligibility.reasonCode,
+          maxPurchasePerUser: eligibility.maxPurchasePerUser,
+          purchasedCount: eligibility.userBoughtCount,
+          blockingProductName: eligibility.blockingProductName,
+          flashSale: eligibility.flashSale,
+          error: eligibility.reasonMessage,
           user,
         });
       }
@@ -7273,6 +7743,55 @@ function mirrorProductsToDiskFile(productsList: any[]) {
   }
 }
 
+async function getGlobalActiveOrderCountsByProduct(): Promise<Record<string, number>> {
+  const deletedSet = loadDeletedOrders();
+  const seenOrderIds = new Set<string>();
+  const counts: Record<string, number> = {};
+
+  const recordOrder = (o: any) => {
+    if (!o || !o.productId) return;
+    const oid = String(o.id || '').trim().toLowerCase();
+    if (oid && (deletedSet.has(oid) || seenOrderIds.has(oid))) return;
+    const status = String(o.status || 'active').toLowerCase();
+    if (status === 'cancelled') return;
+    if (oid) seenOrderIds.add(oid);
+    const pid = String(o.productId).trim();
+    counts[pid] = (counts[pid] || 0) + 1;
+  };
+
+  try {
+    const sqlOrders = getAllOrdersFromSql();
+    for (const o of sqlOrders) recordOrder(o);
+  } catch {
+    try {
+      return getActiveOrderCountsByProductFromSql();
+    } catch {}
+  }
+
+  if (isSqlConfigured) {
+    try {
+      const pgOrders = await getAllDbOrders();
+      for (const o of pgOrders || []) recordOrder(o);
+    } catch {}
+  }
+  return counts;
+}
+
+async function attachFlashSaleCountsToProducts(list: any[]): Promise<any[]> {
+  if (!Array.isArray(list) || list.length === 0) return list;
+  const hasFlash = list.some((p) => Boolean(p?.isFlashSale));
+  if (!hasFlash) return list;
+  const counts = await getGlobalActiveOrderCountsByProduct().catch(() => ({} as Record<string, number>));
+  return list.map((p) => {
+    if (!p || !p.isFlashSale) return p;
+    const pid = String(p.id || '').trim();
+    return {
+      ...p,
+      flashSaleSoldCount: Number(counts[pid] || 0),
+    };
+  });
+}
+
 async function getAuthoritativeProductsList(): Promise<any[]> {
   if (isSqlConfigured) {
     const pgProds = await getAllDbProducts();
@@ -7280,14 +7799,14 @@ async function getAuthoritativeProductsList(): Promise<any[]> {
       // Mirror PostgreSQL's exact authoritative list into SQLite & disk so everything stays 100% identical
       try { replaceAllProductsInSql(pgProds); } catch {}
       mirrorProductsToDiskFile(pgProds);
-      return pgProds;
+      return await attachFlashSaleCountsToProducts(pgProds);
     }
   }
   // Local SQLite authoritative fallback (when PostgreSQL is not configured or temporarily unreachable)
-  const sqlProds = getAllProductsFromSql();
-  return sqlProds.sort(
+  const sqlProds = getAllProductsFromSql().sort(
     (a: any, b: any) => (Number(a.price) || 0) - (Number(b.price) || 0) || String(a.id).localeCompare(String(b.id))
   );
+  return await attachFlashSaleCountsToProducts(sqlProds);
 }
 
 app.get('/api/products', async (_req, res) => {
@@ -7317,9 +7836,23 @@ app.post('/api/products', async (req, res) => {
     }
 
     const cleanId = String(prod.id).trim();
+    const existingListBefore = await getAuthoritativeProductsList().catch(() => []);
+    const existingBefore = existingListBefore.find((p: any) => String(p?.id || '').trim() === cleanId);
+
     const priceNum = Number(prod.price) || 0;
     const dailyNum = Number(prod.dailyEarnings) || 0;
     const cycleNum = Number(prod.cycleDays || 45);
+    const isFlashSale = Boolean(prod.isFlashSale);
+    const flashSaleStartAt =
+      isFlashSale && prod.flashSaleStartAt !== undefined && prod.flashSaleStartAt !== null && Number(prod.flashSaleStartAt) > 0
+        ? Number(prod.flashSaleStartAt)
+        : null;
+    const flashSaleEndAt =
+      isFlashSale && prod.flashSaleEndAt !== undefined && prod.flashSaleEndAt !== null && Number(prod.flashSaleEndAt) > 0
+        ? Number(prod.flashSaleEndAt)
+        : null;
+    const flashSaleTotalSlots = isFlashSale ? Math.max(0, Math.floor(Number(prod.flashSaleTotalSlots) || 0)) : 0;
+
     const cleanProd = {
       ...prod,
       id: cleanId,
@@ -7334,6 +7867,13 @@ app.post('/api/products', async (req, res) => {
       cycleDays: cycleNum,
       totalRevenue: Number(prod.totalRevenue || (dailyNum * cycleNum).toFixed(2)),
       maxPurchasePerUser: Math.max(0, Math.floor(Number(prod.maxPurchasePerUser) || 0)),
+      blockIfHasAnyOrder: Boolean(prod.blockIfHasAnyOrder),
+      blocksOneLimitProducts: Boolean(prod.blocksOneLimitProducts),
+      isFlashSale,
+      flashSaleLabel: isFlashSale ? String(prod.flashSaleLabel || 'Flash Sale').trim().slice(0, 40) : '',
+      flashSaleStartAt,
+      flashSaleEndAt,
+      flashSaleTotalSlots,
       updatedAt: Date.now(),
     };
 
@@ -7364,7 +7904,39 @@ app.post('/api/products', async (req, res) => {
       console.warn('Error mirroring product in SQLite SQL:', sqlErr);
     }
 
-    // 3. Fetch authoritative list & mirror to disk
+    // 3. Auto-broadcast Instant In-App Push Notification for new Flash Sale or brand-new product
+    try {
+      const isNewProduct = !existingBefore;
+      const isNewlyFlashSale = isFlashSale && (!existingBefore || !existingBefore.isFlashSale);
+      if (isNewlyFlashSale) {
+        const fsEval = evaluateFlashSaleStatus(savedProduct, Date.now(), 0);
+        const slotText = flashSaleTotalSlots > 0 ? ` Limited to ${flashSaleTotalSlots} slots only.` : '';
+        await createUserNotification({
+          targetUserId: 'ALL',
+          category: 'flash_sale',
+          title: `${savedProduct.flashSaleLabel || 'Flash Sale'}: ${savedProduct.name}`,
+          message:
+            fsEval.phase === 'upcoming'
+              ? `Scheduled Flash Sale for "${savedProduct.name}" ($${priceNum}) starts in ${fsEval.formattedCountdown}!${slotText}`
+              : `Flash Sale is LIVE now for "${savedProduct.name}" ($${priceNum}, +$${dailyNum}/day)!${slotText}`,
+          actionTab: 'invest',
+          meta: { productId: cleanId, isFlashSale: true },
+        });
+      } else if (isNewProduct) {
+        await createUserNotification({
+          targetUserId: 'ALL',
+          category: 'product',
+          title: `New Plan Launched: ${savedProduct.name}`,
+          message: `"${savedProduct.name}" ($${priceNum}) is now live with +$${dailyNum}/day return for ${cycleNum} days.`,
+          actionTab: 'invest',
+          meta: { productId: cleanId },
+        });
+      }
+    } catch (notifErr) {
+      console.warn('[Notifications] Product broadcast error:', notifErr);
+    }
+
+    // 4. Fetch authoritative list & mirror to disk
     const authoritativeList = await getAuthoritativeProductsList();
 
     return res.json({
@@ -8959,6 +9531,20 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
         await createTransaction(updatedTx).catch(() => {});
       }
 
+      // Emit instant per-user push notification for withdrawal approval
+      const notifUserId = String(updatedTx?.userId || targetUid || '').trim();
+      if (notifUserId) {
+        const amtNum = Number(updatedTx?.amount || targetAmt || 0);
+        await createUserNotification({
+          targetUserId: notifUserId,
+          category: 'withdrawal',
+          title: `Withdrawal Approved ($${amtNum.toFixed(2)})`,
+          message: `Your withdrawal of $${amtNum.toFixed(2)} (₹${Math.round(amtNum * 100).toLocaleString('en-IN')}) has been paid${finalUtr ? ` · UTR: ${finalUtr}` : ''}.`,
+          actionTab: 'account',
+          meta: { txId: updatedTx?.id, status: 'completed', amount: amtNum, utr: finalUtr || '' },
+        }).catch(() => {});
+      }
+
       return res.json({
         success: true,
         message: `Withdrawal approved & marked as Paid (${finalUtr ? `UTR: ${finalUtr}` : 'Settled'})`,
@@ -9076,6 +9662,19 @@ app.post('/api/admin/withdrawals/action', async (req, res) => {
       } catch {}
       if (!dbRejected && isSqlConfigured) {
         await createTransaction(updatedTx).catch(() => {});
+      }
+
+      // Emit instant per-user push notification for withdrawal rejection + refund
+      const rejNotifUid = String(updatedTx?.userId || targetUid || '').trim();
+      if (rejNotifUid) {
+        await createUserNotification({
+          targetUserId: rejNotifUid,
+          category: 'withdrawal',
+          title: `Withdrawal Rejected & Refunded ($${numAmount.toFixed(2)})`,
+          message: `Your withdrawal of $${numAmount.toFixed(2)} was rejected (${rejectMsg}) and refunded to your Withdrawal Wallet.`,
+          actionTab: 'account',
+          meta: { txId: updatedTx?.id, status: 'rejected', amount: numAmount, reason: rejectMsg },
+        }).catch(() => {});
       }
 
       return res.json({
@@ -9341,6 +9940,18 @@ app.post('/api/admin/recharges/action', async (req, res) => {
       }
       saveServerTransactions(backupTxs);
 
+      // Emit instant per-user push notification for recharge approval
+      if (targetUserId) {
+        await createUserNotification({
+          targetUserId,
+          category: 'recharge',
+          title: `Deposit Approved (+$${numAmount.toFixed(2)})`,
+          message: `Your deposit of $${numAmount.toFixed(2)} (₹${Math.round(numAmount * 100).toLocaleString('en-IN')}) has been verified and credited to your wallet.`,
+          actionTab: 'account',
+          meta: { txId: updatedTx?.id, status: 'completed', amount: numAmount },
+        }).catch(() => {});
+      }
+
       return res.json({
         success: true,
         message: `Deposit of $${numAmount.toFixed(2)} approved & credited to user wallet`,
@@ -9423,6 +10034,18 @@ app.post('/api/admin/recharges/action', async (req, res) => {
         backupTxs.unshift(updatedTx);
       }
       saveServerTransactions(backupTxs);
+
+      // Emit instant per-user push notification for recharge rejection
+      if (targetUserId) {
+        await createUserNotification({
+          targetUserId,
+          category: 'recharge',
+          title: `Deposit Rejected ($${numAmount.toFixed(2)})`,
+          message: `Your deposit request of $${numAmount.toFixed(2)} could not be approved (${rejectMsg}). Please check your UTR or contact support.`,
+          actionTab: 'account',
+          meta: { txId: updatedTx?.id, status: 'rejected', amount: numAmount, reason: rejectMsg },
+        }).catch(() => {});
+      }
 
       return res.json({
         success: true,
@@ -10900,20 +11523,505 @@ function sanitizeShopImagesArray(rawImages: unknown, fallbackSingle?: unknown): 
   return out;
 }
 
-async function isValidAdminShopPin(req: express.Request): Promise<boolean> {
+// =========================================================
+// ADMIN & ROLE-BASED SUB-ADMIN SESSION AUTH (HMAC-SHA256)
+// =========================================================
+const ADMIN_SESSION_SECRET =
+  String(process.env.ADMIN_SESSION_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+function signAdminSessionToken(payload: { sub: string; isMaster: boolean; username: string }): string {
+  const body = {
+    ...payload,
+    iat: Date.now(),
+    exp: Date.now() + ADMIN_SESSION_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(body), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', ADMIN_SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyAdminSessionToken(token: string): { sub: string; isMaster: boolean; username: string; exp: number } | null {
+  const parts = String(token || '').trim().split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+  try {
+    const expectedSig = crypto.createHmac('sha256', ADMIN_SESSION_SECRET).update(encoded).digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Number(parsed.exp) < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAdminSession(req: express.Request): Promise<AdminSessionInfo | null> {
+  // 1. Check Bearer token first (Master Admin OR Sub-Admin)
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const token = authHeader.slice(7).trim();
+    const verified = verifyAdminSessionToken(token);
+    if (verified) {
+      if (verified.isMaster) {
+        return {
+          isMaster: true,
+          id: 'master_admin',
+          username: verified.username || 'admin',
+          displayName: 'Master Admin',
+          roleName: 'Super Admin',
+          permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+        };
+      }
+      const row = getSubAdminRowById(verified.sub);
+      if (row && Number(row.is_active) === 1) {
+        let perms: AdminTabKey[] = [];
+        try {
+          const parsed = JSON.parse(String(row.permissions_json || '[]'));
+          if (Array.isArray(parsed)) perms = parsed;
+        } catch {}
+        return {
+          isMaster: false,
+          id: String(row.id),
+          username: String(row.username),
+          displayName: String(row.display_name || row.username),
+          roleName: String(row.role_name || 'Staff'),
+          permissions: perms,
+        };
+      }
+      return null;
+    }
+  }
+
+  // 2. Fallback: Master PIN header (x-admin-pin) for backward compatibility
   const settings = await getEffectivePlatformSettingsServer();
   const expectedPin = String(settings?.adminPin || '8888').trim();
   const providedPin = String(req.headers['x-admin-pin'] || req.body?.adminPin || '').trim();
-  if (!expectedPin || !providedPin) return false;
+  if (!expectedPin || !providedPin) return null;
   const a = Buffer.from(providedPin, 'utf8');
   const b = Buffer.from(expectedPin, 'utf8');
-  if (a.length !== b.length) return false;
+  if (a.length !== b.length) return null;
   try {
-    return crypto.timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
+    if (crypto.timingSafeEqual(a, b)) {
+      return {
+        isMaster: true,
+        id: 'master_admin',
+        username: 'admin',
+        displayName: 'Master Admin',
+        roleName: 'Super Admin',
+        permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+      };
+    }
+  } catch {}
+  return null;
 }
+
+async function isValidAdminShopPin(req: express.Request, requiredPerm?: AdminTabKey): Promise<boolean> {
+  const session = await resolveAdminSession(req);
+  if (!session) return false;
+  if (session.isMaster) return true;
+  if (!requiredPerm) return true;
+  return session.permissions.includes(requiredPerm);
+}
+
+// Admin Login (Supports BOTH Master Admin PIN AND Role-Based Sub-Admin Username + Password)
+app.post('/api/admin/auth/login', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSubAdminAndNotificationTables();
+    const rawUsername = String(req.body?.username || '').trim();
+    const rawSecret = String(req.body?.password || req.body?.pin || '').trim();
+    if (!rawSecret) {
+      return res.status(400).json({ success: false, error: 'Security PIN or Password is required.' });
+    }
+
+    const cleanUserLower = rawUsername.toLowerCase();
+    const settings = await getEffectivePlatformSettingsServer();
+    const expectedMasterPin = String(settings?.adminPin || '8888').trim();
+
+    // Check Master Admin login if username is blank, 'admin', 'master', or 'superadmin'
+    const wantsMaster =
+      !cleanUserLower ||
+      cleanUserLower === 'admin' ||
+      cleanUserLower === 'master' ||
+      cleanUserLower === 'superadmin';
+
+    if (wantsMaster) {
+      const a = Buffer.from(rawSecret, 'utf8');
+      const b = Buffer.from(expectedMasterPin, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        const session: AdminSessionInfo = {
+          isMaster: true,
+          id: 'master_admin',
+          username: rawUsername || 'admin',
+          displayName: 'Master Admin',
+          roleName: 'Super Admin',
+          permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+        };
+        const token = signAdminSessionToken({ sub: session.id, isMaster: true, username: session.username });
+        return res.json({ success: true, token, session });
+      }
+      // If username was explicitly blank/admin and PIN didn't match, reject immediately
+      if (!cleanUserLower || cleanUserLower === 'admin' || cleanUserLower === 'master' || cleanUserLower === 'superadmin') {
+        return res.status(401).json({ success: false, error: 'Invalid Master Security PIN.' });
+      }
+    }
+
+    // Check Role-Based Sub-Admin credentials (verified via scryptSync + timingSafeEqual)
+    const subResult = await authenticateSubAdmin(rawUsername, rawSecret);
+    if (!subResult.ok) {
+      return res.status(401).json({ success: false, error: subResult.error });
+    }
+
+    const sub = subResult.record;
+    const session: AdminSessionInfo = {
+      isMaster: false,
+      id: sub.id,
+      username: sub.username,
+      displayName: sub.displayName,
+      roleName: sub.roleName,
+      permissions: sub.permissions,
+    };
+    const token = signAdminSessionToken({ sub: sub.id, isMaster: false, username: sub.username });
+    return res.json({ success: true, token, session });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Admin login failed.' });
+  }
+});
+
+// Verify active Admin/Sub-Admin session
+app.get('/api/admin/auth/me', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'Session expired or unauthorized.' });
+    }
+    return res.json({ success: true, session });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Session check failed.' });
+  }
+});
+
+// Master-Only Sub-Admin Management Endpoints
+app.get('/api/admin/subadmins', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || !session.isMaster) {
+      return res.status(403).json({ success: false, error: 'Master Admin access required.' });
+    }
+    await waitForBootCloudSync();
+    const list = listSubAdminsFromSql();
+    return res.json({ success: true, subAdmins: list });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load sub-admins.' });
+  }
+});
+
+app.post('/api/admin/subadmins', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || !session.isMaster) {
+      return res.status(403).json({ success: false, error: 'Master Admin access required.' });
+    }
+    await waitForBootCloudSync();
+    const created = await createSubAdminRecord({
+      username: req.body?.username,
+      displayName: req.body?.displayName,
+      roleName: req.body?.roleName,
+      password: req.body?.password,
+      permissions: req.body?.permissions,
+      isActive: req.body?.isActive !== false,
+    });
+    return res.json({ success: true, subAdmin: created, subAdmins: listSubAdminsFromSql() });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Failed to create sub-admin.' });
+  }
+});
+
+app.put('/api/admin/subadmins/:id', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || !session.isMaster) {
+      return res.status(403).json({ success: false, error: 'Master Admin access required.' });
+    }
+    await waitForBootCloudSync();
+    const updated = await updateSubAdminRecord(String(req.params.id || ''), {
+      displayName: req.body?.displayName,
+      roleName: req.body?.roleName,
+      password: req.body?.password,
+      permissions: req.body?.permissions,
+      isActive: req.body?.isActive,
+    });
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Sub-Admin not found.' });
+    }
+    return res.json({ success: true, subAdmin: updated, subAdmins: listSubAdminsFromSql() });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Failed to update sub-admin.' });
+  }
+});
+
+app.delete('/api/admin/subadmins/:id', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || !session.isMaster) {
+      return res.status(403).json({ success: false, error: 'Master Admin access required.' });
+    }
+    await waitForBootCloudSync();
+    const deleted = await deleteSubAdminRecord(String(req.params.id || ''));
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Sub-Admin not found.' });
+    }
+    return res.json({ success: true, subAdmins: listSubAdminsFromSql() });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete sub-admin.' });
+  }
+});
+
+// =========================================================
+// INSTANT IN-APP PUSH NOTIFICATION CENTER ENDPOINTS + REAL-TIME SSE
+// =========================================================
+interface NotificationSseClient {
+  id: string;
+  res: express.Response;
+  userId: string;
+  phone: string;
+  normalizedIds: Set<string>;
+}
+const notificationSseClients = new Set<NotificationSseClient>();
+
+function buildNotifIdentifierSet(userId?: string, phone?: string): Set<string> {
+  const out = new Set<string>();
+  const u = String(userId || '').trim();
+  const p = String(phone || '').trim();
+  if (u) {
+    out.add(u);
+    out.add(u.toLowerCase());
+    const d = u.replace(/\D/g, '').slice(-10);
+    if (d.length === 10) out.add(d);
+  }
+  if (p) {
+    out.add(p);
+    const d = p.replace(/\D/g, '').slice(-10);
+    if (d.length === 10) out.add(d);
+  }
+  return out;
+}
+
+function notificationMatchesClient(targetUserId: string, client: NotificationSseClient): boolean {
+  const target = String(targetUserId || 'ALL').trim();
+  if (!target || target.toUpperCase() === 'ALL') return true;
+  if (client.normalizedIds.has(target) || client.normalizedIds.has(target.toLowerCase())) return true;
+  const digits = target.replace(/\D/g, '').slice(-10);
+  if (digits.length === 10 && client.normalizedIds.has(digits)) return true;
+  return false;
+}
+
+registerNotificationPushListener((createdItem) => {
+  if (notificationSseClients.size === 0) return;
+  for (const client of Array.from(notificationSseClients)) {
+    if (!notificationMatchesClient(createdItem.targetUserId, client)) continue;
+    try {
+      const latest = listNotificationsForUser(client.userId, client.phone, 60);
+      client.res.write(
+        `event: notification\ndata: ${JSON.stringify({
+          type: 'new_notification',
+          notification: createdItem,
+          notifications: latest.notifications,
+          unreadCount: latest.unreadCount,
+          ts: Date.now(),
+        })}\n\n`
+      );
+      if (typeof (client.res as any).flush === 'function') {
+        (client.res as any).flush();
+      }
+    } catch {
+      notificationSseClients.delete(client);
+    }
+  }
+});
+
+setInterval(() => {
+  if (notificationSseClients.size === 0) return;
+  const ping = JSON.stringify({ ts: Date.now() });
+  for (const client of Array.from(notificationSseClients)) {
+    try {
+      client.res.write(`event: ping\ndata: ${ping}\n\n`);
+    } catch {
+      notificationSseClients.delete(client);
+    }
+  }
+}, 25000);
+
+app.get('/api/notifications/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const userId = String(req.query?.userId || '').trim();
+  const phone = String(req.query?.phone || '').trim();
+  const client: NotificationSseClient = {
+    id: `notif-sse-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    res,
+    userId,
+    phone,
+    normalizedIds: buildNotifIdentifierSet(userId, phone),
+  };
+  notificationSseClients.add(client);
+
+  try {
+    await waitForBootCloudSync();
+    const initial = listNotificationsForUser(userId, phone, 60);
+    res.write(
+      `event: snapshot\ndata: ${JSON.stringify({
+        type: 'snapshot',
+        notifications: initial.notifications,
+        unreadCount: initial.unreadCount,
+        ts: Date.now(),
+      })}\n\n`
+    );
+    if (typeof (res as any).flush === 'function') {
+      (res as any).flush();
+    }
+  } catch {}
+
+  req.on('close', () => {
+    notificationSseClients.delete(client);
+  });
+});
+
+app.get('/api/notifications', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    await waitForBootCloudSync();
+    const userId = String(req.query?.userId || '').trim();
+    const phone = String(req.query?.phone || '').trim();
+    const result = listNotificationsForUser(userId, phone, 60);
+    return res.json({
+      success: true,
+      notifications: result.notifications,
+      unreadCount: result.unreadCount,
+      serverTime: Date.now(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to fetch notifications.' });
+  }
+});
+
+app.post('/api/notifications/read', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const phone = String(req.body?.phone || '').trim();
+    const notificationId = req.body?.notificationId ? String(req.body.notificationId).trim() : undefined;
+    const markAll = Boolean(req.body?.markAll);
+    const key = userId || phone;
+    if (!key) {
+      return res.status(400).json({ success: false, error: 'userId or phone is required.' });
+    }
+    const updatedCount = await markNotificationsReadForUser(key, { notificationId, markAll, phone });
+    const latest = listNotificationsForUser(userId, phone, 60);
+    return res.json({
+      success: true,
+      updatedCount,
+      notifications: latest.notifications,
+      unreadCount: latest.unreadCount,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to mark notifications read.' });
+  }
+});
+
+app.post('/api/notifications/dismiss', async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || '').trim();
+    const phone = String(req.body?.phone || '').trim();
+    const notificationId = String(req.body?.notificationId || '').trim();
+    const key = userId || phone;
+    if (!key || !notificationId) {
+      return res.status(400).json({ success: false, error: 'userId and notificationId are required.' });
+    }
+    await dismissNotificationForUser(key, notificationId, phone);
+    const latest = listNotificationsForUser(userId, phone, 60);
+    return res.json({
+      success: true,
+      notifications: latest.notifications,
+      unreadCount: latest.unreadCount,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to dismiss notification.' });
+  }
+});
+
+app.get('/api/admin/notifications', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || (!session.isMaster && !session.permissions.includes('notifications') && !session.permissions.includes('notices'))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Notification permission required.' });
+    }
+    await waitForBootCloudSync();
+    return res.json({ success: true, notifications: listAllNotificationsForAdmin(100) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load admin notifications.' });
+  }
+});
+
+app.post('/api/admin/notifications/send', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || (!session.isMaster && !session.permissions.includes('notifications') && !session.permissions.includes('notices'))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Notification permission required.' });
+    }
+    await waitForBootCloudSync();
+    const targetUserId = String(req.body?.targetUserId || 'ALL').trim() || 'ALL';
+    const title = String(req.body?.title || '').trim();
+    const message = String(req.body?.message || '').trim();
+    const category = String(req.body?.category || 'system').trim() as any;
+    const actionTab = String(req.body?.actionTab || '').trim();
+
+    if (!title || !message) {
+      return res.status(400).json({ success: false, error: 'Title and message are required.' });
+    }
+
+    const created = await createUserNotification({
+      targetUserId,
+      category,
+      title,
+      message,
+      actionTab,
+      meta: { sentBy: session.displayName, sentByRole: session.roleName },
+    });
+
+    return res.json({
+      success: true,
+      notification: created,
+      notifications: listAllNotificationsForAdmin(100),
+    });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Failed to send notification.' });
+  }
+});
+
+app.delete('/api/admin/notifications/:id', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || (!session.isMaster && !session.permissions.includes('notifications') && !session.permissions.includes('notices'))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: Notification permission required.' });
+    }
+    await waitForBootCloudSync();
+    await deleteAdminNotification(String(req.params.id || ''));
+    return res.json({ success: true, notifications: listAllNotificationsForAdmin(100) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete notification.' });
+  }
+});
 
 // 1. List Shop Products (Single Authoritative Database Source; Admin can pass includeInactive=1 with x-admin-pin)
 app.get('/api/shop/products', async (req, res) => {
@@ -11750,8 +12858,8 @@ app.get('/api/admin/kyc/list', async (req, res) => {
 // 4. Admin: Approve or Reject a User's KYC
 app.post('/api/admin/kyc/:userId/action', async (req, res) => {
   try {
-    if (!(await isValidAdminShopPin(req))) {
-      return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
+    if (!(await isValidAdminShopPin(req, 'kyc'))) {
+      return res.status(403).json({ success: false, error: 'Unauthorized: KYC permission required.' });
     }
     await waitForBootCloudSync();
     initSqliteKycTable();
@@ -11765,6 +12873,20 @@ app.post('/api/admin/kyc/:userId/action', async (req, res) => {
     if (!updated) {
       return res.status(404).json({ success: false, error: 'KYC submission not found for this user.' });
     }
+
+    // Emit instant per-user push notification for KYC approval/rejection
+    await createUserNotification({
+      targetUserId: userId,
+      category: 'kyc',
+      title: rawAction === 'APPROVE' ? 'KYC Verified & Approved' : 'KYC Verification Rejected',
+      message:
+        rawAction === 'APPROVE'
+          ? 'Your Aadhaar KYC has been verified and approved. Withdrawals & P2P transfers are now unlocked!'
+          : `Your KYC submission was rejected${rejectionReason ? ` (${rejectionReason})` : ''}. Please re-submit clear documents.`,
+      actionTab: 'account',
+      meta: { status: rawAction, rejectionReason },
+    }).catch(() => {});
+
     return res.json({
       success: true,
       message:
@@ -12416,14 +13538,23 @@ app.get('/robots.txt', (req, res) => {
 });
 
 // Dynamic Google AdMob / AdSense verification files (/app-ads.txt & /ads.txt)
+const VERIFIED_WEB_ADSENSE_PUB_ID = 'pub-1415688772193653';
 app.get(['/app-ads.txt', '/ads.txt'], async (_req, res) => {
   try {
     const settings = await getEffectivePlatformSettingsServer();
     const publisherId = deriveAdMobPublisherIdServer(settings);
+    const lines = new Set<string>([
+      `google.com, ${VERIFIED_WEB_ADSENSE_PUB_ID}, DIRECT, f08c47fec0942fa0`,
+    ]);
+    if (publisherId) {
+      lines.add(`google.com, ${publisherId}, DIRECT, f08c47fec0942fa0`);
+    }
     res.setHeader('Cache-Control', 'public, max-age=300');
-    return res.type('text/plain').send(`google.com, ${publisherId}, DIRECT, f08c47fec0942fa0\n`);
+    return res.type('text/plain').send(`${Array.from(lines).join('\n')}\n`);
   } catch {
-    return res.type('text/plain').send(`google.com, ${GOOGLE_TEST_ADMOB_PUB_ID}, DIRECT, f08c47fec0942fa0\n`);
+    return res.type('text/plain').send(
+      `google.com, ${VERIFIED_WEB_ADSENSE_PUB_ID}, DIRECT, f08c47fec0942fa0\ngoogle.com, ${PERMANENT_LIVE_ADMOB_PUB_ID}, DIRECT, f08c47fec0942fa0\n`
+    );
   }
 });
 
@@ -14584,6 +15715,26 @@ async function startServer() {
             );
           } catch (supportErr: any) {
             console.warn('[Cloud SQL Support] Boot sync warning:', supportErr?.message || supportErr);
+          }
+
+          // 10. Role-Based Sub-Admins & Instant In-App Push Notifications: Bidirectional PostgreSQL sync
+          try {
+            await syncSubAdminsWithPostgres();
+            await syncNotificationsWithPostgres();
+            console.log('[Cloud SQL] Synced Sub-Admins & In-App Push Notifications with PostgreSQL.');
+          } catch (saErr: any) {
+            console.warn('[Cloud SQL Sub-Admins/Notifs] Boot sync warning:', saErr?.message || saErr);
+          }
+
+          // 11. Real-Time Live Ads Campaigns & Impression/Click Analytics: Bidirectional PostgreSQL sync
+          try {
+            initSqliteAdsTables();
+            const adsSync = await syncAdsWithPostgres();
+            console.log(
+              `[Cloud SQL Live Ads] Synced ${adsSync.campaigns} live ad campaigns and ${adsSync.events} recent ad analytics events with PostgreSQL.`
+            );
+          } catch (adsErr: any) {
+            console.warn('[Cloud SQL Live Ads] Boot sync warning:', adsErr?.message || adsErr);
           }
 
           console.log('[Cloud SQL] Permanent connection verified. Real website and workspace remain unified.');

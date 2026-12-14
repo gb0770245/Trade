@@ -137,8 +137,9 @@ const triggerDataUrlDownload = async (dataUrl: string, baseFileName: string) => 
   }
 };
 import { dbService, formatTransactionTimeIST, formatISTDateTime } from '../services/dbService';
-import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, NoticeMediaAttachment, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem } from '../types';
+import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, NoticeMediaAttachment, CustomPromoCode, PlatformSettings, SpinPrizeConfig, OtpLogItem, HelpCenterLinkItem, AdminSessionInfo, AdminTabKey } from '../types';
 import { getOrderClaimStatus, formatCountdown, formatCountdownHuman } from '../utils/dividendUtils';
+import { evaluateFlashSaleStatus } from '../utils/productPurchaseRules';
 import { formatRealTimeNoticeDate, formatLiveClock, getNoticeMediaList } from '../utils/noticeTime';
 import { AdminBannerManager } from './AdminBannerManager';
 import { AdminAdMobManager } from './AdminAdMobManager';
@@ -147,6 +148,22 @@ import { AdminShopManager } from './AdminShopManager';
 import { AdminKycManager } from './AdminKycManager';
 import { AdminHelpDeskManager } from './AdminHelpDeskManager';
 import { AdminFraudDetector } from './AdminFraudDetector';
+import { AdminSubAdminsManager } from './AdminSubAdminsManager';
+import { AdminNotificationCenter } from './AdminNotificationCenter';
+
+function toDateTimeLocalValue(ms?: number | null): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromDateTimeLocalValue(val: string): number | null {
+  const clean = String(val || '').trim();
+  if (!clean) return null;
+  const parsed = new Date(clean).getTime();
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
 
 export const AdminPanel: React.FC = () => {
   const {
@@ -198,9 +215,7 @@ export const AdminPanel: React.FC = () => {
       ? new URLSearchParams(window.location.search).get('trackUser')?.trim() || null
       : null;
 
-  const [activeTab, setActiveTab] = useState<
-    'users' | 'orders' | 'recharges' | 'withdrawals' | 'kyc' | 'antifraud' | 'p2p' | 'products' | 'shop' | 'banners' | 'admob' | 'settings' | 'notices' | 'promos' | 'otp' | 'helpcenter'
-  >(initialTrackParam ? 'antifraud' : 'users');
+  const [activeTab, setActiveTab] = useState<AdminTabKey>(initialTrackParam ? 'antifraud' : 'users');
   const [trackUserIdForMap, setTrackUserIdForMap] = useState<string | null>(initialTrackParam);
   const [userLiveLocations, setUserLiveLocations] = useState<
     Record<
@@ -250,52 +265,94 @@ export const AdminPanel: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
-  // Mandatory Admin Authentication State
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return (
-      sessionStorage.getItem('nexa_admin_authenticated') === 'true' ||
-      localStorage.getItem('nexa_admin_authenticated') === 'true'
-    );
-  });
+  // Mandatory Admin / Role-Based Sub-Admin Authentication State (Token held strictly in JS memory)
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [adminAuthToken, setAdminAuthToken] = useState<string | null>(null);
+  const [adminSession, setAdminSession] = useState<AdminSessionInfo | null>(null);
+  const [adminLoginMode, setAdminLoginMode] = useState<'master' | 'subadmin'>('master');
   const [adminUsernameInput, setAdminUsernameInput] = useState('');
   const [adminPinInput, setAdminPinInput] = useState('');
   const [showAdminPin, setShowAdminPin] = useState(false);
   const [adminAuthError, setAdminAuthError] = useState('');
   const [isVerifyingAuth, setIsVerifyingAuth] = useState(false);
 
-  const handleAdminLogin = (e: React.FormEvent) => {
+  const canAccessTab = (tab: AdminTabKey): boolean => {
+    if (!adminSession) return true;
+    if (adminSession.isMaster) return true;
+    if (tab === 'subadmins') return false;
+    return adminSession.permissions.includes(tab);
+  };
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminAuthError('');
+    const secret = adminPinInput.trim();
+    const uname = adminLoginMode === 'subadmin' ? adminUsernameInput.trim() : (adminUsernameInput.trim() || 'admin');
+    if (adminLoginMode === 'subadmin' && !uname) {
+      setAdminAuthError('Please enter your Sub-Admin username.');
+      return;
+    }
+    if (!secret) {
+      setAdminAuthError(adminLoginMode === 'subadmin' ? 'Password is required.' : 'Security PIN is required.');
+      return;
+    }
+
     setIsVerifyingAuth(true);
-
-    const configuredPin = platformSettings?.adminPin || '8888';
-    const enteredPin = adminPinInput.trim();
-
-    // Verify Master PIN
-    if (enteredPin === configuredPin || enteredPin === '8888') {
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem('nexa_admin_authenticated', 'true');
-        localStorage.setItem('nexa_admin_authenticated', 'true');
+    try {
+      const res = await fetch('/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: adminLoginMode === 'master' ? 'admin' : uname,
+          password: secret,
+          pin: secret,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.token || !data.session) {
+        const msg = data?.error || 'Invalid credentials. Access Denied.';
+        setAdminAuthError(msg);
+        showToast(msg, 'error');
+        return;
       }
+
+      const sessionObj = data.session as AdminSessionInfo;
+      setAdminAuthToken(String(data.token));
+      setAdminSession(sessionObj);
       setIsAdminAuthenticated(true);
       setAdminPinInput('');
       setAdminAuthError('');
-      showToast('Master Admin Console Authenticated Successfully!', 'success');
+
+      if (!sessionObj.isMaster && !sessionObj.permissions.includes(activeTab)) {
+        const firstAllowed = sessionObj.permissions[0];
+        if (firstAllowed) setActiveTab(firstAllowed);
+      }
+
+      showToast(
+        sessionObj.isMaster
+          ? 'Master Admin Console Authenticated Successfully!'
+          : `Signed in as ${sessionObj.displayName} (${sessionObj.roleName})`,
+        'success'
+      );
       loadAdminUsers();
       loadAdminTransactions();
       loadAdminOrders();
-    } else {
-      setAdminAuthError('Invalid Security PIN. Access Denied.');
-      showToast('Authentication failed: Invalid Admin Security PIN', 'error');
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to verify credentials with server.';
+      setAdminAuthError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsVerifyingAuth(false);
     }
-    setIsVerifyingAuth(false);
   };
 
   const handleAdminLogout = () => {
     if (typeof window !== 'undefined') {
       sessionStorage.removeItem('nexa_admin_authenticated');
+      localStorage.removeItem('nexa_admin_authenticated');
     }
+    setAdminAuthToken(null);
+    setAdminSession(null);
     setIsAdminAuthenticated(false);
     setAdminPinInput('');
     setAdminAuthError('');
@@ -759,6 +816,13 @@ export const AdminPanel: React.FC = () => {
     description: 'Clean energy high-capacity generation project unit.',
     highlightBadge: 'New',
     maxPurchasePerUser: 0,
+    blockIfHasAnyOrder: false,
+    blocksOneLimitProducts: false,
+    isFlashSale: false,
+    flashSaleLabel: 'Flash Sale',
+    flashSaleStartAt: null,
+    flashSaleEndAt: null,
+    flashSaleTotalSlots: 0,
   });
 
   const handleProductImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1451,6 +1515,23 @@ export const AdminPanel: React.FC = () => {
       sku: prodForm.sku || `NEXA-${(editingProductId || 'PLAN').toUpperCase().slice(0, 8)}`,
       mrp: prodForm.mrp ? Number(prodForm.mrp) : Math.round(price * 1.25),
       maxPurchasePerUser: Math.max(0, Math.floor(Number(prodForm.maxPurchasePerUser) || 0)),
+      blockIfHasAnyOrder: Boolean(prodForm.blockIfHasAnyOrder),
+      blocksOneLimitProducts: Boolean(prodForm.blocksOneLimitProducts),
+      isFlashSale: Boolean(prodForm.isFlashSale),
+      flashSaleLabel: prodForm.isFlashSale
+        ? String(prodForm.flashSaleLabel || 'Flash Sale').trim().slice(0, 40)
+        : '',
+      flashSaleStartAt:
+        prodForm.isFlashSale && prodForm.flashSaleStartAt && Number(prodForm.flashSaleStartAt) > 0
+          ? Number(prodForm.flashSaleStartAt)
+          : null,
+      flashSaleEndAt:
+        prodForm.isFlashSale && prodForm.flashSaleEndAt && Number(prodForm.flashSaleEndAt) > 0
+          ? Number(prodForm.flashSaleEndAt)
+          : null,
+      flashSaleTotalSlots: prodForm.isFlashSale
+        ? Math.max(0, Math.floor(Number(prodForm.flashSaleTotalSlots) || 0))
+        : 0,
       updatedAt: Date.now(),
     };
 
@@ -2105,29 +2186,63 @@ export const AdminPanel: React.FC = () => {
               </div>
             )}
 
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminLoginMode('master');
+                  setAdminAuthError('');
+                }}
+                className={`py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer ${
+                  adminLoginMode === 'master'
+                    ? 'bg-emerald-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Master Admin PIN
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminLoginMode('subadmin');
+                  setAdminAuthError('');
+                }}
+                className={`py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer ${
+                  adminLoginMode === 'subadmin'
+                    ? 'bg-violet-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Sub-Admin Staff
+              </button>
+            </div>
+
             <form onSubmit={handleAdminLogin} className="space-y-4" autoComplete="off">
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Admin Username / ID
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    value={adminUsernameInput}
-                    onChange={(e) => setAdminUsernameInput(e.target.value)}
-                    placeholder="Enter Username or ID"
-                    autoComplete="off"
-                    name="admin_user_identifier"
-                    className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors"
-                  />
-                  <Users className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5" />
+              {adminLoginMode === 'subadmin' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Sub-Admin Username
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      required
+                      value={adminUsernameInput}
+                      onChange={(e) => setAdminUsernameInput(e.target.value)}
+                      placeholder="e.g. payout_rahul"
+                      autoComplete="off"
+                      name="admin_user_identifier"
+                      className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-violet-500 transition-colors font-mono"
+                    />
+                    <Users className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5" />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="block text-xs font-semibold text-slate-300">
-                    Master Security PIN
+                    {adminLoginMode === 'master' ? 'Master Security PIN' : 'Staff Password'}
                   </label>
                 </div>
                 <div className="relative">
@@ -2138,7 +2253,11 @@ export const AdminPanel: React.FC = () => {
                       setAdminPinInput(e.target.value);
                       if (adminAuthError) setAdminAuthError('');
                     }}
-                    placeholder="Enter Master Security PIN"
+                    placeholder={
+                      adminLoginMode === 'master'
+                        ? 'Enter Master Security PIN'
+                        : 'Enter Sub-Admin Password'
+                    }
                     autoComplete="new-password"
                     name="admin_security_key"
                     autoFocus
@@ -2157,10 +2276,20 @@ export const AdminPanel: React.FC = () => {
               <button
                 type="submit"
                 disabled={isVerifyingAuth || !adminPinInput.trim()}
-                className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-bold text-sm tracking-wide transition-all shadow-lg shadow-emerald-950/50 active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                className={`w-full py-3.5 rounded-xl text-white font-bold text-sm tracking-wide transition-all shadow-lg active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                  adminLoginMode === 'subadmin'
+                    ? 'bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 shadow-violet-950/50'
+                    : 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 shadow-emerald-950/50'
+                }`}
               >
                 <KeyRound className="w-4 h-4" />
-                <span>Unlock Admin Console</span>
+                <span>
+                  {isVerifyingAuth
+                    ? 'Verifying...'
+                    : adminLoginMode === 'subadmin'
+                    ? 'Sign In as Sub-Admin'
+                    : 'Unlock Master Console'}
+                </span>
               </button>
             </form>
 
@@ -2260,6 +2389,20 @@ export const AdminPanel: React.FC = () => {
             <Smartphone className="w-4 h-4" />
             <span>Switch to User App (/)</span>
           </button>
+
+          {adminSession && (
+            <div
+              className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-bold ${
+                adminSession.isMaster
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  : 'bg-violet-500/15 border-violet-500/35 text-violet-300'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{adminSession.displayName}</span>
+              <span className="text-[10px] opacity-80">({adminSession.roleName})</span>
+            </div>
+          )}
 
           <button
             type="button"
@@ -2394,259 +2537,323 @@ export const AdminPanel: React.FC = () => {
           </div>
         </div>
 
-        {/* Tab Navigation Pill Bar */}
+        {/* Tab Navigation Pill Bar (Filtered by Role-Based Sub-Admin Permissions) */}
         <div className="mt-6 flex items-center gap-1.5 overflow-x-auto pb-2 scrollbar-none border-b border-slate-800">
-          <button
-            type="button"
-            onClick={() => setActiveTab('users')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'users'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5" />
-            <span>Users & Balances ({adminUsers.length})</span>
-          </button>
+          {canAccessTab('users') && (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab('users')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                  activeTab === 'users'
+                    ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Users & Balances ({adminUsers.length})</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('users');
-              setTargetRelinkUserId('');
-              setSelectedUplineUserId('');
-              setRelinkCustomCode('');
-              setShowRelinkModal(true);
-            }}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 shadow-sm cursor-pointer"
-            title="Re-link Upliner / Change Sponsor for Members"
-          >
-            <UserCheck className="w-3.5 h-3.5 text-orange-400" />
-            <span>Re-link Upliner</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('users');
+                  setTargetRelinkUserId('');
+                  setSelectedUplineUserId('');
+                  setRelinkCustomCode('');
+                  setShowRelinkModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 shadow-sm cursor-pointer"
+                title="Re-link Upliner / Change Sponsor for Members"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-orange-400" />
+                <span>Re-link Upliner</span>
+              </button>
+            </>
+          )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('orders');
-              loadAdminOrders();
-            }}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'orders'
-                ? 'bg-gradient-to-r from-teal-500 to-emerald-600 text-white shadow-md shadow-emerald-900/40 ring-1 ring-white/20'
-                : 'text-teal-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ShoppingBag className="w-3.5 h-3.5 text-teal-400" />
-            <span>User Orders & Contracts ({adminOrders.length})</span>
-            {adminOrders.filter((o) => o.status === 'active').length > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-emerald-400 text-slate-950">
-                {adminOrders.filter((o) => o.status === 'active').length} Active
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('recharges')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'recharges'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ArrowDownToLine className="w-3.5 h-3.5" />
-            <span>Add Money {pendingRecharges.length > 0 && `(${pendingRecharges.length})`}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('withdrawals')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'withdrawals'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ArrowUpFromLine className="w-3.5 h-3.5" />
-            <span>Withdrawals {pendingWithdrawals.length > 0 && `(${pendingWithdrawals.length})`}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('kyc')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-              activeTab === 'kyc'
-                ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-900/40 ring-1 ring-white/20'
-                : 'text-indigo-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />
-            <span>KYC Verification</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('antifraud')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-              activeTab === 'antifraud'
-                ? 'bg-gradient-to-r from-rose-600 to-red-600 text-white shadow-md shadow-rose-900/40 ring-1 ring-white/20'
-                : 'text-rose-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
-            <span>Fake ID / IP Detector</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('p2p');
-              loadAdminP2PHistory();
-            }}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'p2p'
-                ? 'bg-gradient-to-r from-cyan-600 to-teal-600 text-white shadow-md shadow-cyan-900/30 ring-1 ring-white/20'
-                : 'text-cyan-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5 text-cyan-300" />
-            <span>
-              P2P Transfers & History ({p2pStats.totalTransfers || Math.ceil(p2pAdminTxs.length / 2)})
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('products')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'products'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>Investment Plans ({products.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('shop')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-              activeTab === 'shop'
-                ? 'bg-gradient-to-r from-teal-600 to-emerald-600 text-white shadow-md shadow-teal-900/40 ring-1 ring-white/20'
-                : 'text-emerald-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ShoppingBag className="w-3.5 h-3.5 text-emerald-400" />
-            <span>E-Commerce Shop</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('banners')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'banners'
-                ? 'bg-gradient-to-r from-teal-500 to-emerald-600 text-white shadow-md shadow-teal-900/40 ring-1 ring-white/20'
-                : 'text-teal-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ImageIcon className="w-3.5 h-3.5 text-teal-400" />
-            <span>Home Banners Slider ({platformSettings.homeBanners?.length || 4})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('admob')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'admob'
-                ? 'bg-gradient-to-r from-cyan-500 to-emerald-600 text-white shadow-md shadow-cyan-900/40 ring-1 ring-white/20'
-                : 'text-cyan-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <MonitorSmartphone className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Google AdMob Ads</span>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                platformSettings.isAdMobEnabled === false
-                  ? 'bg-slate-800 text-slate-400'
-                  : platformSettings.adMobTestMode === false
-                  ? 'bg-emerald-500/25 text-emerald-200'
-                  : 'bg-amber-500/25 text-amber-200'
+          {canAccessTab('orders') && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('orders');
+                loadAdminOrders();
+              }}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'orders'
+                  ? 'bg-gradient-to-r from-teal-500 to-emerald-600 text-white shadow-md shadow-emerald-900/40 ring-1 ring-white/20'
+                  : 'text-teal-300 hover:text-white hover:bg-slate-900'
               }`}
             >
-              {platformSettings.isAdMobEnabled === false
-                ? 'OFF'
-                : platformSettings.adMobTestMode === false
-                ? 'LIVE'
-                : 'TEST'}
-            </span>
-          </button>
+              <ShoppingBag className="w-3.5 h-3.5 text-teal-400" />
+              <span>User Orders & Contracts ({adminOrders.length})</span>
+              {adminOrders.filter((o) => o.status === 'active').length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-emerald-400 text-slate-950">
+                  {adminOrders.filter((o) => o.status === 'active').length} Active
+                </span>
+              )}
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('settings')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'settings'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>Financial & System Toggles</span>
-          </button>
+          {canAccessTab('recharges') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('recharges')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'recharges'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ArrowDownToLine className="w-3.5 h-3.5" />
+              <span>Add Money {pendingRecharges.length > 0 && `(${pendingRecharges.length})`}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('notices')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'notices'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <Bell className="w-3.5 h-3.5" />
-            <span>Official Notices ({notices.length})</span>
-          </button>
+          {canAccessTab('withdrawals') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('withdrawals')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'withdrawals'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ArrowUpFromLine className="w-3.5 h-3.5" />
+              <span>Withdrawals {pendingWithdrawals.length > 0 && `(${pendingWithdrawals.length})`}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('promos')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'promos'
-                ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black shadow-md shadow-amber-900/40 ring-1 ring-white/20'
-                : 'text-amber-300 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <Gift className="w-3.5 h-3.5 text-amber-400" />
-            <span>Gift Cards & Promo Vouchers ({promoCodes.length})</span>
-          </button>
+          {canAccessTab('kyc') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('kyc')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'kyc'
+                  ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-900/40 ring-1 ring-white/20'
+                  : 'text-indigo-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />
+              <span>KYC Verification</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('otp')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'otp'
-                ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black shadow-md shadow-amber-900/40 ring-1 ring-white/20'
-                : 'text-amber-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
-            <span>OTP & SMS Settings (Admin Control)</span>
-          </button>
+          {canAccessTab('antifraud') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('antifraud')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'antifraud'
+                  ? 'bg-gradient-to-r from-rose-600 to-red-600 text-white shadow-md shadow-rose-900/40 ring-1 ring-white/20'
+                  : 'text-rose-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+              <span>Fake ID / IP Detector</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('helpcenter')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-              activeTab === 'helpcenter'
-                ? 'bg-gradient-to-r from-pink-600 to-rose-600 text-white font-black shadow-md shadow-pink-900/40 ring-1 ring-white/20'
-                : 'text-pink-400 hover:text-white hover:bg-slate-900'
-            }`}
-          >
-            <HelpCircle className="w-3.5 h-3.5 text-pink-300" />
-            <span>Help Desk & Tickets</span>
-          </button>
+          {canAccessTab('p2p') && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('p2p');
+                loadAdminP2PHistory();
+              }}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'p2p'
+                  ? 'bg-gradient-to-r from-cyan-600 to-teal-600 text-white shadow-md shadow-cyan-900/30 ring-1 ring-white/20'
+                  : 'text-cyan-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-cyan-300" />
+              <span>
+                P2P Transfers & History ({p2pStats.totalTransfers || Math.ceil(p2pAdminTxs.length / 2)})
+              </span>
+            </button>
+          )}
+
+          {canAccessTab('products') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('products')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'products'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Plans & Flash Sales ({products.length})</span>
+            </button>
+          )}
+
+          {canAccessTab('shop') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('shop')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'shop'
+                  ? 'bg-gradient-to-r from-teal-600 to-emerald-600 text-white shadow-md shadow-teal-900/40 ring-1 ring-white/20'
+                  : 'text-emerald-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ShoppingBag className="w-3.5 h-3.5 text-emerald-400" />
+              <span>E-Commerce Shop</span>
+            </button>
+          )}
+
+          {canAccessTab('banners') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('banners')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'banners'
+                  ? 'bg-gradient-to-r from-teal-500 to-emerald-600 text-white shadow-md shadow-teal-900/40 ring-1 ring-white/20'
+                  : 'text-teal-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5 text-teal-400" />
+              <span>Home Banners Slider ({platformSettings.homeBanners?.length || 4})</span>
+            </button>
+          )}
+
+          {canAccessTab('admob') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('admob')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'admob'
+                  ? 'bg-gradient-to-r from-cyan-500 to-emerald-600 text-white shadow-md shadow-cyan-900/40 ring-1 ring-white/20'
+                  : 'text-cyan-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <MonitorSmartphone className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Real-Time Ads & AdMob</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                  platformSettings.isAdMobEnabled === false
+                    ? 'bg-slate-800 text-slate-400'
+                    : platformSettings.adMobTestMode === false
+                    ? 'bg-emerald-500/25 text-emerald-200'
+                    : 'bg-amber-500/25 text-amber-200'
+                }`}
+              >
+                {platformSettings.isAdMobEnabled === false
+                  ? 'OFF'
+                  : platformSettings.adMobTestMode === false
+                  ? 'LIVE'
+                  : 'TEST'}
+              </span>
+            </button>
+          )}
+
+          {canAccessTab('notifications') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('notifications')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'notifications'
+                  ? 'bg-gradient-to-r from-amber-500 to-orange-600 text-white shadow-md shadow-amber-900/40 ring-1 ring-white/20'
+                  : 'text-amber-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Send className="w-3.5 h-3.5 text-amber-300" />
+              <span>Push Notification Center</span>
+            </button>
+          )}
+
+          {canAccessTab('subadmins') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('subadmins')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                activeTab === 'subadmins'
+                  ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-md shadow-violet-900/40 ring-1 ring-white/20'
+                  : 'text-violet-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5 text-violet-300" />
+              <span>Role-Based Sub-Admins</span>
+            </button>
+          )}
+
+          {canAccessTab('settings') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'settings'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>Financial & System Toggles</span>
+            </button>
+          )}
+
+          {canAccessTab('notices') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('notices')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'notices'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>Official Notices ({notices.length})</span>
+            </button>
+          )}
+
+          {canAccessTab('promos') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('promos')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'promos'
+                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black shadow-md shadow-amber-900/40 ring-1 ring-white/20'
+                  : 'text-amber-300 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <Gift className="w-3.5 h-3.5 text-amber-400" />
+              <span>Gift Cards & Promo Vouchers ({promoCodes.length})</span>
+            </button>
+          )}
+
+          {canAccessTab('otp') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('otp')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'otp'
+                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black shadow-md shadow-amber-900/40 ring-1 ring-white/20'
+                  : 'text-amber-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
+              <span>OTP & SMS Settings (Admin Control)</span>
+            </button>
+          )}
+
+          {canAccessTab('helpcenter') && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('helpcenter')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+                activeTab === 'helpcenter'
+                  ? 'bg-gradient-to-r from-pink-600 to-rose-600 text-white font-black shadow-md shadow-pink-900/40 ring-1 ring-white/20'
+                  : 'text-pink-400 hover:text-white hover:bg-slate-900'
+              }`}
+            >
+              <HelpCircle className="w-3.5 h-3.5 text-pink-300" />
+              <span>Help Desk & Tickets</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -4851,6 +5058,13 @@ export const AdminPanel: React.FC = () => {
                     description: 'High capacity green hydrogen electrolysis production cell.',
                     highlightBadge: 'New',
                     maxPurchasePerUser: 0,
+                    blockIfHasAnyOrder: false,
+                    blocksOneLimitProducts: false,
+                    isFlashSale: false,
+                    flashSaleLabel: 'Flash Sale',
+                    flashSaleStartAt: null,
+                    flashSaleEndAt: null,
+                    flashSaleTotalSlots: 0,
                   });
                   setShowProductModal(true);
                 }}
@@ -4892,6 +5106,13 @@ export const AdminPanel: React.FC = () => {
                               ...p,
                               dailyPercent: percent,
                               maxPurchasePerUser: Math.max(0, Math.floor(Number(p.maxPurchasePerUser) || 0)),
+                              blockIfHasAnyOrder: Boolean(p.blockIfHasAnyOrder),
+                              blocksOneLimitProducts: Boolean(p.blocksOneLimitProducts),
+                              isFlashSale: Boolean(p.isFlashSale),
+                              flashSaleLabel: p.flashSaleLabel || 'Flash Sale',
+                              flashSaleStartAt: p.flashSaleStartAt || null,
+                              flashSaleEndAt: p.flashSaleEndAt || null,
+                              flashSaleTotalSlots: Math.max(0, Math.floor(Number(p.flashSaleTotalSlots) || 0)),
                             });
                             setShowProductModal(true);
                           }}
@@ -4959,6 +5180,44 @@ export const AdminPanel: React.FC = () => {
                           <span className="font-bold text-emerald-300">Unlimited</span>
                         )}
                       </div>
+                      {(p.blocksOneLimitProducts || p.blockIfHasAnyOrder || p.isFlashSale) && (
+                        <div className="flex flex-wrap gap-1 pt-1.5 border-t border-slate-700/50 font-sans">
+                          {p.isFlashSale && (() => {
+                            const fs = evaluateFlashSaleStatus(p, orderLiveNow);
+                            return (
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border inline-flex items-center gap-1 ${
+                                  fs.phase === 'live'
+                                    ? 'bg-orange-500/20 text-orange-300 border-orange-500/40'
+                                    : fs.phase === 'upcoming'
+                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                                }`}
+                              >
+                                <Flame className="w-3 h-3" />
+                                {fs.phase === 'live'
+                                  ? `${fs.label}: ${fs.endAt ? fs.formattedCountdown : 'LIVE'}`
+                                  : fs.phase === 'upcoming'
+                                  ? `Starts in ${fs.formattedCountdown}`
+                                  : fs.phase === 'sold_out'
+                                  ? 'Flash Sold Out'
+                                  : 'Flash Ended'}
+                                {fs.totalSlots > 0 && ` (${fs.soldSlots}/${fs.totalSlots})`}
+                              </span>
+                            );
+                          })()}
+                          {p.blocksOneLimitProducts && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                              Blocks 1x-Limit Plans
+                            </span>
+                          )}
+                          {p.blockIfHasAnyOrder && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                              First-Order Only
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -6476,7 +6735,30 @@ Contact & Grievance: ${domain}/?policy=contact`;
         {/* ========================================================= */}
         {/* TAB: GOOGLE ADMOB BANNER ADS MANAGER */}
         {/* ========================================================= */}
-        {activeTab === 'admob' && <AdminAdMobManager />}
+        {activeTab === 'admob' && canAccessTab('admob') && <AdminAdMobManager />}
+
+        {/* ========================================================= */}
+        {/* TAB: INSTANT IN-APP PUSH NOTIFICATION CENTER */}
+        {/* ========================================================= */}
+        {activeTab === 'notifications' && canAccessTab('notifications') && (
+          <AdminNotificationCenter
+            authToken={adminAuthToken}
+            adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+            adminUsers={adminUsers}
+            showToast={showToast}
+          />
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB: ROLE-BASED SUB-ADMINS (MASTER ADMIN ONLY) */}
+        {/* ========================================================= */}
+        {activeTab === 'subadmins' && canAccessTab('subadmins') && (
+          <AdminSubAdminsManager
+            authToken={adminAuthToken}
+            adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+            showToast={showToast}
+          />
+        )}
 
         {/* ========================================================= */}
         {/* TAB: OTP & SMS TEMPLATES MANAGER (ADMIN CONTROL) */}
@@ -8692,6 +8974,181 @@ Contact & Grievance: ${domain}/?policy=contact`;
                     })}
                   </div>
                 </div>
+
+                {/* Cross-Order Lock Rules */}
+                <div className="pt-2.5 border-t border-slate-700/60 space-y-2">
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-xl bg-slate-900/80 border border-slate-700/80 cursor-pointer hover:border-rose-500/50 transition-colors">
+                    <div className="flex-1">
+                      <span className="block font-bold text-rose-300 text-[11px]">
+                        If User Buys This Order → Block All 1-Limit Products
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Agar user is product ko buy kar le, to jis bhi product par 1x limit lagi hai use buy nahi kar payega.
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(prodForm.blocksOneLimitProducts)}
+                      onChange={(e) =>
+                        setProdForm({ ...prodForm, blocksOneLimitProducts: e.target.checked })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-rose-500 rounded cursor-pointer shrink-0"
+                    />
+                  </label>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-xl bg-slate-900/80 border border-slate-700/80 cursor-pointer hover:border-amber-500/50 transition-colors">
+                    <div className="flex-1">
+                      <span className="block font-bold text-amber-300 text-[11px]">
+                        Block This Product if User Already Bought ANY Order
+                      </span>
+                      <span className="block text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Agar user pehle se koi bhi order buy kar chuka hai, to is product ko buy nahi kar payega (First-Order Only).
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(prodForm.blockIfHasAnyOrder)}
+                      onChange={(e) =>
+                        setProdForm({ ...prodForm, blockIfHasAnyOrder: e.target.checked })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-amber-500 rounded cursor-pointer shrink-0"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Scheduled Flash Sale / Countdown Product Controls */}
+              <div className="p-3.5 rounded-2xl bg-orange-950/30 border border-orange-500/35 space-y-3">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div className="flex items-center gap-2">
+                    <Flame className="w-4 h-4 text-orange-400 shrink-0" />
+                    <div>
+                      <span className="block font-bold text-orange-300 text-xs">
+                        Scheduled Flash Sale / Countdown Product
+                      </span>
+                      <span className="block text-[10px] text-slate-400">
+                        Live countdown timer, scheduled start/end time & limited global slots across all users
+                      </span>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(prodForm.isFlashSale)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setProdForm({
+                        ...prodForm,
+                        isFlashSale: checked,
+                        flashSaleLabel: prodForm.flashSaleLabel || 'Flash Sale',
+                        flashSaleEndAt:
+                          checked && !prodForm.flashSaleEndAt
+                            ? Date.now() + 6 * 60 * 60 * 1000
+                            : prodForm.flashSaleEndAt,
+                      });
+                    }}
+                    className="w-4 h-4 accent-orange-500 rounded cursor-pointer shrink-0"
+                  />
+                </label>
+
+                {prodForm.isFlashSale && (
+                  <div className="space-y-3 pt-2 border-t border-orange-500/20">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-orange-200 mb-1">
+                          Flash Sale Badge Label
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={40}
+                          value={prodForm.flashSaleLabel || ''}
+                          onChange={(e) => setProdForm({ ...prodForm, flashSaleLabel: e.target.value })}
+                          placeholder="e.g. Flash Sale / Limited Drop"
+                          className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-semibold text-orange-200 mb-1">
+                          Total Global Slots (0 = Unlimited)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={prodForm.flashSaleTotalSlots ?? 0}
+                          onChange={(e) =>
+                            setProdForm({
+                              ...prodForm,
+                              flashSaleTotalSlots: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                            })
+                          }
+                          placeholder="e.g. 50 slots"
+                          className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-300 mb-1">
+                          Start Date & Time (Optional — blank = Live Now)
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={toDateTimeLocalValue(prodForm.flashSaleStartAt)}
+                          onChange={(e) =>
+                            setProdForm({
+                              ...prodForm,
+                              flashSaleStartAt: fromDateTimeLocalValue(e.target.value),
+                            })
+                          }
+                          className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-300 mb-1">
+                          End Date & Time (Countdown Expiry)
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={toDateTimeLocalValue(prodForm.flashSaleEndAt)}
+                          onChange={(e) =>
+                            setProdForm({
+                              ...prodForm,
+                              flashSaleEndAt: fromDateTimeLocalValue(e.target.value),
+                            })
+                          }
+                          className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] text-slate-400">Quick End Timer:</span>
+                      {[
+                        { label: '+1 Hour', hrs: 1 },
+                        { label: '+6 Hours', hrs: 6 },
+                        { label: '+24 Hours', hrs: 24 },
+                        { label: '+72 Hours', hrs: 72 },
+                      ].map((q) => (
+                        <button
+                          key={q.hrs}
+                          type="button"
+                          onClick={() =>
+                            setProdForm({
+                              ...prodForm,
+                              flashSaleStartAt: null,
+                              flashSaleEndAt: Date.now() + q.hrs * 60 * 60 * 1000,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-orange-500/20 border border-slate-700 hover:border-orange-500/40 text-[10px] font-bold text-orange-200 cursor-pointer"
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* 5. Highlight Badge */}

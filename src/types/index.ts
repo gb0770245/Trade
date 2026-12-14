@@ -197,6 +197,62 @@ export interface AdMobPlacementConfig {
   account: boolean;
 }
 
+export type LiveAdActionType =
+  | 'url'
+  | 'invest'
+  | 'recharge'
+  | 'p2p'
+  | 'rewards'
+  | 'download'
+  | 'support'
+  | 'notice'
+  | 'shop';
+
+export interface LiveAdCampaign {
+  id: string;
+  title: string;
+  description: string;
+  ctaText: string;
+  badgeText: string;
+  imageUrl: string;
+  actionType: LiveAdActionType;
+  actionUrl: string;
+  placements: AdMobPlacementConfig;
+  priority: number;
+  isActive: boolean;
+  impressions: number;
+  clicks: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface LiveAdsRuntimeConfig {
+  isAdMobEnabled: boolean;
+  adMobTestMode: boolean;
+  adMobAppId: string;
+  adMobBannerUnitId: string;
+  adMobPublisherId: string;
+  adSenseBannerSlot: string;
+  adMobBannerSize: 'BANNER_320x50' | 'ADAPTIVE_BANNER' | 'LARGE_BANNER_320x100';
+  adMobPosition: 'inline' | 'top' | 'bottom';
+  adMobPlacements: AdMobPlacementConfig;
+  adMobRefreshSeconds: number;
+}
+
+export interface LiveAdsAnalyticsSummary {
+  activeViewers: number;
+  activeCampaignsCount: number;
+  totalImpressions: number;
+  totalClicks: number;
+  ctrPercent: number;
+  todayImpressions: number;
+  todayClicks: number;
+  todayCtrPercent: number;
+  byPlacement: Record<string, { impressions: number; clicks: number }>;
+  bySource: Record<string, { impressions: number; clicks: number }>;
+  updatedAt: number;
+}
+
 export interface HelpCenterLinkItem {
   id: string;
   title: string;
@@ -286,7 +342,85 @@ export interface InvestmentProduct {
   shippingWeight?: string;
   /** Maximum number of times a single user can buy this product (0 or undefined = unlimited) */
   maxPurchasePerUser?: number;
+  /** When true, users who already bought ANY order cannot buy this product */
+  blockIfHasAnyOrder?: boolean;
+  /** When true, if a user buys this product, they can no longer buy any product with a 1x limit */
+  blocksOneLimitProducts?: boolean;
+  /** Scheduled Flash Sale / Countdown Product fields */
+  isFlashSale?: boolean;
+  flashSaleLabel?: string;
+  /** Optional start epoch ms; if set in the future, product shows "Starts in..." countdown */
+  flashSaleStartAt?: number | null;
+  /** End epoch ms; product shows live countdown and blocks purchase once expired */
+  flashSaleEndAt?: number | null;
+  /** Limited global total slots across all users (0 or undefined = unlimited slots) */
+  flashSaleTotalSlots?: number;
+  /** Server-computed count of non-cancelled orders already sold for this product */
+  flashSaleSoldCount?: number;
   updatedAt?: number | string;
+}
+
+export type AdminTabKey =
+  | 'users'
+  | 'orders'
+  | 'recharges'
+  | 'withdrawals'
+  | 'kyc'
+  | 'antifraud'
+  | 'p2p'
+  | 'products'
+  | 'shop'
+  | 'banners'
+  | 'admob'
+  | 'settings'
+  | 'notices'
+  | 'notifications'
+  | 'promos'
+  | 'otp'
+  | 'helpcenter'
+  | 'subadmins';
+
+export interface SubAdminRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  roleName: string;
+  permissions: AdminTabKey[];
+  isActive: boolean;
+  lastLoginAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AdminSessionInfo {
+  isMaster: boolean;
+  id: string;
+  username: string;
+  displayName: string;
+  roleName: string;
+  permissions: AdminTabKey[];
+}
+
+export type NotificationCategory =
+  | 'withdrawal'
+  | 'recharge'
+  | 'product'
+  | 'flash_sale'
+  | 'order'
+  | 'kyc'
+  | 'p2p'
+  | 'system';
+
+export interface UserNotificationItem {
+  id: string;
+  targetUserId: string; // 'ALL' for broadcast or specific userId / phone
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  actionTab?: string;
+  isRead: boolean;
+  createdAt: number;
+  meta?: Record<string, any>;
 }
 
 export interface ShippingAddress {

@@ -32,6 +32,7 @@ import { OrderSuccessModal } from './components/OrderSuccessModal';
 import { AdminPanel } from './components/AdminPanel';
 import { AdMobBanner, AdMobScreenPlacement } from './components/AdMobBanner';
 import { LocationPermissionModal } from './components/LocationPermissionModal';
+import { InAppNotificationCenter } from './components/InAppNotificationCenter';
 import { CheckCircle2, AlertCircle, AlertTriangle, Info, BellRing, X } from 'lucide-react';
 import {
   subscribeToRingingNotice,
@@ -295,6 +296,7 @@ const MainContent: React.FC = () => {
       <PaymentFailedModal />
       <OrderSuccessModal />
       <LocationPermissionModal />
+      <InAppNotificationCenter />
 
       {/* Ringing Official Admin Notice Alert (Rings 10+ seconds ONLY when Admin posts a new notice) */}
       {ringingNotice && (

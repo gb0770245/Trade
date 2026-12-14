@@ -4,6 +4,7 @@ import { User, InvestmentProduct, InvestmentOrder, Transaction, TeamMember, Them
 import { INITIAL_NOTICES, SPIN_PRIZES, DEFAULT_HOME_BANNERS } from '../data/mockData';
 import { dbService, getTransactionTime, mergeUserSafe, mergeTxListsSafe, buildUserBalanceSnapshot, formatISTDateTime } from '../services/dbService';
 import { getOrderClaimStatus, formatCountdownHuman } from '../utils/dividendUtils';
+import { evaluateProductPurchaseEligibility } from '../utils/productPurchaseRules';
 import {
   evaluateWithdrawal24hLimit,
   validateWithdrawalAgainst24hLimit,
@@ -3300,15 +3301,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const maxPerUser = Math.max(0, Math.floor(Number(product.maxPurchasePerUser) || 0));
-      if (maxPerUser > 0) {
-        const boughtCount = (ordersRef.current || orders).filter(
-          (o) => String(o.productId).trim() === String(product.id).trim() && o.status !== 'cancelled'
-        ).length;
-        if (boughtCount >= maxPerUser) {
-          const msg = `Purchase limit reached! You can buy "${product.name}" maximum ${maxPerUser} time${maxPerUser > 1 ? 's' : ''} per account (${boughtCount}/${maxPerUser}).`;
-          showToast(msg, 'error');
-          return { success: false, message: msg };
-        }
+      const eligibility = evaluateProductPurchaseEligibility(
+        product,
+        products,
+        ordersRef.current || orders
+      );
+      if (!eligibility.allowed) {
+        showToast(eligibility.reasonMessage, 'error');
+        return { success: false, message: eligibility.reasonMessage };
       }
 
       if (Math.round(currentBalance * 100) < Math.round(price * 100)) {
@@ -3336,6 +3336,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               cycleDays: Number(product.cycleDays) || 30,
               vipRequirement: vipReq,
               maxPurchasePerUser: maxPerUser,
+              blockIfHasAnyOrder: Boolean(product.blockIfHasAnyOrder),
+              blocksOneLimitProducts: Boolean(product.blocksOneLimitProducts),
             },
             clientUser: currentUser,
           }),
