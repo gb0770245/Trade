@@ -153,8 +153,9 @@ interface AppContextType {
   // Database sync state
   isCloudSynced: boolean;
 
-  // Admin Console View State
+  // Admin & Agent Console View State
   isAdminView: boolean;
+  adminPortalMode: 'none' | 'admin' | 'agent';
   setIsAdminView: (val: boolean) => void;
 
   // Platform & Financial Settings
@@ -813,7 +814,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     smsGatewayActive: true,
     withdrawalNotice: 'Normal withdrawal service is operating 24/7 (Arrival time: 5-30 minutes).',
     rechargeNotice: 'Please copy UPI ID and transfer exact amount to add money with UTR reference.',
-    adminPin: '8888',
     systemAnnouncement: 'Welcome to Nexa AI. 100% verified clean power investment dividend platform.',
 
     // 7-Day Daily Check-in Streak Payouts (Day 1 to Day 7 in INR)
@@ -980,6 +980,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     tab: 'home' | 'invest' | 'notice' | 'blog' | 'account';
     modal: AppContextType['activeModal'];
     isAdmin: boolean;
+    portalMode?: 'none' | 'admin' | 'agent';
     productModalId?: string | null;
   }
 
@@ -1007,13 +1008,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ordersRef.current = orders;
   }, [orders]);
 
-  const checkIsAdminPath = (): boolean => {
-    if (typeof window === 'undefined') return false;
+  const checkPortalModeFromPath = (): 'none' | 'admin' | 'agent' => {
+    if (typeof window === 'undefined') return 'none';
     const path = window.location.pathname.toLowerCase();
-    return path === '/admin' || path.startsWith('/admin/');
+    if (path === '/agent' || path.startsWith('/agent/')) return 'agent';
+    if (path === '/admin' || path.startsWith('/admin/')) return 'admin';
+    return 'none';
   };
 
-  const [isAdminView, setIsAdminViewState] = useState<boolean>(() => checkIsAdminPath());
+  const [adminPortalMode, setAdminPortalModeState] = useState<'none' | 'admin' | 'agent'>(() =>
+    checkPortalModeFromPath()
+  );
+  const isAdminView = adminPortalMode !== 'none';
+  const setIsAdminViewState = useCallback((val: boolean) => {
+    setAdminPortalModeState(val ? 'admin' : 'none');
+  }, []);
 
   useEffect(() => {
     if (!user?.id || user.role === 'admin' || isAdminView || isLocationExemptPhone(user.phone)) {
@@ -1158,7 +1167,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const setIsAdminView = useCallback((val: boolean) => {
-    setIsAdminViewState(val);
+    const nextMode: 'none' | 'admin' | 'agent' = val ? 'admin' : 'none';
+    setAdminPortalModeState(nextMode);
 
     if (typeof window !== 'undefined') {
       const targetPath = val ? '/admin' : '/';
@@ -1183,6 +1193,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             tab: activeTab,
             modal: null,
             isAdmin: val,
+            portalMode: nextMode,
           },
           '',
           targetPath
@@ -1247,10 +1258,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    const initialIsAdmin = checkIsAdminPath();
+    const initialPortalMode = checkPortalModeFromPath();
+    const initialIsAdmin = initialPortalMode !== 'none';
 
-    if (initialIsAdmin) {
-      setIsAdminViewState(true);
+    if (initialPortalMode === 'agent') {
+      setAdminPortalModeState('agent');
+      document.title = 'Nexa AI — Agent Portal (/agent)';
+    } else if (initialPortalMode === 'admin') {
+      setAdminPortalModeState('admin');
       document.title = 'Nexa AI — Master Admin Console (/admin)';
     }
 
@@ -1264,6 +1279,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           tab: 'home',
           modal: null,
           isAdmin: false,
+          portalMode: 'none',
         },
         ''
       );
@@ -1276,9 +1292,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           tab: activeTab,
           modal: null,
           isAdmin: initialIsAdmin,
+          portalMode: initialPortalMode,
         },
         '',
-        initialIsAdmin
+        initialPortalMode === 'agent'
+          ? '/agent'
+          : initialPortalMode === 'admin'
           ? '/admin'
           : (window.location.pathname + (window.location.search || ''))
       );
@@ -1287,7 +1306,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       entryIndexRef.current = currentState.entryIndex || 1;
       if (currentState.tab) setActiveTabState(currentState.tab);
       if (currentState.modal) setActiveModalState(currentState.modal);
-      if (currentState.isAdmin !== undefined) setIsAdminViewState(currentState.isAdmin);
+      if (initialPortalMode !== 'none') {
+        setAdminPortalModeState(initialPortalMode);
+      } else if (currentState.portalMode) {
+        setAdminPortalModeState(currentState.portalMode);
+      } else if (currentState.isAdmin !== undefined) {
+        setAdminPortalModeState(currentState.isAdmin ? 'admin' : 'none');
+      }
     }
 
     const handlePopState = (event: PopStateEvent) => {
@@ -1315,6 +1340,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 tab: 'home',
                 modal: null,
                 isAdmin: false,
+                portalMode: 'none',
               },
               '',
               '/'
@@ -1322,7 +1348,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             entryIndexRef.current = 1;
             setActiveTabState('home');
             setActiveModalState(null);
-            setIsAdminViewState(false);
+            setAdminPortalModeState('none');
             setSelectedProductForInvestState(null);
             document.title = 'Nexa AI - Premium Earning Platform';
 
@@ -1335,12 +1361,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         entryIndexRef.current = state.entryIndex;
 
-        // Sync Admin view
-        const targetIsAdmin = Boolean(state.isAdmin);
-        setIsAdminViewState(targetIsAdmin);
-        document.title = targetIsAdmin
-          ? 'Nexa AI — Master Admin Console (/admin)'
-          : 'Nexa AI - Premium Earning Platform';
+        // Sync Admin / Agent Portal view
+        const pathMode = checkPortalModeFromPath();
+        const targetMode: 'none' | 'admin' | 'agent' =
+          pathMode !== 'none'
+            ? pathMode
+            : state.portalMode
+            ? state.portalMode
+            : state.isAdmin
+            ? 'admin'
+            : 'none';
+        setAdminPortalModeState(targetMode);
+        document.title =
+          targetMode === 'agent'
+            ? 'Nexa AI — Agent Portal (/agent)'
+            : targetMode === 'admin'
+            ? 'Nexa AI — Master Admin Console (/admin)'
+            : 'Nexa AI - Premium Earning Platform';
 
         // Sync Modal
         setActiveModalState(state.modal || null);
@@ -1355,8 +1392,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setActiveTabState(state.tab);
         }
       } else {
-        const isAdmin = checkIsAdminPath();
-        setIsAdminViewState(isAdmin);
+        const mode = checkPortalModeFromPath();
+        setAdminPortalModeState(mode);
         setActiveModalState(null);
         setSelectedProductForInvestState(null);
       }
@@ -5876,6 +5913,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isSupportTyping,
         isCloudSynced,
         isAdminView,
+        adminPortalMode,
         setIsAdminView,
         platformSettings,
         updatePlatformSettings,

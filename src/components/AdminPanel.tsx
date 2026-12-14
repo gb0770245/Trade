@@ -165,7 +165,8 @@ function fromDateTimeLocalValue(val: string): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-export const AdminPanel: React.FC = () => {
+export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ portalMode = 'admin' }) => {
+  const isAgentPortal = portalMode === 'agent';
   const {
     adminUsers,
     loadAdminUsers,
@@ -265,35 +266,352 @@ export const AdminPanel: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
-  // Mandatory Admin / Role-Based Sub-Admin Authentication State (Token held strictly in JS memory)
+  // Mandatory Portal-Isolated Auth State (Token held in React memory; HttpOnly cookie persists session across refresh with 5-min idle timeout)
+  const ADMIN_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
   const [adminAuthToken, setAdminAuthToken] = useState<string | null>(null);
   const [adminSession, setAdminSession] = useState<AdminSessionInfo | null>(null);
-  const [adminLoginMode, setAdminLoginMode] = useState<'master' | 'subadmin'>('master');
+  const lastActivityRef = React.useRef<number>(Date.now());
+  const lastHeartbeatRef = React.useRef<number>(Date.now());
+  const adminTokenRef = React.useRef<string | null>(null);
+  const [masterAuthStatus, setMasterAuthStatus] = useState<{
+    loaded: boolean;
+    initialized: boolean;
+    envManaged: boolean;
+  }>({ loaded: false, initialized: true, envManaged: false });
   const [adminUsernameInput, setAdminUsernameInput] = useState('');
   const [adminPinInput, setAdminPinInput] = useState('');
+  const [adminConfirmPassInput, setAdminConfirmPassInput] = useState('');
   const [showAdminPin, setShowAdminPin] = useState(false);
   const [adminAuthError, setAdminAuthError] = useState('');
   const [isVerifyingAuth, setIsVerifyingAuth] = useState(false);
 
+  // Master Admin Username & Password Change Form States (Settings Tab)
+  const [credCurrentPassword, setCredCurrentPassword] = useState('');
+  const [credNewUsername, setCredNewUsername] = useState('');
+  const [credNewPassword, setCredNewPassword] = useState('');
+  const [credConfirmPassword, setCredConfirmPassword] = useState('');
+  const [isUpdatingCreds, setIsUpdatingCreds] = useState(false);
+
+  useEffect(() => {
+    adminTokenRef.current = adminAuthToken;
+  }, [adminAuthToken]);
+
+  const performAdminLogout = React.useCallback(
+    async (reason: 'manual' | 'inactivity' = 'manual') => {
+      const currentToken = adminTokenRef.current;
+      const portal = isAgentPortal ? 'agent' : 'admin';
+      try {
+        await fetch('/api/admin/auth/logout', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {}),
+          },
+          body: JSON.stringify({ portal }),
+        });
+      } catch {
+        // Best-effort server revocation
+      }
+
+      if (typeof window !== 'undefined') {
+        sessionStorage.removeItem('nexa_admin_authenticated');
+        localStorage.removeItem('nexa_admin_authenticated');
+      }
+      adminTokenRef.current = null;
+      setAdminAuthToken(null);
+      setAdminSession(null);
+      setIsAdminAuthenticated(false);
+      setAdminPinInput('');
+
+      if (reason === 'inactivity') {
+        const msg = '5 minutes tak koi activity nahi hui, isliye security ke liye aapko automatically logout kar diya gaya hai.';
+        setAdminAuthError(msg);
+        showToast('Session expired after 5 minutes of inactivity', 'error');
+      } else {
+        setAdminAuthError('');
+        showToast(isAgentPortal ? 'Agent session locked' : 'Admin Console locked successfully', 'info');
+      }
+    },
+    [isAgentPortal, showToast]
+  );
+
+  // Restore active session across page refresh via server-verified HttpOnly cookie (portal-isolated)
+  useEffect(() => {
+    let cancelled = false;
+    const portal = isAgentPortal ? 'agent' : 'admin';
+
+    setIsCheckingSession(true);
+    setAdminAuthToken(null);
+    setAdminSession(null);
+    setIsAdminAuthenticated(false);
+    setAdminUsernameInput('');
+    setAdminPinInput('');
+    setAdminConfirmPassInput('');
+    setAdminAuthError('');
+
+    fetch(`/api/admin/auth/session?portal=${portal}&t=${Date.now()}`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+        if (res.ok && data?.success && data?.token && data?.session) {
+          const sessionObj = data.session as AdminSessionInfo;
+          const now = Date.now();
+          lastActivityRef.current = now;
+          lastHeartbeatRef.current = now;
+          adminTokenRef.current = String(data.token);
+          setAdminAuthToken(String(data.token));
+          setAdminSession(sessionObj);
+          if (sessionObj.isMaster) {
+            setCredNewUsername(sessionObj.username);
+          }
+          setIsAdminAuthenticated(true);
+          if (!sessionObj.isMaster && !sessionObj.permissions.includes(activeTab)) {
+            const firstAllowed = sessionObj.permissions[0];
+            if (firstAllowed) setActiveTab(firstAllowed);
+          }
+          loadAdminUsers();
+          loadAdminTransactions();
+          loadAdminOrders();
+        } else if (data?.idleExpired) {
+          setAdminAuthError('5 minutes tak koi activity nahi hui, isliye aapka session expire ho gaya hai. Dobara login karein.');
+        }
+      })
+      .catch(() => {
+        // Ignore network errors; user can log in normally
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingSession(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [portalMode]);
+
+  // 5-Minute Inactivity Auto-Logout & Activity-Driven Sliding Heartbeat
+  useEffect(() => {
+    if (!isAdminAuthenticated) return;
+
+    const nowInit = Date.now();
+    lastActivityRef.current = nowInit;
+    lastHeartbeatRef.current = nowInit;
+    let heartbeatInFlight = false;
+    let loggedOut = false;
+
+    const sendHeartbeatIfNeeded = async () => {
+      if (loggedOut || heartbeatInFlight) return;
+      const now = Date.now();
+      const idleMs = now - lastActivityRef.current;
+      if (idleMs >= ADMIN_IDLE_TIMEOUT_MS) {
+        loggedOut = true;
+        await performAdminLogout('inactivity');
+        return;
+      }
+      // Only extend server cookie/token if real user activity happened since last heartbeat
+      if (lastActivityRef.current > lastHeartbeatRef.current && now - lastHeartbeatRef.current >= 45_000) {
+        heartbeatInFlight = true;
+        try {
+          const res = await fetch('/api/admin/auth/heartbeat', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(adminTokenRef.current ? { Authorization: `Bearer ${adminTokenRef.current}` } : {}),
+            },
+            body: JSON.stringify({ portal: isAgentPortal ? 'agent' : 'admin' }),
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.success && data?.token) {
+            lastHeartbeatRef.current = Date.now();
+            adminTokenRef.current = String(data.token);
+            setAdminAuthToken(String(data.token));
+          } else if (res.status === 401) {
+            loggedOut = true;
+            await performAdminLogout('inactivity');
+          }
+        } catch {
+          // Transient error; next interval will retry
+        } finally {
+          heartbeatInFlight = false;
+        }
+      }
+    };
+
+    const markUserActivity = () => {
+      if (loggedOut) return;
+      const now = Date.now();
+      if (now - lastActivityRef.current >= ADMIN_IDLE_TIMEOUT_MS) {
+        loggedOut = true;
+        void performAdminLogout('inactivity');
+        return;
+      }
+      lastActivityRef.current = now;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastActivityRef.current >= ADMIN_IDLE_TIMEOUT_MS) {
+          loggedOut = true;
+          void performAdminLogout('inactivity');
+        } else {
+          void sendHeartbeatIfNeeded();
+        }
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'click',
+      'pointerdown',
+    ];
+    activityEvents.forEach((evt) => window.addEventListener(evt, markUserActivity, { passive: true }));
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    const idleCheckTimer = window.setInterval(() => {
+      void sendHeartbeatIfNeeded();
+    }, 5_000);
+
+    return () => {
+      activityEvents.forEach((evt) => window.removeEventListener(evt, markUserActivity));
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(idleCheckTimer);
+    };
+  }, [isAdminAuthenticated, isAgentPortal, performAdminLogout]);
+
+  // Check whether Master Admin credentials have been claimed yet (only for /admin)
+  useEffect(() => {
+    if (isAgentPortal) {
+      setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/admin/auth/status?t=${Date.now()}`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (data && data.success) {
+          setMasterAuthStatus({
+            loaded: true,
+            initialized: Boolean(data.initialized),
+            envManaged: Boolean(data.envManaged),
+          });
+        } else {
+          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgentPortal]);
+
+  // Keep Settings username field prefilled with current Master Admin username
+  useEffect(() => {
+    if (adminSession?.isMaster && adminSession.username && !credNewUsername) {
+      setCredNewUsername(adminSession.username);
+    }
+  }, [adminSession?.isMaster, adminSession?.username]);
+
   const canAccessTab = (tab: AdminTabKey): boolean => {
-    if (!adminSession) return true;
+    if (!adminSession) return !isAgentPortal;
     if (adminSession.isMaster) return true;
     if (tab === 'subadmins') return false;
     return adminSession.permissions.includes(tab);
   };
 
+  const handleMasterFirstRunSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminAuthError('');
+    const uname = adminUsernameInput.trim();
+    const pass = adminPinInput.trim();
+    const confirm = adminConfirmPassInput.trim();
+    if (uname.length < 3) {
+      setAdminAuthError('Admin username must be at least 3 characters.');
+      return;
+    }
+    if (pass.length < 6) {
+      setAdminAuthError('Admin password must be at least 6 characters.');
+      return;
+    }
+    if (pass !== confirm) {
+      setAdminAuthError('Passwords do not match.');
+      return;
+    }
+
+    setIsVerifyingAuth(true);
+    try {
+      const res = await fetch('/api/admin/auth/setup', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: uname, password: pass }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.token || !data.session) {
+        const msg = data?.error || 'Could not initialize Master Admin credentials.';
+        setAdminAuthError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
+      const sessionObj = data.session as AdminSessionInfo;
+      const now = Date.now();
+      lastActivityRef.current = now;
+      lastHeartbeatRef.current = now;
+      adminTokenRef.current = String(data.token);
+      setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+      setAdminAuthToken(String(data.token));
+      setAdminSession(sessionObj);
+      setCredNewUsername(sessionObj.username);
+      setIsAdminAuthenticated(true);
+      setAdminPinInput('');
+      setAdminConfirmPassInput('');
+      setAdminAuthError('');
+      showToast(`Master Admin "${sessionObj.username}" created & signed in!`, 'success');
+      loadAdminUsers();
+      loadAdminTransactions();
+      loadAdminOrders();
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to reach server for Master Admin setup.';
+      setAdminAuthError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsVerifyingAuth(false);
+    }
+  };
+
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminAuthError('');
+    const uname = adminUsernameInput.trim();
     const secret = adminPinInput.trim();
-    const uname = adminLoginMode === 'subadmin' ? adminUsernameInput.trim() : (adminUsernameInput.trim() || 'admin');
-    if (adminLoginMode === 'subadmin' && !uname) {
-      setAdminAuthError('Please enter your Sub-Admin username.');
+    if (!uname) {
+      setAdminAuthError(isAgentPortal ? 'Please enter your Agent username.' : 'Please enter your Admin username.');
       return;
     }
     if (!secret) {
-      setAdminAuthError(adminLoginMode === 'subadmin' ? 'Password is required.' : 'Security PIN is required.');
+      setAdminAuthError('Password is required.');
       return;
     }
 
@@ -301,24 +619,38 @@ export const AdminPanel: React.FC = () => {
     try {
       const res = await fetch('/api/admin/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({
-          username: adminLoginMode === 'master' ? 'admin' : uname,
+          portal: isAgentPortal ? 'agent' : 'admin',
+          username: uname,
           password: secret,
-          pin: secret,
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.success || !data.token || !data.session) {
-        const msg = data?.error || 'Invalid credentials. Access Denied.';
+        if (data?.needsSetup && !isAgentPortal) {
+          setMasterAuthStatus({ loaded: true, initialized: false, envManaged: false });
+        }
+        const msg = data?.error || 'Invalid username or password.';
         setAdminAuthError(msg);
         showToast(msg, 'error');
         return;
       }
 
       const sessionObj = data.session as AdminSessionInfo;
+      const now = Date.now();
+      lastActivityRef.current = now;
+      lastHeartbeatRef.current = now;
+      adminTokenRef.current = String(data.token);
       setAdminAuthToken(String(data.token));
       setAdminSession(sessionObj);
+      if (sessionObj.isMaster) {
+        setCredNewUsername(sessionObj.username);
+      }
       setIsAdminAuthenticated(true);
       setAdminPinInput('');
       setAdminAuthError('');
@@ -330,7 +662,7 @@ export const AdminPanel: React.FC = () => {
 
       showToast(
         sessionObj.isMaster
-          ? 'Master Admin Console Authenticated Successfully!'
+          ? `Welcome back, ${sessionObj.username}!`
           : `Signed in as ${sessionObj.displayName} (${sessionObj.roleName})`,
         'success'
       );
@@ -346,23 +678,75 @@ export const AdminPanel: React.FC = () => {
     }
   };
 
-  const handleAdminLogout = () => {
-    if (typeof window !== 'undefined') {
-      sessionStorage.removeItem('nexa_admin_authenticated');
-      localStorage.removeItem('nexa_admin_authenticated');
+  const handleUpdateMasterCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminAuthToken || !adminSession?.isMaster) {
+      showToast('Master Admin session required.', 'error');
+      return;
     }
-    setAdminAuthToken(null);
-    setAdminSession(null);
-    setIsAdminAuthenticated(false);
-    setAdminPinInput('');
-    setAdminAuthError('');
-    showToast('Admin Console locked successfully', 'info');
+    if (!credCurrentPassword.trim()) {
+      showToast('Please enter your current password.', 'error');
+      return;
+    }
+    if (credNewUsername.trim().length < 3) {
+      showToast('Admin username must be at least 3 characters.', 'error');
+      return;
+    }
+    if (credNewPassword.trim() && credNewPassword.trim().length < 6) {
+      showToast('New password must be at least 6 characters.', 'error');
+      return;
+    }
+    if (credNewPassword.trim() && credNewPassword.trim() !== credConfirmPassword.trim()) {
+      showToast('New password and confirmation do not match.', 'error');
+      return;
+    }
+
+    setIsUpdatingCreds(true);
+    try {
+      const res = await fetch('/api/admin/auth/credentials', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Authorization: `Bearer ${adminAuthToken}`,
+        },
+        body: JSON.stringify({
+          currentPassword: credCurrentPassword.trim(),
+          newUsername: credNewUsername.trim(),
+          newPassword: credNewPassword.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data?.error || 'Could not update Master Admin credentials.');
+      }
+      if (data.token) {
+        adminTokenRef.current = String(data.token);
+        setAdminAuthToken(String(data.token));
+      }
+      if (data.session) {
+        setAdminSession(data.session as AdminSessionInfo);
+        setCredNewUsername(String(data.session.username || credNewUsername.trim()));
+      }
+      setCredCurrentPassword('');
+      setCredNewPassword('');
+      setCredConfirmPassword('');
+      showToast('Master Admin username & password saved permanently!', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update Master Admin credentials.', 'error');
+    } finally {
+      setIsUpdatingCreds(false);
+    }
+  };
+
+  const handleAdminLogout = () => {
+    void performAdminLogout('manual');
   };
 
   // Auto-sync live user GPS locations & links for the Users Management table
   useEffect(() => {
-    if (!isAdminAuthenticated || activeTab !== 'users') return;
-    const pin = platformSettings?.adminPin || '8888';
+    if (!isAdminAuthenticated || !adminAuthToken || activeTab !== 'users') return;
     let cancelled = false;
 
     const fetchUserLocations = async () => {
@@ -371,7 +755,7 @@ export const AdminPanel: React.FC = () => {
           method: 'GET',
           headers: {
             Accept: 'application/json',
-            'x-admin-pin': pin,
+            Authorization: `Bearer ${adminAuthToken}`,
           },
         });
         const data = await res.json().catch(() => null);
@@ -399,7 +783,7 @@ export const AdminPanel: React.FC = () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isAdminAuthenticated, activeTab, platformSettings?.adminPin]);
+  }, [isAdminAuthenticated, adminAuthToken, activeTab]);
 
   // OTP Management & Logs States
   const [otpLogs, setOtpLogs] = useState<OtpLogItem[]>([]);
@@ -2156,26 +2540,48 @@ export const AdminPanel: React.FC = () => {
                 <Check className="w-3 h-3 text-white" />
               </span>
             </div>
-            <h1 className="text-2xl font-black tracking-tight bg-gradient-to-r from-emerald-400 via-teal-200 to-cyan-300 bg-clip-text text-transparent">
-              Nexa AI Admin Portal
+            <h1
+              className={`text-2xl font-black tracking-tight bg-clip-text text-transparent ${
+                isAgentPortal
+                  ? 'bg-gradient-to-r from-violet-400 via-indigo-200 to-cyan-300'
+                  : 'bg-gradient-to-r from-emerald-400 via-teal-200 to-cyan-300'
+              }`}
+            >
+              {isAgentPortal ? 'Nexa AI Agent Portal' : 'Nexa AI Master Admin'}
             </h1>
             <p className="text-xs text-slate-400 mt-1 flex items-center justify-center gap-1.5 font-medium">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              Restricted Access Console • Authentication Mandatory
+              <span
+                className={`w-2 h-2 rounded-full animate-pulse ${
+                  isAgentPortal ? 'bg-violet-400' : 'bg-emerald-400'
+                }`}
+              />
+              {isAgentPortal
+                ? 'Authorized Sub-Admin Staff Login Only'
+                : 'Restricted Master Console • Username & Password Required'}
             </p>
           </div>
 
-          {/* Login Card */}
+          {/* Login / First-Run Setup Card */}
           <div className="rounded-3xl bg-slate-900/90 backdrop-blur-xl border border-slate-800 p-6 sm:p-8 shadow-2xl shadow-black/80 space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-emerald-400" />
+                <Lock className={`w-4 h-4 ${isAgentPortal ? 'text-violet-400' : 'text-emerald-400'}`} />
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Security Gateway
+                  {!isAgentPortal && masterAuthStatus.loaded && !masterAuthStatus.initialized && !masterAuthStatus.envManaged
+                    ? 'First-Time Master Setup'
+                    : isAgentPortal
+                    ? 'Agent Staff Gateway'
+                    : 'Master Admin Gateway'}
                 </span>
               </div>
-              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
-                /admin
+              <span
+                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                  isAgentPortal
+                    ? 'bg-violet-500/10 border-violet-500/30 text-violet-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                }`}
+              >
+                {isAgentPortal ? '/agent' : '/admin'}
               </span>
             </div>
 
@@ -2186,112 +2592,180 @@ export const AdminPanel: React.FC = () => {
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminLoginMode('master');
-                  setAdminAuthError('');
-                }}
-                className={`py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer ${
-                  adminLoginMode === 'master'
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Master Admin PIN
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminLoginMode('subadmin');
-                  setAdminAuthError('');
-                }}
-                className={`py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer ${
-                  adminLoginMode === 'subadmin'
-                    ? 'bg-violet-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Sub-Admin Staff
-              </button>
-            </div>
+            {isCheckingSession || (!isAgentPortal && !masterAuthStatus.loaded) ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                {isCheckingSession
+                  ? 'Restoring secure session...'
+                  : 'Checking Master Admin gateway...'}
+              </div>
+            ) : !isAgentPortal && !masterAuthStatus.initialized && !masterAuthStatus.envManaged ? (
+              <form onSubmit={handleMasterFirstRunSetup} className="space-y-4" autoComplete="off">
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200 leading-relaxed">
+                  Set your permanent Master Admin <strong>Username</strong> and <strong>Password</strong> below. This one-time setup locks automatically once saved.
+                </div>
 
-            <form onSubmit={handleAdminLogin} className="space-y-4" autoComplete="off">
-              {adminLoginMode === 'subadmin' && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Sub-Admin Username
+                    Create Master Admin Username
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={40}
+                      value={adminUsernameInput}
+                      onChange={(e) => {
+                        setAdminUsernameInput(e.target.value);
+                        if (adminAuthError) setAdminAuthError('');
+                      }}
+                      placeholder="e.g. master_admin"
+                      autoComplete="off"
+                      autoFocus
+                      className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors font-mono"
+                    />
+                    <Users className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5" />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Create Master Password (min 6 chars)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showAdminPin ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={adminPinInput}
+                      onChange={(e) => {
+                        setAdminPinInput(e.target.value);
+                        if (adminAuthError) setAdminAuthError('');
+                      }}
+                      placeholder="Enter strong password"
+                      autoComplete="new-password"
+                      className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPin(!showAdminPin)}
+                      className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                    >
+                      {showAdminPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Confirm Master Password
+                  </label>
+                  <input
+                    type={showAdminPin ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={adminConfirmPassInput}
+                    onChange={(e) => {
+                      setAdminConfirmPassInput(e.target.value);
+                      if (adminAuthError) setAdminAuthError('');
+                    }}
+                    placeholder="Re-enter password"
+                    autoComplete="new-password"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors font-mono"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={
+                    isVerifyingAuth ||
+                    adminUsernameInput.trim().length < 3 ||
+                    adminPinInput.trim().length < 6 ||
+                    !adminConfirmPassInput.trim()
+                  }
+                  className="w-full py-3.5 rounded-xl text-white font-bold text-sm tracking-wide transition-all shadow-lg active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 shadow-emerald-950/50"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{isVerifyingAuth ? 'Creating Account...' : 'Create Master Admin & Sign In'}</span>
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleAdminLogin} className="space-y-4" autoComplete="off">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    {isAgentPortal ? 'Agent Username' : 'Admin Username'}
                   </label>
                   <div className="relative">
                     <input
                       type="text"
                       required
                       value={adminUsernameInput}
-                      onChange={(e) => setAdminUsernameInput(e.target.value)}
-                      placeholder="e.g. payout_rahul"
-                      autoComplete="off"
-                      name="admin_user_identifier"
-                      className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-violet-500 transition-colors font-mono"
+                      onChange={(e) => {
+                        setAdminUsernameInput(e.target.value);
+                        if (adminAuthError) setAdminAuthError('');
+                      }}
+                      placeholder={isAgentPortal ? 'Enter agent username' : 'Enter admin username'}
+                      autoComplete="username"
+                      autoFocus
+                      className={`w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none transition-colors font-mono ${
+                        isAgentPortal ? 'focus:border-violet-500' : 'focus:border-emerald-500'
+                      }`}
                     />
                     <Users className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5" />
                   </div>
                 </div>
-              )}
 
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
-                    {adminLoginMode === 'master' ? 'Master Security PIN' : 'Staff Password'}
-                  </label>
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-semibold text-slate-300">
+                      {isAgentPortal ? 'Agent Password' : 'Admin Password'}
+                    </label>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showAdminPin ? 'text' : 'password'}
+                      required
+                      value={adminPinInput}
+                      onChange={(e) => {
+                        setAdminPinInput(e.target.value);
+                        if (adminAuthError) setAdminAuthError('');
+                      }}
+                      placeholder={isAgentPortal ? 'Enter agent password' : 'Enter admin password'}
+                      autoComplete="current-password"
+                      className={`w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none transition-colors font-mono tracking-wider ${
+                        isAgentPortal ? 'focus:border-violet-500' : 'focus:border-emerald-500'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPin(!showAdminPin)}
+                      className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                    >
+                      {showAdminPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
-                <div className="relative">
-                  <input
-                    type={showAdminPin ? 'text' : 'password'}
-                    value={adminPinInput}
-                    onChange={(e) => {
-                      setAdminPinInput(e.target.value);
-                      if (adminAuthError) setAdminAuthError('');
-                    }}
-                    placeholder={
-                      adminLoginMode === 'master'
-                        ? 'Enter Master Security PIN'
-                        : 'Enter Sub-Admin Password'
-                    }
-                    autoComplete="new-password"
-                    name="admin_security_key"
-                    autoFocus
-                    className="w-full px-4 py-3 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors font-mono tracking-wider"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowAdminPin(!showAdminPin)}
-                    className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-                  >
-                    {showAdminPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
 
-              <button
-                type="submit"
-                disabled={isVerifyingAuth || !adminPinInput.trim()}
-                className={`w-full py-3.5 rounded-xl text-white font-bold text-sm tracking-wide transition-all shadow-lg active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
-                  adminLoginMode === 'subadmin'
-                    ? 'bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 shadow-violet-950/50'
-                    : 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 shadow-emerald-950/50'
-                }`}
-              >
-                <KeyRound className="w-4 h-4" />
-                <span>
-                  {isVerifyingAuth
-                    ? 'Verifying...'
-                    : adminLoginMode === 'subadmin'
-                    ? 'Sign In as Sub-Admin'
-                    : 'Unlock Master Console'}
-                </span>
-              </button>
-            </form>
+                <button
+                  type="submit"
+                  disabled={isVerifyingAuth || !adminUsernameInput.trim() || !adminPinInput.trim()}
+                  className={`w-full py-3.5 rounded-xl text-white font-bold text-sm tracking-wide transition-all shadow-lg active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                    isAgentPortal
+                      ? 'bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 shadow-violet-950/50'
+                      : 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 shadow-emerald-950/50'
+                  }`}
+                >
+                  <KeyRound className="w-4 h-4" />
+                  <span>
+                    {isVerifyingAuth
+                      ? 'Verifying...'
+                      : isAgentPortal
+                      ? 'Sign In to Agent Portal'
+                      : 'Sign In to Master Admin'}
+                  </span>
+                </button>
+              </form>
+            )}
 
             <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs">
               <button
@@ -2332,16 +2806,23 @@ export const AdminPanel: React.FC = () => {
               <h1 className="text-base sm:text-lg font-black tracking-tight bg-gradient-to-r from-emerald-400 to-teal-200 bg-clip-text text-transparent">
                 Nexa AI Console
               </h1>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[10px] font-black uppercase tracking-wider">
-                Full Control
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                  isAgentPortal
+                    ? 'bg-violet-500/15 border-violet-500/30 text-violet-300'
+                    : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                }`}
+              >
+                {isAgentPortal ? 'Agent Portal' : 'Full Control'}
               </span>
               <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-mono font-bold">
-                /admin
+                {isAgentPortal ? '/agent' : '/admin'}
               </span>
             </div>
             <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              Cloud Database: Live Connected • Direct Route: <span className="font-mono text-cyan-400">/admin</span>
+              Cloud Database: Live Connected • Direct Route:{' '}
+              <span className="font-mono text-cyan-400">{isAgentPortal ? '/agent' : '/admin'}</span>
             </p>
           </div>
         </div>
@@ -2352,17 +2833,18 @@ export const AdminPanel: React.FC = () => {
             type="button"
             onClick={() => {
               if (typeof window !== 'undefined') {
-                const adminUrl = `${window.location.origin}/admin`;
-                navigator.clipboard.writeText(adminUrl);
-                showToast(`Copied direct admin URL: ${adminUrl}`, 'success');
+                const portalPath = isAgentPortal ? '/agent' : '/admin';
+                const portalUrl = `${window.location.origin}${portalPath}`;
+                navigator.clipboard.writeText(portalUrl);
+                showToast(`Copied portal URL: ${portalUrl}`, 'success');
               }
             }}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-semibold flex items-center gap-1.5 transition-colors border border-cyan-500/30"
-            title="Copy /admin URL link"
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-semibold flex items-center gap-1.5 transition-colors border border-cyan-500/30 cursor-pointer"
+            title={isAgentPortal ? 'Copy /agent URL link' : 'Copy /admin URL link'}
           >
             <Copy className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Copy /admin Link</span>
-            <span className="sm:hidden">/admin</span>
+            <span className="hidden sm:inline">{isAgentPortal ? 'Copy /agent Link' : 'Copy /admin Link'}</span>
+            <span className="sm:hidden">{isAgentPortal ? '/agent' : '/admin'}</span>
           </button>
 
           <button
@@ -5237,7 +5719,7 @@ export const AdminPanel: React.FC = () => {
         {activeTab === 'shop' && (
           <div className="animate-in fade-in duration-200">
             <AdminShopManager
-              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              adminPin={adminAuthToken || ''}
               showToast={showToast}
             />
           </div>
@@ -5249,7 +5731,7 @@ export const AdminPanel: React.FC = () => {
         {activeTab === 'kyc' && (
           <div className="animate-in fade-in duration-200">
             <AdminKycManager
-              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              adminPin={adminAuthToken || ''}
               showToast={showToast}
             />
           </div>
@@ -5261,7 +5743,7 @@ export const AdminPanel: React.FC = () => {
         {activeTab === 'antifraud' && (
           <div className="animate-in fade-in duration-200">
             <AdminFraudDetector
-              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              adminPin={adminAuthToken || ''}
               showToast={showToast}
               onUsersMutated={loadAdminUsers}
               initialTrackUserId={trackUserIdForMap}
@@ -5275,7 +5757,7 @@ export const AdminPanel: React.FC = () => {
         {activeTab === 'helpcenter' && (
           <div className="space-y-6 animate-in fade-in duration-200">
             <AdminHelpDeskManager
-              adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+              adminPin={adminAuthToken || ''}
               showToast={showToast}
             />
             {renderHelpCenterManagerCard()}
@@ -5666,27 +6148,111 @@ Contact & Grievance: ${domain}/?policy=contact`;
                   <ShieldCheck className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-white">Admin Access PIN & Financial Limits</h3>
+                  <h3 className="font-bold text-sm text-white">Master Admin Credentials & Financial Limits</h3>
                   <p className="text-xs text-slate-400">
-                    Configure Admin Console PIN, minimum deposit/withdrawal limits, and withdrawal charge.
+                    Update your Master Admin username &amp; password permanently (encrypted in database), and configure financial limits.
                   </p>
                 </div>
               </div>
 
+              {adminSession?.isMaster && (
+                <form
+                  onSubmit={handleUpdateMasterCredentials}
+                  className="p-4 rounded-2xl bg-slate-950/80 border border-emerald-500/30 space-y-3"
+                  autoComplete="off"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-emerald-400" />
+                      <span className="text-xs font-extrabold text-emerald-300 uppercase tracking-wider">
+                        Change Master Admin Username &amp; Password (/admin)
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Current Username: <strong className="text-white">{adminSession.username}</strong>
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        Current Password *
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={credCurrentPassword}
+                        onChange={(e) => setCredCurrentPassword(e.target.value)}
+                        placeholder="Enter current password"
+                        autoComplete="current-password"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        Admin Username *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={3}
+                        maxLength={40}
+                        value={credNewUsername}
+                        onChange={(e) => setCredNewUsername(e.target.value)}
+                        placeholder="e.g. master_admin"
+                        autoComplete="off"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        New Password (Optional)
+                      </label>
+                      <input
+                        type="password"
+                        minLength={6}
+                        value={credNewPassword}
+                        onChange={(e) => setCredNewPassword(e.target.value)}
+                        placeholder="Min 6 chars (leave blank to keep)"
+                        autoComplete="new-password"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-amber-300 focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        Confirm New Password
+                      </label>
+                      <input
+                        type="password"
+                        value={credConfirmPassword}
+                        onChange={(e) => setCredConfirmPassword(e.target.value)}
+                        placeholder="Re-enter new password"
+                        autoComplete="new-password"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-amber-300 focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                    <p className="text-[10px] text-slate-400">
+                      Saved permanently in SQLite &amp; PostgreSQL with salted encryption — never resets back to 8888.
+                    </p>
+                    <button
+                      type="submit"
+                      disabled={isUpdatingCreds || !credCurrentPassword.trim() || credNewUsername.trim().length < 3}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow disabled:opacity-50 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{isUpdatingCreds ? 'Updating...' : 'Update Admin Credentials'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Admin Access PIN
-                  </label>
-                  <input
-                    type="text"
-                    value={localSettings.adminPin || '8888'}
-                    onChange={(e) => setLocalSettings({ ...localSettings, adminPin: e.target.value })}
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-mono text-amber-300 focus:outline-none focus:border-amber-500"
-                    placeholder="Default: 8888"
-                  />
-                  <p className="text-[10px] text-slate-500 mt-1">PIN code to authenticate access to this admin console</p>
-                </div>
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
@@ -6743,7 +7309,7 @@ Contact & Grievance: ${domain}/?policy=contact`;
         {activeTab === 'notifications' && canAccessTab('notifications') && (
           <AdminNotificationCenter
             authToken={adminAuthToken}
-            adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+            adminPin={adminAuthToken || ''}
             adminUsers={adminUsers}
             showToast={showToast}
           />
@@ -6755,7 +7321,7 @@ Contact & Grievance: ${domain}/?policy=contact`;
         {activeTab === 'subadmins' && canAccessTab('subadmins') && (
           <AdminSubAdminsManager
             authToken={adminAuthToken}
-            adminPin={localSettings.adminPin || platformSettings?.adminPin || '8888'}
+            adminPin={adminAuthToken || ''}
             showToast={showToast}
           />
         )}

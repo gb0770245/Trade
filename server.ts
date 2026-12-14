@@ -72,6 +72,11 @@ import {
 import {
   ALL_SUB_ADMIN_PERMISSIONS,
   initSubAdminAndNotificationTables,
+  getMasterAdminAuthStatus,
+  setupMasterAdminCredentials,
+  authenticateMasterAdmin,
+  updateMasterAdminCredentials,
+  syncMasterAdminAuthWithPostgres,
   listSubAdminsFromSql,
   getSubAdminRowById,
   createSubAdminRecord,
@@ -349,7 +354,6 @@ const DEFAULT_SERVER_PLATFORM_SETTINGS: Record<string, any> = {
   checkInPayouts: [10, 12, 15, 18, 22, 26, 30],
   checkInDay7ExtraSpin: true,
   dailyBonusBase: 50,
-  adminPin: '8888',
   isP2PEnabled: true,
   minP2PAmount: 1,
   maxP2PAmount: 50000,
@@ -926,9 +930,11 @@ app.post('/api/admin/otp-settings', (req, res) => {
 // API Routes: Platform Settings (Referral Commission Rates, Payment Gateways, Thresholds)
 app.get('/api/platform-settings', async (_req, res) => {
   const settings = await getEffectivePlatformSettingsServer();
+  const safeSettings = { ...settings };
+  delete safeSettings.adminPin;
   return res.json({
     success: true,
-    settings,
+    settings: safeSettings,
   });
 });
 
@@ -11519,25 +11525,117 @@ function sanitizeShopImagesArray(rawImages: unknown, fallbackSingle?: unknown): 
 }
 
 // =========================================================
-// ADMIN & ROLE-BASED SUB-ADMIN SESSION AUTH (HMAC-SHA256)
+// ADMIN & ROLE-BASED SUB-ADMIN SESSION AUTH (HMAC-SHA256 + 5-Min Idle Cookie)
 // =========================================================
 const ADMIN_SESSION_SECRET =
   String(process.env.ADMIN_SESSION_SECRET || '').trim() ||
   crypto.randomBytes(32).toString('hex');
-const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const ADMIN_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes inactivity auto-logout
+const ADMIN_COOKIE_NAME = 'nexa_admin_session';
+const AGENT_COOKIE_NAME = 'nexa_agent_session';
 
-function signAdminSessionToken(payload: { sub: string; isMaster: boolean; username: string }): string {
-  const body = {
-    ...payload,
-    iat: Date.now(),
-    exp: Date.now() + ADMIN_SESSION_TTL_MS,
+const activeAdminSessions = new Map<string, number>(); // sid -> lastActivityAt
+const revokedAdminSessions = new Map<string, number>(); // sid -> revokedAt
+
+function pruneAdminSessionMaps(): void {
+  const now = Date.now();
+  for (const [sid, ts] of activeAdminSessions.entries()) {
+    if (now - ts > ADMIN_IDLE_TIMEOUT_MS + 60_000) {
+      activeAdminSessions.delete(sid);
+    }
+  }
+  for (const [sid, ts] of revokedAdminSessions.entries()) {
+    if (now - ts > ADMIN_IDLE_TIMEOUT_MS * 3) {
+      revokedAdminSessions.delete(sid);
+    }
+  }
+}
+
+function parseCookieHeader(req: express.Request): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = String(req.headers.cookie || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function setAdminSessionCookie(res: express.Response, isMaster: boolean, token: string): void {
+  const cookieName = isMaster ? ADMIN_COOKIE_NAME : AGENT_COOKIE_NAME;
+  const maxAgeSec = Math.floor(ADMIN_IDLE_TIMEOUT_MS / 1000);
+  res.append(
+    'Set-Cookie',
+    `${cookieName}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAgeSec}`
+  );
+}
+
+function clearAdminSessionCookie(res: express.Response, isMaster: boolean): void {
+  const cookieName = isMaster ? ADMIN_COOKIE_NAME : AGENT_COOKIE_NAME;
+  res.append(
+    'Set-Cookie',
+    `${cookieName}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0`
+  );
+}
+
+function verifyAdminCsrf(req: express.Request): boolean {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ') || String(req.headers['x-admin-pin'] || '').trim()) {
+    return true;
+  }
+  if (String(req.headers['x-requested-with'] || '').trim().toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      return originHost === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+interface SignedAdminPayload {
+  sid: string;
+  sub: string;
+  isMaster: boolean;
+  username: string;
+  iat: number;
+  exp: number;
+}
+
+function signAdminSessionToken(payload: { sub: string; isMaster: boolean; username: string; sid?: string }): string {
+  pruneAdminSessionMaps();
+  const now = Date.now();
+  const sid = payload.sid || crypto.randomBytes(16).toString('hex');
+  const body: SignedAdminPayload = {
+    sid,
+    sub: payload.sub,
+    isMaster: payload.isMaster,
+    username: payload.username,
+    iat: now,
+    exp: now + ADMIN_IDLE_TIMEOUT_MS,
   };
+  activeAdminSessions.set(sid, now);
   const encoded = Buffer.from(JSON.stringify(body), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', ADMIN_SESSION_SECRET).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
-function verifyAdminSessionToken(token: string): { sub: string; isMaster: boolean; username: string; exp: number } | null {
+function verifyAdminSessionToken(token: string): SignedAdminPayload | null {
   const parts = String(token || '').trim().split('.');
   if (parts.length !== 2) return null;
   const [encoded, providedSig] = parts;
@@ -11547,72 +11645,87 @@ function verifyAdminSessionToken(token: string): { sub: string; isMaster: boolea
     const a = Buffer.from(providedSig, 'utf8');
     const b = Buffer.from(expectedSig, 'utf8');
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed !== 'object' || Number(parsed.exp) < Date.now()) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedAdminPayload;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const now = Date.now();
+    if (Number(parsed.exp) < now) return null;
+    if (parsed.sid && revokedAdminSessions.has(parsed.sid)) return null;
+    if (parsed.sid && activeAdminSessions.has(parsed.sid)) {
+      const lastAct = activeAdminSessions.get(parsed.sid) || 0;
+      if (now - lastAct > ADMIN_IDLE_TIMEOUT_MS) {
+        activeAdminSessions.delete(parsed.sid);
+        return null;
+      }
+    }
     return parsed;
   } catch {
     return null;
   }
 }
 
-async function resolveAdminSession(req: express.Request): Promise<AdminSessionInfo | null> {
-  // 1. Check Bearer token first (Master Admin OR Sub-Admin)
-  const authHeader = String(req.headers.authorization || '').trim();
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const verified = verifyAdminSessionToken(token);
-    if (verified) {
-      if (verified.isMaster) {
-        return {
-          isMaster: true,
-          id: 'master_admin',
-          username: verified.username || 'admin',
-          displayName: 'Master Admin',
-          roleName: 'Super Admin',
-          permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
-        };
-      }
-      const row = getSubAdminRowById(verified.sub);
-      if (row && Number(row.is_active) === 1) {
-        let perms: AdminTabKey[] = [];
-        try {
-          const parsed = JSON.parse(String(row.permissions_json || '[]'));
-          if (Array.isArray(parsed)) perms = parsed;
-        } catch {}
-        return {
-          isMaster: false,
-          id: String(row.id),
-          username: String(row.username),
-          displayName: String(row.display_name || row.username),
-          roleName: String(row.role_name || 'Staff'),
-          permissions: perms,
-        };
-      }
-      return null;
-    }
+function buildAdminSessionInfoFromPayload(verified: SignedAdminPayload): AdminSessionInfo | null {
+  if (verified.isMaster) {
+    return {
+      isMaster: true,
+      id: 'master_admin',
+      username: verified.username || 'admin',
+      displayName: 'Master Admin',
+      roleName: 'Super Admin',
+      permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+    };
   }
 
-  // 2. Fallback: Master PIN header (x-admin-pin) for backward compatibility
-  const settings = await getEffectivePlatformSettingsServer();
-  const expectedPin = String(settings?.adminPin || '8888').trim();
-  const providedPin = String(req.headers['x-admin-pin'] || req.body?.adminPin || '').trim();
-  if (!expectedPin || !providedPin) return null;
-  const a = Buffer.from(providedPin, 'utf8');
-  const b = Buffer.from(expectedPin, 'utf8');
-  if (a.length !== b.length) return null;
-  try {
-    if (crypto.timingSafeEqual(a, b)) {
-      return {
-        isMaster: true,
-        id: 'master_admin',
-        username: 'admin',
-        displayName: 'Master Admin',
-        roleName: 'Super Admin',
-        permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
-      };
-    }
-  } catch {}
+  const row = getSubAdminRowById(verified.sub);
+  if (row && Number(row.is_active) === 1) {
+    let perms: AdminTabKey[] = [];
+    try {
+      const parsed = JSON.parse(String(row.permissions_json || '[]'));
+      if (Array.isArray(parsed)) perms = parsed;
+    } catch {}
+    return {
+      isMaster: false,
+      id: String(row.id),
+      username: String(row.username),
+      displayName: String(row.display_name || row.username),
+      roleName: String(row.role_name || 'Staff'),
+      permissions: perms,
+    };
+  }
+
   return null;
+}
+
+async function resolveAdminSession(req: express.Request): Promise<AdminSessionInfo | null> {
+  // 1. Prefer signed HMAC session token from Authorization: Bearer header (or x-admin-pin legacy transport header)
+  const authHeader = String(req.headers.authorization || '').trim();
+  const headerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : String(req.headers['x-admin-pin'] || '').trim();
+
+  let token = headerToken;
+  if (!token) {
+    // 2. Fall back to HttpOnly session cookie (with CSRF check on mutating methods)
+    const method = String(req.method || 'GET').toUpperCase();
+    const isMutating = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    if (isMutating && !verifyAdminCsrf(req)) {
+      return null;
+    }
+    const cookies = parseCookieHeader(req);
+    token = cookies[ADMIN_COOKIE_NAME] || cookies[AGENT_COOKIE_NAME] || '';
+  }
+
+  if (!token) return null;
+
+  const verified = verifyAdminSessionToken(token);
+  if (!verified) return null;
+
+  const info = buildAdminSessionInfoFromPayload(verified);
+  if (!info) return null;
+
+  if (verified.sid) {
+    activeAdminSessions.set(verified.sid, Date.now());
+  }
+  return info;
 }
 
 async function isValidAdminShopPin(req: express.Request, requiredPerm?: AdminTabKey): Promise<boolean> {
@@ -11623,72 +11736,289 @@ async function isValidAdminShopPin(req: express.Request, requiredPerm?: AdminTab
   return session.permissions.includes(requiredPerm);
 }
 
-// Admin Login (Supports BOTH Master Admin PIN AND Role-Based Sub-Admin Username + Password)
+// Master Admin Auth Setup Status (returns only boolean status flags; never exposes credentials)
+app.get('/api/admin/auth/status', async (_req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSubAdminAndNotificationTables();
+    const status = getMasterAdminAuthStatus();
+    return res.json({
+      success: true,
+      initialized: status.initialized,
+      envManaged: status.envManaged,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Status check failed.' });
+  }
+});
+
+// One-Time Master Admin First-Run Setup (atomically hashes username + password & locks itself)
+app.post('/api/admin/auth/setup', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSubAdminAndNotificationTables();
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '').trim();
+
+    const created = await setupMasterAdminCredentials({ username, password });
+
+    // Remove any legacy plaintext adminPin from platform settings
+    try {
+      const current = loadServerPlatformSettings();
+      if ('adminPin' in current) {
+        delete current.adminPin;
+        saveServerPlatformSettings(current);
+      }
+    } catch {}
+
+    const session: AdminSessionInfo = {
+      isMaster: true,
+      id: 'master_admin',
+      username: created.username,
+      displayName: 'Master Admin',
+      roleName: 'Super Admin',
+      permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+    };
+    const token = signAdminSessionToken({ sub: session.id, isMaster: true, username: session.username });
+    setAdminSessionCookie(res, true, token);
+    return res.json({ success: true, token, session, idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Master Admin setup failed.' });
+  }
+});
+
+// Portal-Isolated Login:
+// - portal === 'admin' (/admin): ONLY Master Admin username + password
+// - portal === 'agent' (/agent): ONLY Role-Based Sub-Admin username + password
 app.post('/api/admin/auth/login', async (req, res) => {
   try {
     await waitForBootCloudSync();
     initSubAdminAndNotificationTables();
+
+    const portal = req.body?.portal === 'agent' ? 'agent' : 'admin';
     const rawUsername = String(req.body?.username || '').trim();
-    const rawSecret = String(req.body?.password || req.body?.pin || '').trim();
-    if (!rawSecret) {
-      return res.status(400).json({ success: false, error: 'Security PIN or Password is required.' });
+    const rawSecret = String(req.body?.password || '').trim();
+
+    if (!rawUsername || !rawSecret) {
+      return res.status(400).json({
+        success: false,
+        error: portal === 'agent' ? 'Agent username and password are required.' : 'Admin username and password are required.',
+      });
     }
 
-    const cleanUserLower = rawUsername.toLowerCase();
-    const settings = await getEffectivePlatformSettingsServer();
-    const expectedMasterPin = String(settings?.adminPin || '8888').trim();
-
-    // Check Master Admin login if username is blank, 'admin', 'master', or 'superadmin'
-    const wantsMaster =
-      !cleanUserLower ||
-      cleanUserLower === 'admin' ||
-      cleanUserLower === 'master' ||
-      cleanUserLower === 'superadmin';
-
-    if (wantsMaster) {
-      const a = Buffer.from(rawSecret, 'utf8');
-      const b = Buffer.from(expectedMasterPin, 'utf8');
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        const session: AdminSessionInfo = {
-          isMaster: true,
-          id: 'master_admin',
-          username: rawUsername || 'admin',
-          displayName: 'Master Admin',
-          roleName: 'Super Admin',
-          permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
-        };
-        const token = signAdminSessionToken({ sub: session.id, isMaster: true, username: session.username });
-        return res.json({ success: true, token, session });
+    if (portal === 'agent') {
+      const subResult = await authenticateSubAdmin(rawUsername, rawSecret);
+      if (!subResult.ok) {
+        return res.status(401).json({ success: false, error: subResult.error });
       }
-      // If username was explicitly blank/admin and PIN didn't match, reject immediately
-      if (!cleanUserLower || cleanUserLower === 'admin' || cleanUserLower === 'master' || cleanUserLower === 'superadmin') {
-        return res.status(401).json({ success: false, error: 'Invalid Master Security PIN.' });
-      }
+
+      const sub = subResult.record;
+      const session: AdminSessionInfo = {
+        isMaster: false,
+        id: sub.id,
+        username: sub.username,
+        displayName: sub.displayName,
+        roleName: sub.roleName,
+        permissions: sub.permissions,
+      };
+      const token = signAdminSessionToken({ sub: sub.id, isMaster: false, username: sub.username });
+      setAdminSessionCookie(res, false, token);
+      return res.json({ success: true, token, session, idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS });
     }
 
-    // Check Role-Based Sub-Admin credentials (verified via scryptSync + timingSafeEqual)
-    const subResult = await authenticateSubAdmin(rawUsername, rawSecret);
-    if (!subResult.ok) {
-      return res.status(401).json({ success: false, error: subResult.error });
+    // Master Admin portal (/admin)
+    const masterResult = authenticateMasterAdmin(rawUsername, rawSecret);
+    if (!masterResult.ok) {
+      return res.status(401).json({
+        success: false,
+        needsSetup: Boolean(masterResult.needsSetup),
+        error: masterResult.error,
+      });
     }
 
-    const sub = subResult.record;
     const session: AdminSessionInfo = {
-      isMaster: false,
-      id: sub.id,
-      username: sub.username,
-      displayName: sub.displayName,
-      roleName: sub.roleName,
-      permissions: sub.permissions,
+      isMaster: true,
+      id: 'master_admin',
+      username: masterResult.username,
+      displayName: 'Master Admin',
+      roleName: 'Super Admin',
+      permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
     };
-    const token = signAdminSessionToken({ sub: sub.id, isMaster: false, username: sub.username });
-    return res.json({ success: true, token, session });
+    const token = signAdminSessionToken({ sub: session.id, isMaster: true, username: session.username });
+    setAdminSessionCookie(res, true, token);
+    return res.json({ success: true, token, session, idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || 'Admin login failed.' });
+    return res.status(500).json({ success: false, error: err?.message || 'Login failed.' });
   }
 });
 
-// Verify active Admin/Sub-Admin session
+// Restore Portal-Isolated Session on Page Refresh (uses HttpOnly cookie; enforces 5-minute idle expiration)
+app.get('/api/admin/auth/session', async (req, res) => {
+  try {
+    await waitForBootCloudSync();
+    initSubAdminAndNotificationTables();
+
+    const portal = String(req.query?.portal || '').toLowerCase() === 'agent' ? 'agent' : 'admin';
+    const wantMaster = portal === 'admin';
+    const cookies = parseCookieHeader(req);
+    const cookieToken = wantMaster ? cookies[ADMIN_COOKIE_NAME] : cookies[AGENT_COOKIE_NAME];
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const candidateToken = bearerToken || cookieToken || '';
+
+    if (!candidateToken) {
+      return res.status(401).json({ success: false, authenticated: false, idleExpired: false });
+    }
+
+    const verified = verifyAdminSessionToken(candidateToken);
+    if (!verified || verified.isMaster !== wantMaster) {
+      clearAdminSessionCookie(res, wantMaster);
+      return res.status(401).json({
+        success: false,
+        authenticated: false,
+        idleExpired: true,
+        error: 'Session expired due to 5 minutes of inactivity. Please sign in again.',
+      });
+    }
+
+    const session = buildAdminSessionInfoFromPayload(verified);
+    if (!session) {
+      clearAdminSessionCookie(res, wantMaster);
+      return res.status(401).json({ success: false, authenticated: false, idleExpired: false });
+    }
+
+    // Slide the 5-minute rolling session window on valid refresh
+    const freshToken = signAdminSessionToken({
+      sub: session.id,
+      isMaster: session.isMaster,
+      username: session.username,
+      sid: verified.sid,
+    });
+    setAdminSessionCookie(res, wantMaster, freshToken);
+
+    return res.json({
+      success: true,
+      authenticated: true,
+      token: freshToken,
+      session,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Session restore failed.' });
+  }
+});
+
+// Activity Heartbeat: Extends 5-minute sliding window ONLY when real user activity occurs
+app.post('/api/admin/auth/heartbeat', async (req, res) => {
+  try {
+    if (!verifyAdminCsrf(req)) {
+      return res.status(403).json({ success: false, error: 'Invalid request origin.' });
+    }
+    const portal = req.body?.portal === 'agent' ? 'agent' : 'admin';
+    const wantMaster = portal === 'admin';
+    const cookies = parseCookieHeader(req);
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const candidateToken = bearerToken || (wantMaster ? cookies[ADMIN_COOKIE_NAME] : cookies[AGENT_COOKIE_NAME]) || '';
+
+    const verified = verifyAdminSessionToken(candidateToken);
+    if (!verified || verified.isMaster !== wantMaster) {
+      clearAdminSessionCookie(res, wantMaster);
+      return res.status(401).json({
+        success: false,
+        idleExpired: true,
+        error: 'Session expired due to 5 minutes of inactivity.',
+      });
+    }
+
+    const session = buildAdminSessionInfoFromPayload(verified);
+    if (!session) {
+      clearAdminSessionCookie(res, wantMaster);
+      return res.status(401).json({ success: false, error: 'Account inactive or unauthorized.' });
+    }
+
+    const freshToken = signAdminSessionToken({
+      sub: session.id,
+      isMaster: session.isMaster,
+      username: session.username,
+      sid: verified.sid,
+    });
+    setAdminSessionCookie(res, wantMaster, freshToken);
+    return res.json({
+      success: true,
+      token: freshToken,
+      session,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Heartbeat failed.' });
+  }
+});
+
+// Portal-Isolated Logout: Revokes session server-side and clears HttpOnly cookie
+app.post('/api/admin/auth/logout', async (req, res) => {
+  try {
+    if (!verifyAdminCsrf(req)) {
+      return res.status(403).json({ success: false, error: 'Invalid request origin.' });
+    }
+    const portal = req.body?.portal === 'agent' ? 'agent' : 'admin';
+    const wantMaster = portal === 'admin';
+    const cookies = parseCookieHeader(req);
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const candidateToken = bearerToken || (wantMaster ? cookies[ADMIN_COOKIE_NAME] : cookies[AGENT_COOKIE_NAME]) || '';
+
+    const verified = verifyAdminSessionToken(candidateToken);
+    if (verified?.sid) {
+      activeAdminSessions.delete(verified.sid);
+      revokedAdminSessions.set(verified.sid, Date.now());
+    }
+    clearAdminSessionCookie(res, wantMaster);
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Logout failed.' });
+  }
+});
+
+// Master-Only: Permanently Change Master Admin Username & Password (Scrypt Hashed in SQLite + PostgreSQL)
+app.post('/api/admin/auth/credentials', async (req, res) => {
+  try {
+    const session = await resolveAdminSession(req);
+    if (!session || !session.isMaster) {
+      return res.status(403).json({ success: false, error: 'Master Admin authentication required.' });
+    }
+    await waitForBootCloudSync();
+
+    const updated = await updateMasterAdminCredentials({
+      currentPassword: String(req.body?.currentPassword || ''),
+      newUsername: req.body?.newUsername !== undefined ? String(req.body.newUsername) : undefined,
+      newPassword: req.body?.newPassword !== undefined ? String(req.body.newPassword) : undefined,
+    });
+
+    const nextSession: AdminSessionInfo = {
+      isMaster: true,
+      id: 'master_admin',
+      username: updated.username,
+      displayName: 'Master Admin',
+      roleName: 'Super Admin',
+      permissions: [...ALL_SUB_ADMIN_PERMISSIONS, 'subadmins'],
+    };
+    const token = signAdminSessionToken({ sub: nextSession.id, isMaster: true, username: nextSession.username });
+    setAdminSessionCookie(res, true, token);
+    return res.json({
+      success: true,
+      message: 'Master Admin username & password updated permanently!',
+      token,
+      session: nextSession,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Failed to update credentials.' });
+  }
+});
+
+// Verify active Admin/Agent session
 app.get('/api/admin/auth/me', async (req, res) => {
   try {
     const session = await resolveAdminSession(req);
@@ -15708,11 +16038,12 @@ async function startServer() {
             console.warn('[Cloud SQL Support] Boot sync warning:', supportErr?.message || supportErr);
           }
 
-          // 10. Role-Based Sub-Admins & Instant In-App Push Notifications: Bidirectional PostgreSQL sync
+          // 10. Master Admin Auth, Role-Based Sub-Admins & In-App Push Notifications: Bidirectional PostgreSQL sync
           try {
+            await syncMasterAdminAuthWithPostgres();
             await syncSubAdminsWithPostgres();
             await syncNotificationsWithPostgres();
-            console.log('[Cloud SQL] Synced Sub-Admins & In-App Push Notifications with PostgreSQL.');
+            console.log('[Cloud SQL] Synced Master Admin Auth, Sub-Admins & In-App Push Notifications with PostgreSQL.');
           } catch (saErr: any) {
             console.warn('[Cloud SQL Sub-Admins/Notifs] Boot sync warning:', saErr?.message || saErr);
           }

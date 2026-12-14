@@ -52,6 +52,7 @@ const MainContent: React.FC = () => {
     toast,
     showToast,
     isAdminView,
+    adminPortalMode,
     paymentFailedData,
     platformSettings,
   } = useApp();
@@ -185,7 +186,7 @@ const MainContent: React.FC = () => {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100">
         {gmpQuotaBanner}
-        <AdminPanel />
+        <AdminPanel portalMode={adminPortalMode === 'agent' ? 'agent' : 'admin'} />
         {toast && (
           <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-slate-900 text-white shadow-2xl border border-slate-700 text-xs font-semibold animate-in fade-in slide-in-from-top-2">
             {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}

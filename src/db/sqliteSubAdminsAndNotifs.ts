@@ -29,6 +29,13 @@ export function initSubAdminAndNotificationTables(): void {
   if (tablesInitialized) return;
   const db = getSqliteDb();
   db.exec(`
+    CREATE TABLE IF NOT EXISTS master_admin_auth (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS sub_admins (
       id TEXT PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
@@ -82,6 +89,270 @@ export function verifySubAdminPassword(plainPassword: string, storedHash: string
     return crypto.timingSafeEqual(derived, expected);
   } catch {
     return false;
+  }
+}
+
+function timingSafeStringEqual(aStr: string, bStr: string): boolean {
+  const a = Buffer.from(String(aStr), 'utf8');
+  const b = Buffer.from(String(bStr), 'utf8');
+  if (a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+// =========================================================
+// MASTER ADMIN CREDENTIALS (Username + Scrypt Hashed Password)
+// =========================================================
+export interface MasterAdminAuthRow {
+  id: string;
+  username: string;
+  passwordHash: string;
+  updatedAt: number;
+}
+
+export function getMasterAdminEnvCredentials(): {
+  configured: boolean;
+  username: string;
+  password: string;
+} {
+  const envPass = String(process.env.MASTER_ADMIN_PASSWORD || '').trim();
+  const envUser = String(process.env.MASTER_ADMIN_USERNAME || 'admin').trim().toLowerCase() || 'admin';
+  return {
+    configured: envPass.length > 0,
+    username: envUser,
+    password: envPass,
+  };
+}
+
+export function getMasterAdminAuthRow(): MasterAdminAuthRow | null {
+  initSubAdminAndNotificationTables();
+  const db = getSqliteDb();
+  const row = db
+    .prepare(`SELECT id, username, password_hash, updated_at FROM master_admin_auth WHERE id = ?`)
+    .get('master') as any;
+  if (!row || !row.username || !row.password_hash) return null;
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    passwordHash: String(row.password_hash),
+    updatedAt: Number(row.updated_at) || Date.now(),
+  };
+}
+
+export function getMasterAdminAuthStatus(): {
+  initialized: boolean;
+  envManaged: boolean;
+} {
+  const envCreds = getMasterAdminEnvCredentials();
+  if (envCreds.configured) {
+    return { initialized: true, envManaged: true };
+  }
+  const stored = getMasterAdminAuthRow();
+  return { initialized: Boolean(stored), envManaged: false };
+}
+
+function sanitizeMasterUsername(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '');
+}
+
+export async function setupMasterAdminCredentials(input: {
+  username: string;
+  password: string;
+}): Promise<{ username: string; updatedAt: number }> {
+  initSubAdminAndNotificationTables();
+  const envCreds = getMasterAdminEnvCredentials();
+  if (envCreds.configured) {
+    throw new Error('Master Admin credentials are already configured via environment secrets.');
+  }
+
+  const cleanUsername = sanitizeMasterUsername(input.username);
+  if (cleanUsername.length < 3 || cleanUsername.length > 40) {
+    throw new Error('Admin username must be 3 to 40 characters (letters, numbers, dot, underscore, hyphen).');
+  }
+  const cleanPassword = String(input.password || '').trim();
+  if (cleanPassword.length < 6) {
+    throw new Error('Admin password must be at least 6 characters long.');
+  }
+
+  const passwordHash = hashSubAdminPassword(cleanPassword);
+  const now = Date.now();
+  const db = getSqliteDb();
+
+  // Atomic one-time claim: INSERT OR IGNORE guarantees a second caller cannot overwrite it
+  const res = db
+    .prepare(
+      `INSERT OR IGNORE INTO master_admin_auth (id, username, password_hash, updated_at)
+       VALUES ('master', ?, ?, ?)`
+    )
+    .run(cleanUsername, passwordHash, now);
+
+  if (Number(res.changes || 0) === 0) {
+    throw new Error('Master Admin account has already been initialized. Please sign in.');
+  }
+
+  if (isSqlConfigured && pool) {
+    try {
+      await pool.query(
+        `INSERT INTO master_admin_auth (id, username, password_hash, updated_at)
+         VALUES ('master', $1, $2, $3)
+         ON CONFLICT (id) DO NOTHING`,
+        [cleanUsername, passwordHash, now]
+      );
+    } catch (err) {
+      console.warn('[MasterAdminAuth] PostgreSQL setup mirror failed:', err);
+    }
+  }
+
+  return { username: cleanUsername, updatedAt: now };
+}
+
+export function authenticateMasterAdmin(
+  username: string,
+  password: string
+): { ok: true; username: string } | { ok: false; error: string; needsSetup?: boolean } {
+  initSubAdminAndNotificationTables();
+  const cleanUsername = sanitizeMasterUsername(username);
+  const cleanPassword = String(password || '').trim();
+  if (!cleanUsername || !cleanPassword) {
+    return { ok: false, error: 'Admin username and password are required.' };
+  }
+
+  // Configured environment secrets always take precedence over DB fallback hash
+  const envCreds = getMasterAdminEnvCredentials();
+  if (envCreds.configured) {
+    const userOk = timingSafeStringEqual(cleanUsername, envCreds.username);
+    const passOk = timingSafeStringEqual(cleanPassword, envCreds.password);
+    if (userOk && passOk) {
+      return { ok: true, username: envCreds.username };
+    }
+    return { ok: false, error: 'Invalid Master Admin username or password.' };
+  }
+
+  const stored = getMasterAdminAuthRow();
+  if (!stored) {
+    return {
+      ok: false,
+      needsSetup: true,
+      error: 'Master Admin account is not set up yet. Complete the one-time setup form first.',
+    };
+  }
+
+  const userOk = timingSafeStringEqual(cleanUsername, stored.username.toLowerCase());
+  const passOk = verifySubAdminPassword(cleanPassword, stored.passwordHash);
+  if (userOk && passOk) {
+    return { ok: true, username: stored.username };
+  }
+  return { ok: false, error: 'Invalid Master Admin username or password.' };
+}
+
+export async function updateMasterAdminCredentials(input: {
+  currentPassword: string;
+  newUsername?: string;
+  newPassword?: string;
+}): Promise<{ username: string; updatedAt: number }> {
+  initSubAdminAndNotificationTables();
+  const envCreds = getMasterAdminEnvCredentials();
+  if (envCreds.configured) {
+    throw new Error(
+      'Master Admin credentials are managed via server environment variables (MASTER_ADMIN_USERNAME / MASTER_ADMIN_PASSWORD). Update them in Settings -> Secrets.'
+    );
+  }
+
+  const stored = getMasterAdminAuthRow();
+  if (!stored) {
+    throw new Error('Master Admin credentials are not initialized yet.');
+  }
+
+  const currentPass = String(input.currentPassword || '').trim();
+  if (!currentPass || !verifySubAdminPassword(currentPass, stored.passwordHash)) {
+    throw new Error('Current password is incorrect.');
+  }
+
+  const nextUsername = input.newUsername !== undefined && String(input.newUsername).trim()
+    ? sanitizeMasterUsername(input.newUsername)
+    : stored.username;
+  if (nextUsername.length < 3 || nextUsername.length > 40) {
+    throw new Error('Username must be 3 to 40 characters (letters, numbers, dot, underscore, hyphen).');
+  }
+
+  let nextPasswordHash = stored.passwordHash;
+  const rawNewPass = String(input.newPassword || '').trim();
+  if (rawNewPass.length > 0) {
+    if (rawNewPass.length < 6) {
+      throw new Error('New password must be at least 6 characters long.');
+    }
+    nextPasswordHash = hashSubAdminPassword(rawNewPass);
+  }
+
+  const now = Date.now();
+  const db = getSqliteDb();
+  db.prepare(
+    `UPDATE master_admin_auth SET username = ?, password_hash = ?, updated_at = ? WHERE id = 'master'`
+  ).run(nextUsername, nextPasswordHash, now);
+
+  if (isSqlConfigured && pool) {
+    try {
+      await pool.query(
+        `INSERT INTO master_admin_auth (id, username, password_hash, updated_at)
+         VALUES ('master', $1, $2, $3)
+         ON CONFLICT (id) DO UPDATE SET
+           username = EXCLUDED.username,
+           password_hash = EXCLUDED.password_hash,
+           updated_at = EXCLUDED.updated_at`,
+        [nextUsername, nextPasswordHash, now]
+      );
+    } catch (err) {
+      console.warn('[MasterAdminAuth] PostgreSQL update mirror failed:', err);
+    }
+  }
+
+  return { username: nextUsername, updatedAt: now };
+}
+
+export async function syncMasterAdminAuthWithPostgres(): Promise<void> {
+  initSubAdminAndNotificationTables();
+  if (!isSqlConfigured || !pool) return;
+  try {
+    const db = getSqliteDb();
+    const pgRes = await pool.query(
+      `SELECT id, username, password_hash, updated_at FROM master_admin_auth WHERE id = 'master' LIMIT 1`
+    );
+    const pgRow = pgRes.rows?.[0];
+    const localRow = getMasterAdminAuthRow();
+
+    if (pgRow && pgRow.username && pgRow.password_hash) {
+      const pgUpdated = Number(pgRow.updated_at) || 0;
+      if (!localRow || pgUpdated >= localRow.updatedAt) {
+        db.prepare(
+          `INSERT INTO master_admin_auth (id, username, password_hash, updated_at)
+           VALUES ('master', ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             username = excluded.username,
+             password_hash = excluded.password_hash,
+             updated_at = excluded.updated_at`
+        ).run(String(pgRow.username), String(pgRow.password_hash), pgUpdated || Date.now());
+      } else {
+        await pool.query(
+          `UPDATE master_admin_auth SET username = $1, password_hash = $2, updated_at = $3 WHERE id = 'master'`,
+          [localRow.username, localRow.passwordHash, localRow.updatedAt]
+        );
+      }
+    } else if (localRow) {
+      await pool.query(
+        `INSERT INTO master_admin_auth (id, username, password_hash, updated_at)
+         VALUES ('master', $1, $2, $3)
+         ON CONFLICT (id) DO NOTHING`,
+        [localRow.username, localRow.passwordHash, localRow.updatedAt]
+      );
+    }
+  } catch (err) {
+    console.warn('[MasterAdminAuth] Postgres sync warning:', err);
   }
 }
 

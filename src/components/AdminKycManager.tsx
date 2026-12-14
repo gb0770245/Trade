@@ -78,7 +78,7 @@ export const AdminKycManager: React.FC<AdminKycManagerProps> = ({ adminPin, show
   const [zoomedImage, setZoomedImage] = useState<{ src: string; title: string; fileBase: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<KycRecord | null>(null);
 
-  const pinHeader = adminPin || '8888';
+  const pinHeader = adminPin || '';
 
   const loadKycRecords = useCallback(async () => {
     setIsLoading(true);

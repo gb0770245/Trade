@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Edit3,
   KeyRound,
   Lock,
@@ -291,6 +292,37 @@ export const AdminSubAdminsManager: React.FC<AdminSubAdminsManagerProps> = ({
             <span>Add Sub-Admin</span>
           </button>
         </div>
+      </div>
+
+      {/* Dedicated Agent Login URL Banner */}
+      <div className="p-4 rounded-2xl bg-violet-500/10 border border-violet-500/30 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-xs font-extrabold text-violet-200 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+            <span>Separate Sub-Admin / Agent Portal Route (/agent)</span>
+          </div>
+          <p className="text-[11px] text-slate-300 mt-0.5">
+            Sub-Admins sign in ONLY at{' '}
+            <span className="font-mono font-bold text-violet-300">
+              {typeof window !== 'undefined' ? `${window.location.origin}/agent` : '/agent'}
+            </span>{' '}
+            (completely separated from Master Admin <span className="font-mono text-slate-400">/admin</span>).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            if (typeof window !== 'undefined') {
+              const agentUrl = `${window.location.origin}/agent`;
+              navigator.clipboard?.writeText(agentUrl);
+              showToast(`Copied Agent Portal link: ${agentUrl}`, 'success');
+            }
+          }}
+          className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <Copy className="w-3.5 h-3.5" />
+          <span>Copy /agent Link</span>
+        </button>
       </div>
 
       {/* Create / Edit Form */}

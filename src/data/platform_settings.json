@@ -29,7 +29,6 @@
   ],
   "checkInDay7ExtraSpin": true,
   "dailyBonusBase": 50,
-  "adminPin": "8888",
   "isP2PEnabled": true,
   "minP2PAmount": 1,
   "maxP2PAmount": 50000,

@@ -105,7 +105,7 @@ export const AdminShopManager: React.FC<AdminShopManagerProps> = ({ adminPin, sh
   const [form, setForm] = useState(EMPTY_FORM);
   const [updatingOrderId, setUpdatingOrderId] = useState<string>('');
 
-  const pinHeader = adminPin || '8888';
+  const pinHeader = adminPin || '';
 
   const loadShopData = useCallback(async () => {
     setIsLoading(true);

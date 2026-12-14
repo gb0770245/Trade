@@ -311,6 +311,12 @@ export async function initPostgresSchema() {
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_user ON user_security_events(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_ip ON user_security_events(ip_address)`,
     `CREATE INDEX IF NOT EXISTS idx_pg_sec_events_created ON user_security_events(created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS master_admin_auth (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      updated_at BIGINT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS sub_admins (
       id TEXT PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
