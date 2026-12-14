@@ -22,6 +22,7 @@ import { AdMobBanner } from './AdMobBanner';
 export const InvestView: React.FC = () => {
   const {
     user,
+    orders,
     investInProduct,
     goBack,
     openModal,
@@ -197,6 +198,11 @@ export const InvestView: React.FC = () => {
           const mrp = product.mrp || Math.round(product.price * 1.25);
           const discountPct = Math.round(((mrp - product.price) / mrp) * 100);
           const soldPercent = Math.min(100, Math.round((product.soldCount / product.totalUnits) * 100));
+          const maxPerUser = Math.max(0, Math.floor(Number(product.maxPurchasePerUser) || 0));
+          const userBoughtCount = (orders || []).filter(
+            (o) => String(o.productId).trim() === String(product.id).trim() && o.status !== 'cancelled'
+          ).length;
+          const isLimitReached = maxPerUser > 0 && userBoughtCount >= maxPerUser;
 
           return (
             <div
@@ -278,14 +284,44 @@ export const InvestView: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Per-user purchase limit indicator if set by Admin */}
+                {maxPerUser > 0 && (
+                  <div
+                    className={`mt-2.5 px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-between border ${
+                      isLimitReached
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400'
+                        : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    <span>Buy Limit per User:</span>
+                    <span className="num-tabular">
+                      {user ? `${userBoughtCount} / ${maxPerUser} Bought` : `Max ${maxPerUser}x / User`}
+                    </span>
+                  </div>
+                )}
+
                 {/* Invest Now CTA Button */}
                 <button
                   type="button"
                   onClick={() => handleInvestClick(product)}
-                  className="w-full mt-3.5 py-3 rounded-xl font-bold text-white text-xs uppercase tracking-wide bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-800 hover:to-emerald-700 transition-all shadow-md shadow-teal-700/20 active:scale-[0.99] flex items-center justify-center gap-1.5"
+                  disabled={isLimitReached}
+                  className={`w-full mt-3.5 py-3 rounded-xl font-bold text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1.5 ${
+                    isLimitReached
+                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-800 hover:to-emerald-700 shadow-md shadow-teal-700/20 active:scale-[0.99] cursor-pointer'
+                  }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  <span>Invest Now (${product.price.toFixed(2)})</span>
+                  {isLimitReached ? (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-500" />
+                      <span>Purchase Limit Reached ({userBoughtCount}/{maxPerUser})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      <span>Invest Now (${product.price.toFixed(2)})</span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>

@@ -250,7 +250,14 @@ export const EcommerceShopView: React.FC<EcommerceShopViewProps> = ({
   const loadProducts = useCallback(async () => {
     setIsLoadingProducts(true);
     try {
-      const res = await fetch('/api/shop/products', { headers: { Accept: 'application/json' } });
+      const res = await fetch(`/api/shop/products?_ts=${Date.now()}`, {
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          Pragma: 'no-cache',
+        },
+      });
       const data = await safeJson(res);
       if (data?.success && Array.isArray(data.products)) {
         setProducts(data.products);
@@ -283,6 +290,17 @@ export const EcommerceShopView: React.FC<EcommerceShopViewProps> = ({
   useEffect(() => {
     loadProducts();
     loadUserOrders();
+    const refreshOnFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        loadProducts();
+      }
+    };
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnFocus);
+    };
   }, [loadProducts, loadUserOrders]);
 
   const productById = useMemo(() => {

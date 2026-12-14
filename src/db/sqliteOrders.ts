@@ -464,7 +464,7 @@ export function upsertProductInSql(prod: any): any {
 
 export function getAllProductsFromSql(): any[] {
   const db = getSqliteDb();
-  const rows = db.prepare(`SELECT * FROM platform_products ORDER BY rowid ASC`).all() as any[];
+  const rows = db.prepare(`SELECT * FROM platform_products ORDER BY price ASC, rowid ASC`).all() as any[];
   return rows.map((r) => {
     let rawObj: any = {};
     if (r.raw_json) {
@@ -492,6 +492,7 @@ export function getAllProductsFromSql(): any[] {
       mrp: r.mrp ? Number(r.mrp) : undefined,
       warranty: r.warranty,
       inStock: r.in_stock === 1,
+      maxPurchasePerUser: Math.max(0, Math.floor(Number(rawObj.maxPurchasePerUser ?? 0) || 0)),
       updatedAt: Number(r.updated_at) || undefined,
     };
   });
@@ -504,10 +505,41 @@ export function deleteProductFromSql(productId: string): boolean {
   return res.changes > 0;
 }
 
+/**
+ * Authoritatively replaces all rows in SQLite platform_products with the exact
+ * list from PostgreSQL (or authoritative catalog) so deleted products NEVER linger.
+ */
+export function replaceAllProductsInSql(authoritativeProducts: any[]): void {
+  const db = getSqliteDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`DELETE FROM platform_products`).run();
+    if (Array.isArray(authoritativeProducts)) {
+      for (const p of authoritativeProducts) {
+        if (p && p.id) {
+          upsertProductInSql(p);
+        }
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
 export function initAndSyncSqlProducts(initialProducts: any[]): void {
   const db = getSqliteDb();
 
-  // 1. Read deleted products blacklist so admin-deleted products NEVER restore
+  // Only seed SQLite if the table is completely empty AND no deletions have ever occurred.
+  // Never overwrite or resurrect admin-edited or admin-deleted products!
+  try {
+    const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM platform_products`).get() as any;
+    if (Number(countRow?.cnt || 0) > 0) {
+      return;
+    }
+  } catch {}
+
   let deletedProductIds = new Set<string>();
   try {
     const deletedFile = path.resolve(process.cwd(), 'src/data/deleted_products.json');
@@ -521,31 +553,13 @@ export function initAndSyncSqlProducts(initialProducts: any[]): void {
     console.warn('Error reading deleted_products.json:', e);
   }
 
-  // 2. Remove obsolete old products (like old $5000, $2500, $1000, $500, $280 products) or blacklisted products
-  try {
-    db.prepare(`
-      DELETE FROM platform_products 
-      WHERE id IN ('prod-1793251583445', 'prod-1793251570879', 'prod-1793251545940', 'prod-1793251470609', 'prod-1793251426305', 'prod-1793251372972')
-         OR name LIKE '%Royal%'
-         OR name LIKE '%Elite%'
-         OR price > 250
-    `).run();
-
-    for (const delId of deletedProductIds) {
-      db.prepare(`DELETE FROM platform_products WHERE id = ?`).run(delId);
-    }
-  } catch (err) {
-    console.warn('Cleanup old platform products notice:', err);
-  }
-
-  // 3. Upsert canonical 6 products ($25, $50, $75, $100, $150, $250)
   if (Array.isArray(initialProducts) && initialProducts.length > 0) {
     for (const p of initialProducts) {
       if (p && p.id && !deletedProductIds.has(String(p.id).trim())) {
         try {
           upsertProductInSql(p);
         } catch (err) {
-          console.warn('Error upserting product in SQLite:', p.id, err);
+          console.warn('Error upserting initial product in SQLite:', p.id, err);
         }
       }
     }

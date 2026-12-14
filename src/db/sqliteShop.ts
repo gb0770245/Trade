@@ -418,6 +418,49 @@ export function deleteShopProductFromSql(id: string): boolean {
   return Number(res?.changes || 0) > 0;
 }
 
+export function replaceAllShopProductsInSql(products: ShopProductRecord[]): void {
+  initSqliteShopTables();
+  const db = getSqliteDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM shop_products').run();
+    const insertStmt = db.prepare(`
+      INSERT INTO shop_products (
+        id, name, description, category, price_inr, price_usd, mrp_inr,
+        image_url, images_json, stock, is_active, cod_enabled, badge, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const p of products || []) {
+      if (!p || !p.id) continue;
+      const imgs = Array.isArray(p.images) ? p.images.filter(Boolean) : p.imageUrl ? [p.imageUrl] : [];
+      const primaryImg = imgs[0] || p.imageUrl || '';
+      const priceInr = Math.max(1, Number(Number(p.priceInr || 0).toFixed(2)));
+      const priceUsd = Number((priceInr / 100).toFixed(2));
+      insertStmt.run(
+        String(p.id).trim(),
+        String(p.name || '').trim().slice(0, 140),
+        String(p.description || '').trim().slice(0, 1200),
+        String(p.category || 'General').trim().slice(0, 60),
+        priceInr,
+        priceUsd,
+        Math.max(0, Number(Number(p.mrpInr || 0).toFixed(2))),
+        primaryImg,
+        JSON.stringify(imgs),
+        Math.max(0, Math.floor(Number(p.stock ?? 0))),
+        p.isActive === false ? 0 : 1,
+        p.codEnabled === false ? 0 : 1,
+        String(p.badge || '').trim().slice(0, 40),
+        Number(p.createdAt) || Date.now(),
+        String(p.updatedAt || new Date().toISOString())
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
 export function getShopOrderByIdFromSql(id: string): ShopOrderRecord | null {
   initSqliteShopTables();
   const db = getSqliteDb();

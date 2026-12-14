@@ -22,6 +22,7 @@ import {
   FileText,
   Users,
   ShoppingBag,
+  AlertCircle,
 } from 'lucide-react';
 import { useApp, normalizeRedirectUrl } from '../context/AppContext';
 import { HomeBannerSlider } from './HomeBannerSlider';
@@ -545,6 +546,11 @@ export const HomeView: React.FC = () => {
             const sku = product.sku || `NEXA-${product.id.toUpperCase().slice(0, 10)}`;
             const mrp = product.mrp || Math.round(product.price * 1.25);
             const discountPct = Math.round(((mrp - product.price) / mrp) * 100);
+            const maxPerUser = Math.max(0, Math.floor(Number(product.maxPurchasePerUser) || 0));
+            const userBoughtCount = (orders || []).filter(
+              (o) => String(o.productId).trim() === String(product.id).trim() && o.status !== 'cancelled'
+            ).length;
+            const isLimitReached = maxPerUser > 0 && userBoughtCount >= maxPerUser;
 
             return (
               <div
@@ -646,15 +652,45 @@ export const HomeView: React.FC = () => {
                     );
                   })()}
 
+                  {/* Per-user purchase limit indicator if configured by Admin */}
+                  {maxPerUser > 0 && (
+                    <div
+                      className={`mt-2.5 px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-between border ${
+                        isLimitReached
+                          ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400'
+                          : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <span>Buy Limit per User:</span>
+                      <span className="num-tabular">
+                        {user ? `${userBoughtCount} / ${maxPerUser} Bought` : `Max ${maxPerUser}x / User`}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Direct Buy & Invest CTA Button */}
                   <button
                     type="button"
                     onClick={() => handleDirectBuy(product)}
-                    className="w-full mt-3 py-3 rounded-xl font-bold text-white text-xs uppercase tracking-wider bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-800 hover:to-emerald-700 transition-all shadow-md shadow-teal-700/25 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer"
+                    disabled={isLimitReached}
+                    className={`w-full mt-3 py-3 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
+                      isLimitReached
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-800 hover:to-emerald-700 shadow-md shadow-teal-700/25 active:scale-[0.99] cursor-pointer'
+                    }`}
                   >
-                    <Sparkles className="w-4 h-4 text-amber-300" />
-                    <span>Direct Buy • ${product.price.toFixed(2)}</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
+                    {isLimitReached ? (
+                      <>
+                        <AlertCircle className="w-4 h-4 text-rose-500" />
+                        <span>Purchase Limit Reached ({userBoughtCount}/{maxPerUser})</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-4 h-4 text-amber-300" />
+                        <span>Direct Buy • ${product.price.toFixed(2)}</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </>
+                    )}
                   </button>
                 </div>
               </div>

@@ -2658,318 +2658,187 @@ export const dbService = {
     } catch {}
   },
 
-  // Products CRUD
+  // Products CRUD — Single Authoritative Database Source of Truth (100% identical across App & Chrome)
   subscribeToProducts(onUpdate: (products: InvestmentProduct[]) => void): () => void {
-    if (isProductionHost()) {
-      let active = true;
-      const poll = async () => {
-        if (!active) return;
-        try {
-          const prods = await this.getAllProducts();
-          if (prods && prods.length > 0 && active) {
-            onUpdate(prods);
-          }
-        } catch {}
-      };
-      poll();
-      const interval = setInterval(poll, 15000);
-      return () => {
-        active = false;
-        clearInterval(interval);
-      };
-    }
+    let active = true;
+    let inFlight = false;
 
-    const path = 'products';
-    const deletedBlacklist = this.getDeletedProductBlacklist();
-    const obsoleteIds = new Set([
-      'prod-1793251583445', 'prod-1793251570879', 'prod-1793251545940',
-      'prod-1793251470609', 'prod-1793251426305', 'prod-1793251372972'
-    ]);
-
-    try {
-      const q = collection(db, 'products');
-      const unsubscribe = onSnapshot(
-        q,
-        async (snapshot) => {
-          const fsList: InvestmentProduct[] = [];
-          snapshot.forEach((d) => {
-            const data = d.data() as InvestmentProduct;
-            const pId = String(data.id || d.id || '').trim();
-            // Purge blacklisted or obsolete docs from Firestore
-            if (deletedBlacklist.has(pId) || obsoleteIds.has(pId) || data.price > 250) {
-              deleteDoc(d.ref).catch(() => {});
-              return;
-            }
-            fsList.push(data);
-          });
-
-          // Fetch SQL products (Primary canonical authority)
-          let sqlList: InvestmentProduct[] = [];
-          try {
-            if (typeof window !== 'undefined') {
-              const res = await fetch('/api/products');
-              if (res.ok) {
-                const j = await res.json();
-                if (j?.products && Array.isArray(j.products)) {
-                  sqlList = j.products.filter(
-                    (p: InvestmentProduct) => !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id) && p.price <= 250
-                  );
-                }
-              }
-            }
-          } catch {}
-
-          const map = new Map<string, InvestmentProduct>();
-          // 1. Cached products
-          try {
-            if (typeof window !== 'undefined') {
-              const cached = localStorage.getItem('nexa_platform_products');
-              if (cached) {
-                const parsed = JSON.parse(cached);
-                if (Array.isArray(parsed)) {
-                  parsed.forEach((p) => {
-                    if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id) && p.price <= 250) {
-                      map.set(p.id, p);
-                    }
-                  });
-                }
-              }
-            }
-          } catch {}
-
-          // 2. Merge SQL products (Primary canonical authority)
-          sqlList.forEach((p) => {
-            if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)) {
-              const existing = map.get(p.id);
-              const existingTime = Number(existing?.updatedAt || 0);
-              const sqlTime = Number(p.updatedAt || 0);
-              if (!existing || sqlTime >= existingTime || !existing.price) {
-                map.set(p.id, { ...existing, ...p });
-              } else {
-                map.set(p.id, { ...p, ...existing });
-              }
-            }
-          });
-
-          // 3. Merge Firestore products
-          fsList.forEach((p) => {
-            if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)) {
-              const existing = map.get(p.id);
-              const existingTime = Number(existing?.updatedAt || 0);
-              const fsTime = Number(p.updatedAt || 0);
-              if (!existing || fsTime >= existingTime) {
-                map.set(p.id, { ...existing, ...p });
-              }
-            }
-          });
-
-          const merged = Array.from(map.values()).filter(
-            (p) => !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)
-          );
-          if (merged.length > 0) {
-            try {
-              if (typeof window !== 'undefined') {
-                localStorage.setItem('nexa_platform_products', JSON.stringify(merged));
-              }
-            } catch {}
-            onUpdate(merged);
-          }
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, path);
-        }
-      );
-      return unsubscribe;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
-      return () => {};
-    }
-  },
-
-  async getAllProducts(): Promise<InvestmentProduct[]> {
-    const deletedBlacklist = this.getDeletedProductBlacklist();
-    const obsoleteIds = new Set([
-      'prod-1793251583445', 'prod-1793251570879', 'prod-1793251545940',
-      'prod-1793251470609', 'prod-1793251426305', 'prod-1793251372972'
-    ]);
-
-    let sqlList: InvestmentProduct[] = [];
-    try {
-      if (typeof window !== 'undefined') {
-        const res = await fetch('/api/products');
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && Array.isArray(json.products)) {
-            sqlList = json.products.filter(
-              (p: InvestmentProduct) => !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id) && p.price <= 250
-            );
-          }
-        }
-      }
-    } catch {}
-
-    if (isProductionHost() && sqlList.length > 0) {
-      return sqlList.sort((a, b) => a.price - b.price);
-    }
-
-    const path = 'products';
-    try {
-      const querySnapshot = await getDocs(collection(db, 'products'));
-      const fsList: InvestmentProduct[] = [];
-      querySnapshot.forEach((d) => {
-        const data = d.data() as InvestmentProduct;
-        const pId = String(data.id || d.id || '').trim();
-        if (deletedBlacklist.has(pId) || obsoleteIds.has(pId) || data.price > 250) {
-          deleteDoc(d.ref).catch(() => {});
-          return;
-        }
-        fsList.push(data);
-      });
-
-      const map = new Map<string, InvestmentProduct>();
-      // 1. Cached products
+    const poll = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
       try {
-        if (typeof window !== 'undefined') {
-          const localStr = localStorage.getItem('nexa_platform_products');
-          if (localStr) {
-            const parsed = JSON.parse(localStr);
-            if (Array.isArray(parsed)) {
-              parsed.forEach((p) => {
-                if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id) && p.price <= 250) {
-                  map.set(p.id, p);
-                }
-              });
-            }
-          }
+        const prods = await this.getAllProducts();
+        if (Array.isArray(prods) && active) {
+          onUpdate(prods);
         }
-      } catch {}
-
-      // 2. SQL products
-      sqlList.forEach((p) => {
-        if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)) {
-          const existing = map.get(p.id);
-          const existingTime = Number(existing?.updatedAt || 0);
-          const sqlTime = Number(p.updatedAt || 0);
-          if (!existing || sqlTime >= existingTime || !existing.price) {
-            map.set(p.id, { ...existing, ...p });
-          } else {
-            map.set(p.id, { ...p, ...existing });
-          }
-        }
-      });
-
-      // 3. Firestore products
-      fsList.forEach((p) => {
-        if (p && p.id && !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)) {
-          const existing = map.get(p.id);
-          const existingTime = Number(existing?.updatedAt || 0);
-          const fsTime = Number(p.updatedAt || 0);
-          if (!existing || fsTime >= existingTime) {
-            map.set(p.id, { ...existing, ...p });
-          }
-        }
-      });
-
-      const finalProducts = Array.from(map.values()).filter(
-        (p) => !deletedBlacklist.has(p.id) && !obsoleteIds.has(p.id)
-      );
-      if (typeof window !== 'undefined' && finalProducts.length > 0) {
-        try {
-          localStorage.setItem('nexa_platform_products', JSON.stringify(finalProducts));
-        } catch {}
+      } catch {
+        // Ignore transient network errors; keep current list
+      } finally {
+        inFlight = false;
       }
-      return finalProducts;
-    } catch (error) {
-      if (sqlList.length > 0) return sqlList;
-      handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+    };
+
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        poll();
+      }
+    };
+    const handleFocus = () => {
+      poll();
+    };
+    const handleLocalSyncEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (Array.isArray(detail) && active) {
+        onUpdate(detail as InvestmentProduct[]);
+      } else {
+        poll();
+      }
+    };
+
+    poll();
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        poll();
+      }
+    }, 12000);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleFocus);
+      window.addEventListener('online', handleFocus);
+      window.addEventListener('nexa:products-updated', handleLocalSyncEvent);
     }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleFocus);
+        window.removeEventListener('online', handleFocus);
+        window.removeEventListener('nexa:products-updated', handleLocalSyncEvent);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
   },
 
-  async saveProduct(product: InvestmentProduct): Promise<void> {
-    const cleanId = String(product.id || '').trim();
-
-    // Remove from blacklist if recreating
-    const blacklist = this.getDeletedProductBlacklist();
-    if (blacklist.has(cleanId)) {
-      blacklist.delete(cleanId);
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('nexa_deleted_products', JSON.stringify(Array.from(blacklist)));
+  async getAllProducts(): Promise<InvestmentProduct[] | null> {
+    if (typeof window === 'undefined') return null;
+    try {
+      const res = await fetch(`/api/products?_ts=${Date.now()}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          Pragma: 'no-cache',
+        },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.success && Array.isArray(json.products)) {
+          const authoritative = [...(json.products as InvestmentProduct[])].sort(
+            (a, b) => (Number(a.price) || 0) - (Number(b.price) || 0) || String(a.id).localeCompare(String(b.id))
+          );
+          // Overwrite local offline display cache with exact DB truth (never merge stale items back!)
+          try {
+            localStorage.setItem('nexa_platform_products', JSON.stringify(authoritative));
+            localStorage.removeItem('nexa_deleted_products');
+          } catch {}
+          return authoritative;
+        }
       }
+    } catch (e) {
+      console.warn('Products database fetch warning:', e);
     }
+    return null;
+  },
+
+  async saveProduct(product: InvestmentProduct): Promise<InvestmentProduct[]> {
+    const cleanId = String(product.id || '').trim();
+    const priceNum = Number(product.price) || 0;
+    const dailyNum = Number(product.dailyEarnings) || 0;
+    const cycleNum = Number(product.cycleDays || 45);
 
     const enrichedProduct: InvestmentProduct = {
       ...product,
-      price: Number(product.price) || 0,
-      dailyEarnings: Number(product.dailyEarnings) || 0,
-      dailyPercent: product.dailyPercent !== undefined ? Number(product.dailyPercent) : (product.price > 0 ? Number(((Number(product.dailyEarnings) / Number(product.price)) * 100).toFixed(1)) : 50),
-      cycleDays: Number(product.cycleDays || 45),
-      totalRevenue: Number(product.totalRevenue || (Number(product.dailyEarnings || 0) * Number(product.cycleDays || 45)).toFixed(2)),
+      id: cleanId,
+      price: priceNum,
+      dailyEarnings: dailyNum,
+      dailyPercent:
+        product.dailyPercent !== undefined && product.dailyPercent !== null
+          ? Number(product.dailyPercent)
+          : priceNum > 0
+          ? Number(((dailyNum / priceNum) * 100).toFixed(1))
+          : 50,
+      cycleDays: cycleNum,
+      totalRevenue: Number(product.totalRevenue || (dailyNum * cycleNum).toFixed(2)),
       updatedAt: Date.now(),
     };
 
-    // 1. Sync to SQLite SQL backend
-    try {
-      if (typeof window !== 'undefined') {
-        await fetch('/api/products', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(enrichedProduct),
-        });
-      }
-    } catch (e) {
-      console.warn('SQL save product warning:', e);
+    const res = await fetch(`/api/products?_ts=${Date.now()}`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache',
+      },
+      body: JSON.stringify(enrichedProduct),
+    });
+
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Failed to save product to database.');
     }
 
-    // 2. Sync to Firestore (Dev sandbox only)
-    if (!isProductionHost()) {
-      const path = `products/${enrichedProduct.id}`;
-      try {
-        await setDoc(doc(db, 'products', enrichedProduct.id), enrichedProduct, { merge: true });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, path);
-      }
-    }
-  },
+    const authoritativeList: InvestmentProduct[] = Array.isArray(json.products)
+      ? json.products
+      : (await this.getAllProducts()) || [enrichedProduct];
 
-  async deleteProduct(productId: string): Promise<void> {
-    const cleanId = String(productId).trim();
-
-    // 1. Blacklist locally so it can NEVER restore in browser
-    this.addDeletedProductToBlacklist(cleanId);
-
-    // 2. Remove immediately from localStorage
     if (typeof window !== 'undefined') {
       try {
-        const cached = localStorage.getItem('nexa_platform_products');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed)) {
-            const filtered = parsed.filter((p) => String(p.id).trim() !== cleanId);
-            localStorage.setItem('nexa_platform_products', JSON.stringify(filtered));
-          }
-        }
+        localStorage.setItem('nexa_platform_products', JSON.stringify(authoritativeList));
+        localStorage.removeItem('nexa_deleted_products');
       } catch {}
+      window.dispatchEvent(new CustomEvent('nexa:products-updated', { detail: authoritativeList }));
     }
 
-    // 3. Delete from SQLite SQL and server disk blacklist via API
-    try {
-      if (typeof window !== 'undefined') {
-        await fetch(`/api/products/${encodeURIComponent(cleanId)}`, { method: 'DELETE' });
-      }
-    } catch (e) {
-      console.warn('Server delete product warning:', e);
+    return authoritativeList;
+  },
+
+  async deleteProduct(productId: string): Promise<InvestmentProduct[]> {
+    const cleanId = String(productId || '').trim();
+    const res = await fetch(`/api/products/${encodeURIComponent(cleanId)}?_ts=${Date.now()}`, {
+      method: 'DELETE',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache',
+      },
+    });
+
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Failed to delete product from database.');
     }
 
-    // 4. Delete from Firestore (Dev sandbox only)
-    if (!isProductionHost()) {
-      const path = `products/${cleanId}`;
+    const authoritativeList: InvestmentProduct[] = Array.isArray(json.products)
+      ? json.products
+      : (await this.getAllProducts()) || [];
+
+    if (typeof window !== 'undefined') {
       try {
-        await deleteDoc(doc(db, 'products', cleanId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, path);
-      }
+        localStorage.setItem('nexa_platform_products', JSON.stringify(authoritativeList));
+        localStorage.removeItem('nexa_deleted_products');
+      } catch {}
+      window.dispatchEvent(new CustomEvent('nexa:products-updated', { detail: authoritativeList }));
     }
+
+    return authoritativeList;
   },
 
   // Notices CRUD

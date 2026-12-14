@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { User, InvestmentProduct, InvestmentOrder, Transaction, TeamMember, ThemeMode, PlatformSettings, NoticeItem, CustomPromoCode, SpinPrizeConfig, ShippingAddress, EcommerceOrder, HomeBanner, ReferrerInfo, OrderSuccessData, P2PRecipientPreview, KycRecord } from '../types';
-import { INITIAL_NOTICES, INVESTMENT_PRODUCTS, SPIN_PRIZES, DEFAULT_HOME_BANNERS } from '../data/mockData';
+import { INITIAL_NOTICES, SPIN_PRIZES, DEFAULT_HOME_BANNERS } from '../data/mockData';
 import { dbService, getTransactionTime, mergeUserSafe, mergeTxListsSafe, buildUserBalanceSnapshot, formatISTDateTime } from '../services/dbService';
 import { getOrderClaimStatus, formatCountdownHuman } from '../utils/dividendUtils';
 import {
@@ -1374,13 +1374,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const cached = localStorage.getItem('nexa_platform_products');
         if (cached) {
           const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          if (Array.isArray(parsed)) return parsed;
         }
       }
     } catch (e) {
       console.warn('Error reading cached products:', e);
     }
-    return INVESTMENT_PRODUCTS;
+    return [];
   });
   const [notices, setNotices] = useState<NoticeItem[]>(INITIAL_NOTICES);
 
@@ -1557,7 +1557,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
 
-        if (cloudProducts && cloudProducts.length > 0) {
+        if (Array.isArray(cloudProducts)) {
           setProducts(cloudProducts);
           try {
             localStorage.setItem('nexa_platform_products', JSON.stringify(cloudProducts));
@@ -1579,7 +1579,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadPlatformData();
 
     const unsubscribeProducts = dbService.subscribeToProducts((cloudProducts) => {
-      if (cloudProducts && cloudProducts.length > 0 && isMounted) {
+      if (Array.isArray(cloudProducts) && isMounted) {
         setProducts(cloudProducts);
         try {
           localStorage.setItem('nexa_platform_products', JSON.stringify(cloudProducts));
@@ -3299,6 +3299,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, message: msg };
       }
 
+      const maxPerUser = Math.max(0, Math.floor(Number(product.maxPurchasePerUser) || 0));
+      if (maxPerUser > 0) {
+        const boughtCount = (ordersRef.current || orders).filter(
+          (o) => String(o.productId).trim() === String(product.id).trim() && o.status !== 'cancelled'
+        ).length;
+        if (boughtCount >= maxPerUser) {
+          const msg = `Purchase limit reached! You can buy "${product.name}" maximum ${maxPerUser} time${maxPerUser > 1 ? 's' : ''} per account (${boughtCount}/${maxPerUser}).`;
+          showToast(msg, 'error');
+          return { success: false, message: msg };
+        }
+      }
+
       if (Math.round(currentBalance * 100) < Math.round(price * 100)) {
         const shortfall = Math.max(0, Number(((Math.round(price * 100) - Math.round(currentBalance * 100)) / 100).toFixed(2)));
         const msg = `Insufficient Added Balance ($${currentBalance.toFixed(2)}). Need $${shortfall.toFixed(2)} more.`;
@@ -3323,6 +3335,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               totalRevenue: Number(product.totalRevenue) || 0,
               cycleDays: Number(product.cycleDays) || 30,
               vipRequirement: vipReq,
+              maxPurchasePerUser: maxPerUser,
             },
             clientUser: currentUser,
           }),
@@ -5409,33 +5422,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addProduct = async (product: InvestmentProduct) => {
-    await dbService.saveProduct(product);
-    setProducts((prev) => {
-      const updated = [product, ...prev];
-      try { localStorage.setItem('nexa_platform_products', JSON.stringify(updated)); } catch (e) {}
-      return updated;
-    });
-    showToast(`Investment product "${product.name}" launched!`, 'success');
+    try {
+      const updated = await dbService.saveProduct(product);
+      setProducts(updated);
+      showToast(`Investment product "${product.name}" saved in database!`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save product to database.', 'error');
+    }
   };
 
   const updateProduct = async (product: InvestmentProduct) => {
-    await dbService.saveProduct(product);
-    setProducts((prev) => {
-      const updated = prev.map((p) => (p.id === product.id ? product : p));
-      try { localStorage.setItem('nexa_platform_products', JSON.stringify(updated)); } catch (e) {}
-      return updated;
-    });
-    showToast(`Investment product "${product.name}" updated!`, 'success');
+    try {
+      const updated = await dbService.saveProduct(product);
+      setProducts(updated);
+      showToast(`Investment product "${product.name}" updated in database!`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update product in database.', 'error');
+    }
   };
 
   const deleteProduct = async (productId: string) => {
-    await dbService.deleteProduct(productId);
-    setProducts((prev) => {
-      const updated = prev.filter((p) => p.id !== productId);
-      try { localStorage.setItem('nexa_platform_products', JSON.stringify(updated)); } catch (e) {}
-      return updated;
-    });
-    showToast('Product removed from platform', 'info');
+    try {
+      const updated = await dbService.deleteProduct(productId);
+      setProducts(updated);
+      showToast('Product permanently deleted from database', 'info');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to delete product from database.', 'error');
+    }
   };
 
   const addNotice = async (notice: NoticeItem) => {

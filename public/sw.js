@@ -1,5 +1,5 @@
 // Service Worker for Nexa AI PWA + Background Web Push Notifications
-const CACHE_NAME = 'nexa-ai-v3';
+const CACHE_NAME = 'nexa-ai-v4';
 const PRECACHE_URLS = [
   '/',
   '/index.html',

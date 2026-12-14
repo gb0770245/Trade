@@ -28,6 +28,9 @@ import {
   getAllDbProducts,
   upsertDbProduct,
   deleteDbProduct,
+  getAllDbShopProducts,
+  upsertDbShopProduct,
+  deleteDbShopProduct,
   getAllDbPromoCodes,
   upsertDbPromoCode,
   deleteDbPromoCode,
@@ -60,6 +63,7 @@ import {
   upsertProductInSql,
   getAllProductsFromSql,
   deleteProductFromSql,
+  replaceAllProductsInSql,
   initAndSyncSqlProducts,
   syncAllRealUserOrders,
 } from './src/db/sqliteOrders.ts';
@@ -181,6 +185,7 @@ import {
   createShopProductInSql,
   updateShopProductInSql,
   deleteShopProductFromSql,
+  replaceAllShopProductsInSql,
   placeShopOrderAtomicInSql,
   attachJaduPeIdToShopOrderInSql,
   markShopOrderPaidByJaduPeAtomicInSql,
@@ -1494,6 +1499,19 @@ function saveDeletedProduct(productId: string) {
     fs.writeFileSync(DELETED_PRODUCTS_PATH, JSON.stringify(Array.from(set), null, 2), 'utf-8');
   } catch (e) {
     console.warn('Could not save deleted product to blacklist:', e);
+  }
+}
+
+function removeDeletedProduct(productId: string) {
+  try {
+    const cleanId = String(productId || '').trim();
+    if (!cleanId) return;
+    const set = loadDeletedProducts();
+    if (set.delete(cleanId)) {
+      fs.writeFileSync(DELETED_PRODUCTS_PATH, JSON.stringify(Array.from(set), null, 2), 'utf-8');
+    }
+  } catch (e) {
+    console.warn('Could not remove product from deleted blacklist:', e);
   }
 }
 
@@ -2996,6 +3014,65 @@ app.post('/api/user/purchase-product', async (req, res) => {
         currentVip,
         user,
       });
+    }
+
+    // Enforce Admin Per-User Product Purchase Limit (Authoritative DB check across PostgreSQL + SQLite)
+    const cleanProductId = String(product.id || '').trim();
+    const authoritativeProducts = await getAuthoritativeProductsList().catch(() => []);
+    const dbMatchedProduct = authoritativeProducts.find(
+      (p: any) => String(p?.id || '').trim() === cleanProductId
+    );
+    const maxPurchasePerUser = Math.max(
+      0,
+      Math.floor(
+        Number(
+          dbMatchedProduct?.maxPurchasePerUser !== undefined
+            ? dbMatchedProduct.maxPurchasePerUser
+            : product.maxPurchasePerUser
+        ) || 0
+      )
+    );
+
+    if (maxPurchasePerUser > 0 && cleanProductId) {
+      const deletedSetForLimit = loadDeletedOrders();
+      const userOrdersMap = new Map<string, any>();
+      try {
+        const userIdentifiers = [user.id, user.phone || '', String(user.phone || '').replace(/\D/g, '').slice(-10)].filter(Boolean);
+        const sqlUserOrders = getOrdersForUserFromSql(userIdentifiers);
+        for (const o of sqlUserOrders) {
+          if (o && o.id && !deletedSetForLimit.has(String(o.id).trim().toLowerCase())) {
+            userOrdersMap.set(String(o.id).trim(), o);
+          }
+        }
+      } catch {}
+      if (isSqlConfigured) {
+        try {
+          const pgUserOrders = await getDbOrdersByUser(user.id, user.phone);
+          for (const o of pgUserOrders || []) {
+            if (o && o.id && !deletedSetForLimit.has(String(o.id).trim().toLowerCase())) {
+              userOrdersMap.set(String(o.id).trim(), o);
+            }
+          }
+        } catch {}
+      }
+
+      const purchasedCount = Array.from(userOrdersMap.values()).filter((o: any) => {
+        const oProdId = String(o.productId || '').trim();
+        const oStatus = String(o.status || 'active').toLowerCase();
+        return oProdId === cleanProductId && oStatus !== 'cancelled';
+      }).length;
+
+      if (purchasedCount >= maxPurchasePerUser) {
+        const prodTitle = String(dbMatchedProduct?.name || product.name || 'this product');
+        return res.status(400).json({
+          success: false,
+          code: 'PURCHASE_LIMIT_REACHED',
+          maxPurchasePerUser,
+          purchasedCount,
+          error: `Purchase limit reached! You can buy "${prodTitle}" maximum ${maxPurchasePerUser} time${maxPurchasePerUser > 1 ? 's' : ''} per account (already bought ${purchasedCount}/${maxPurchasePerUser}).`,
+          user,
+        });
+      }
     }
 
     const currentBalance = Number(user.rechargeBalance) || 0;
@@ -7178,161 +7255,173 @@ app.delete('/api/transactions/:id', async (req, res) => {
 });
 
 // ==========================================
-// API Routes: Products (Permanent SQLite + Disk + Cloud SQL)
+// API Routes: Products (Single Authoritative Database Source of Truth)
 // ==========================================
-app.get('/api/products', async (_req, res) => {
+function setNoCacheProductHeaders(res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+}
+
+function mirrorProductsToDiskFile(productsList: any[]) {
   try {
-    const productMap = new Map<string, any>();
-    const deletedProducts = loadDeletedProducts();
+    const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
+    fs.writeFileSync(prodsFile, JSON.stringify(productsList, null, 2), 'utf-8');
+  } catch (diskErr) {
+    console.warn('Could not mirror products to firestoreProducts.json:', diskErr);
+  }
+}
 
-    // 1. Primary: Load from permanent SQLite database
-    try {
-      const sqlProds = getAllProductsFromSql();
-      for (const p of sqlProds) {
-        if (p && p.id && !deletedProducts.has(String(p.id).trim())) {
-          productMap.set(String(p.id), p);
-        }
-      }
-    } catch (e) {
-      console.warn('Error reading products from SQLite:', e);
+async function getAuthoritativeProductsList(): Promise<any[]> {
+  if (isSqlConfigured) {
+    const pgProds = await getAllDbProducts();
+    if (Array.isArray(pgProds)) {
+      // Mirror PostgreSQL's exact authoritative list into SQLite & disk so everything stays 100% identical
+      try { replaceAllProductsInSql(pgProds); } catch {}
+      mirrorProductsToDiskFile(pgProds);
+      return pgProds;
     }
+  }
+  // Local SQLite authoritative fallback (when PostgreSQL is not configured or temporarily unreachable)
+  const sqlProds = getAllProductsFromSql();
+  return sqlProds.sort(
+    (a: any, b: any) => (Number(a.price) || 0) - (Number(b.price) || 0) || String(a.id).localeCompare(String(b.id))
+  );
+}
 
-    // 2. Secondary: Load from firestoreProducts.json on server disk
-    try {
-      const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
-      if (fs.existsSync(prodsFile)) {
-        const diskProds = JSON.parse(fs.readFileSync(prodsFile, 'utf-8'));
-        if (Array.isArray(diskProds)) {
-          for (const p of diskProds) {
-            if (p && p.id && !deletedProducts.has(String(p.id).trim())) {
-              const existing = productMap.get(String(p.id));
-              // Merge, respecting newer updatedAt or non-null fields
-              const merged = { ...p, ...(existing || {}) };
-              productMap.set(String(p.id), merged);
-              // Ensure SQLite also has it
-              try { upsertProductInSql(merged); } catch {}
-            }
-          }
-        }
-      }
-    } catch (diskErr) {
-      console.warn('Could not read firestoreProducts.json:', diskErr);
-    }
-
-    // 3. Tertiary: Cloud SQL products if configured
-    try {
-      const dbProds = await getAllDbProducts();
-      if (Array.isArray(dbProds)) {
-        for (const p of dbProds) {
-          if (p && p.id && !deletedProducts.has(String(p.id).trim())) {
-            const existing = productMap.get(String(p.id));
-            productMap.set(String(p.id), { ...(existing || {}), ...p });
-          }
-        }
-      }
-    } catch {}
-
-    const productsList = Array.from(productMap.values()).filter(
-      (p) => !deletedProducts.has(String(p.id).trim())
-    );
-    return res.json({ success: true, count: productsList.length, products: productsList });
+app.get('/api/products', async (_req, res) => {
+  setNoCacheProductHeaders(res);
+  try {
+    await waitForBootCloudSync();
+    const productsList = await getAuthoritativeProductsList();
+    return res.json({
+      success: true,
+      source: isSqlConfigured ? 'postgresql' : 'sqlite',
+      count: productsList.length,
+      products: productsList,
+      fetchedAt: Date.now(),
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
 app.post('/api/products', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     const prod = req.body;
     if (!prod || !prod.id) {
       return res.status(400).json({ success: false, error: 'Product data with ID is required' });
     }
 
+    const cleanId = String(prod.id).trim();
+    const priceNum = Number(prod.price) || 0;
+    const dailyNum = Number(prod.dailyEarnings) || 0;
+    const cycleNum = Number(prod.cycleDays || 45);
     const cleanProd = {
       ...prod,
-      price: Number(prod.price) || 0,
-      dailyEarnings: Number(prod.dailyEarnings) || 0,
-      dailyPercent: prod.dailyPercent !== undefined ? Number(prod.dailyPercent) : (prod.price > 0 ? Number(((Number(prod.dailyEarnings) / Number(prod.price)) * 100).toFixed(1)) : 50),
-      cycleDays: Number(prod.cycleDays || 45),
-      totalRevenue: Number(prod.totalRevenue || (Number(prod.dailyEarnings || 0) * Number(prod.cycleDays || 45)).toFixed(2)),
-      updatedAt: typeof prod.updatedAt === 'number' ? prod.updatedAt : Date.now(),
+      id: cleanId,
+      price: priceNum,
+      dailyEarnings: dailyNum,
+      dailyPercent:
+        prod.dailyPercent !== undefined && prod.dailyPercent !== null && prod.dailyPercent !== ''
+          ? Number(prod.dailyPercent)
+          : priceNum > 0
+          ? Number(((dailyNum / priceNum) * 100).toFixed(1))
+          : 50,
+      cycleDays: cycleNum,
+      totalRevenue: Number(prod.totalRevenue || (dailyNum * cycleNum).toFixed(2)),
+      maxPurchasePerUser: Math.max(0, Math.floor(Number(prod.maxPurchasePerUser) || 0)),
+      updatedAt: Date.now(),
     };
 
-    // 1. Permanently upsert into SQLite SQL database
-    let savedInSql = cleanProd;
+    // Un-blacklist if Admin is re-saving/re-creating this product ID
+    removeDeletedProduct(cleanId);
+
+    // 1. Primary Authoritative Write: PostgreSQL (if configured)
+    let savedProduct: any = cleanProd;
+    if (isSqlConfigured) {
+      const pgSaved = await upsertDbProduct(cleanProd);
+      if (!pgSaved) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to save product into primary PostgreSQL database. Please try again.',
+        });
+      }
+      savedProduct = pgSaved;
+      await setPlatformSettingInDb('products_catalog_initialized_v1', {
+        initialized: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+
+    // 2. Mirror into SQLite SQL database
     try {
-      savedInSql = upsertProductInSql(cleanProd);
+      upsertProductInSql(savedProduct);
     } catch (sqlErr) {
-      console.warn('Error saving product in SQLite SQL:', sqlErr);
+      console.warn('Error mirroring product in SQLite SQL:', sqlErr);
     }
 
-    // 2. Persist to firestoreProducts.json on server disk
-    try {
-      const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
-      let currentProds: any[] = [];
-      if (fs.existsSync(prodsFile)) {
-        try { currentProds = JSON.parse(fs.readFileSync(prodsFile, 'utf-8')); } catch {}
-      }
-      if (!Array.isArray(currentProds)) currentProds = [];
-      const idx = currentProds.findIndex((p: any) => p.id === cleanProd.id);
-      if (idx !== -1) {
-        currentProds[idx] = { ...currentProds[idx], ...cleanProd };
-      } else {
-        currentProds.unshift(cleanProd);
-      }
-      fs.writeFileSync(prodsFile, JSON.stringify(currentProds, null, 2), 'utf-8');
-    } catch (diskErr) {
-      console.warn('Could not write product to firestoreProducts.json:', diskErr);
-    }
+    // 3. Fetch authoritative list & mirror to disk
+    const authoritativeList = await getAuthoritativeProductsList();
 
-    // 3. Upsert to Cloud SQL (if active)
-    try {
-      await upsertDbProduct(cleanProd);
-    } catch {}
-
-    return res.json({ success: true, message: 'Product amount saved permanently in SQL database!', product: savedInSql });
+    return res.json({
+      success: true,
+      message: 'Product saved permanently in database!',
+      product: savedProduct,
+      products: authoritativeList,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
 app.delete('/api/products/:id', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     const { id } = req.params;
-    const cleanId = String(id).trim();
+    const cleanId = String(id || '').trim();
+    if (!cleanId) {
+      return res.status(400).json({ success: false, error: 'Product ID is required' });
+    }
 
-    // 1. Blacklist product so it NEVER restores
+    // 1. Primary Authoritative Delete: PostgreSQL (if configured)
+    if (isSqlConfigured) {
+      const pgDeleted = await deleteDbProduct(cleanId);
+      if (!pgDeleted) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to delete product from primary PostgreSQL database. Please try again.',
+        });
+      }
+      // Mark catalog initialized so even if Admin deletes ALL products, bundled JSON never re-seeds
+      await setPlatformSettingInDb('products_catalog_initialized_v1', {
+        initialized: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+
+    // 2. Delete from SQLite SQL & mark in local deleted blacklist
     saveDeletedProduct(cleanId);
-
-    // 2. Delete from SQLite SQL
     try {
       deleteProductFromSql(cleanId);
     } catch (sqlErr) {
       console.warn('Error deleting product from SQLite:', sqlErr);
     }
 
-    // 3. Delete from firestoreProducts.json
-    try {
-      const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
-      if (fs.existsSync(prodsFile)) {
-        let currentProds: any[] = [];
-        try { currentProds = JSON.parse(fs.readFileSync(prodsFile, 'utf-8')); } catch {}
-        if (Array.isArray(currentProds)) {
-          const filtered = currentProds.filter((p: any) => String(p.id).trim() !== cleanId);
-          fs.writeFileSync(prodsFile, JSON.stringify(filtered, null, 2), 'utf-8');
-        }
-      }
-    } catch (diskErr) {
-      console.warn('Could not update firestoreProducts.json on delete:', diskErr);
-    }
+    // 3. Fetch authoritative list & mirror to disk
+    const authoritativeList = await getAuthoritativeProductsList();
 
-    // 4. Delete from Cloud SQL
-    try {
-      await deleteDbProduct(cleanId);
-    } catch {}
-
-    console.log(`[Admin Delete] Product ${cleanId} permanently deleted and blacklisted forever.`);
-    return res.json({ success: true, message: `Product ${cleanId} deleted permanently and blacklisted forever.` });
+    console.log(`[Admin Delete] Product ${cleanId} permanently deleted from database.`);
+    return res.json({
+      success: true,
+      deletedId: cleanId,
+      products: authoritativeList,
+      message: `Product ${cleanId} deleted permanently from database.`,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -10826,13 +10915,23 @@ async function isValidAdminShopPin(req: express.Request): Promise<boolean> {
   }
 }
 
-// 1. List Shop Products (Public active list; Admin can pass includeInactive=1 with x-admin-pin)
+// 1. List Shop Products (Single Authoritative Database Source; Admin can pass includeInactive=1 with x-admin-pin)
 app.get('/api/shop/products', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     const wantInactive = String(req.query?.includeInactive || '') === '1';
     const allowInactive = wantInactive && (await isValidAdminShopPin(req));
+    if (isSqlConfigured) {
+      const pgAll = await getAllDbShopProducts({ includeInactive: true });
+      if (Array.isArray(pgAll)) {
+        try { replaceAllShopProductsInSql(pgAll); } catch {}
+        const filtered = allowInactive ? pgAll : pgAll.filter((p: any) => p.isActive !== false);
+        return res.json({ success: true, source: 'postgresql', products: filtered, fetchedAt: Date.now() });
+      }
+    }
     const products = listShopProductsFromSql({ includeInactive: allowInactive });
-    return res.json({ success: true, products });
+    return res.json({ success: true, source: 'sqlite', products, fetchedAt: Date.now() });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to load shop products' });
   }
@@ -10840,7 +10939,9 @@ app.get('/api/shop/products', async (req, res) => {
 
 // 2. Admin: Create Shop Product
 app.post('/api/admin/shop/products', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
@@ -10875,6 +10976,14 @@ app.post('/api/admin/shop/products', async (req, res) => {
       badge: String(req.body?.badge || ''),
     });
 
+    if (isSqlConfigured) {
+      await upsertDbShopProduct(product);
+      await setPlatformSettingInDb('shop_products_initialized_v1', {
+        initialized: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+
     return res.status(201).json({ success: true, product });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to add shop product' });
@@ -10883,7 +10992,9 @@ app.post('/api/admin/shop/products', async (req, res) => {
 
 // 3. Admin: Update Shop Product
 app.put('/api/admin/shop/products/:id', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
@@ -10920,6 +11031,13 @@ app.put('/api/admin/shop/products/:id', async (req, res) => {
     if (!updated) {
       return res.status(404).json({ success: false, error: 'Shop product not found.' });
     }
+    if (isSqlConfigured) {
+      await upsertDbShopProduct(updated);
+      await setPlatformSettingInDb('shop_products_initialized_v1', {
+        initialized: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
     return res.json({ success: true, product: updated });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to update shop product' });
@@ -10928,13 +11046,22 @@ app.put('/api/admin/shop/products/:id', async (req, res) => {
 
 // 4. Admin: Delete Shop Product
 app.delete('/api/admin/shop/products/:id', async (req, res) => {
+  setNoCacheProductHeaders(res);
   try {
+    await waitForBootCloudSync();
     if (!(await isValidAdminShopPin(req))) {
       return res.status(403).json({ success: false, error: 'Unauthorized: Invalid Admin PIN.' });
     }
     const id = String(req.params?.id || '').trim();
+    if (isSqlConfigured) {
+      await deleteDbShopProduct(id);
+      await setPlatformSettingInDb('shop_products_initialized_v1', {
+        initialized: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
     const deleted = deleteShopProductFromSql(id);
-    if (!deleted) {
+    if (!deleted && !isSqlConfigured) {
       return res.status(404).json({ success: false, error: 'Shop product not found.' });
     }
     return res.json({ success: true, deletedId: id });
@@ -14321,22 +14448,82 @@ async function startServer() {
             console.log(`[Cloud SQL] Preserved & synced ${expiredChecked.length} live persistent promo codes from database.`);
           }
 
-          // 5. Products: Cloud SQL is the persistent source of truth
-          const sqlProducts = await getAllDbProducts();
-          if (sqlProducts.length === 0) {
-            const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
-            if (fs.existsSync(prodsFile)) {
-              try {
-                const fileProds = JSON.parse(fs.readFileSync(prodsFile, 'utf-8'));
-                if (Array.isArray(fileProds)) {
-                  for (const prod of fileProds) {
-                    await upsertDbProduct(prod);
-                  }
+          // 5. Investment Products: PostgreSQL is the SINGLE authoritative source of truth
+          try {
+            const sqlProducts = await getAllDbProducts();
+            const productsInitFlag = await getPlatformSettingFromDb('products_catalog_initialized_v1');
+            const isCatalogInitialized = Boolean(productsInitFlag && (productsInitFlag as any).initialized);
+
+            if (Array.isArray(sqlProducts) && (sqlProducts.length > 0 || isCatalogInitialized)) {
+              // PostgreSQL is authoritative! Mirror its exact list into SQLite & disk so deleted products NEVER come back.
+              try { replaceAllProductsInSql(sqlProducts); } catch {}
+              mirrorProductsToDiskFile(sqlProducts);
+              if (!isCatalogInitialized) {
+                await setPlatformSettingInDb('products_catalog_initialized_v1', {
+                  initialized: true,
+                  updatedAt: new Date().toISOString(),
+                }).catch(() => {});
+              }
+              console.log(`[Cloud SQL] Synced ${sqlProducts.length} authoritative products from PostgreSQL -> SQLite.`);
+            } else if (Array.isArray(sqlProducts) && sqlProducts.length === 0 && !isCatalogInitialized) {
+              // First-ever empty database initialization: seed once from local SQLite / bundled JSON
+              const localSeed = getAllProductsFromSql();
+              let seedList = localSeed;
+              if (seedList.length === 0) {
+                const prodsFile = path.resolve(process.cwd(), 'src/data/firestoreProducts.json');
+                if (fs.existsSync(prodsFile)) {
+                  try {
+                    const fileProds = JSON.parse(fs.readFileSync(prodsFile, 'utf-8'));
+                    if (Array.isArray(fileProds)) seedList = fileProds;
+                  } catch {}
                 }
-              } catch {}
+              }
+              for (const prod of seedList) {
+                await upsertDbProduct(prod);
+              }
+              await setPlatformSettingInDb('products_catalog_initialized_v1', {
+                initialized: true,
+                seededCount: seedList.length,
+                updatedAt: new Date().toISOString(),
+              }).catch(() => {});
+              const freshPgProds = (await getAllDbProducts()) || seedList;
+              try { replaceAllProductsInSql(freshPgProds); } catch {}
+              mirrorProductsToDiskFile(freshPgProds);
+              console.log(`[Cloud SQL] Initialized ${freshPgProds.length} products into PostgreSQL for the first time.`);
             }
-          } else {
-            console.log(`[Cloud SQL] Loaded ${sqlProducts.length} persistent live products from database.`);
+          } catch (prodBootErr: any) {
+            console.warn('[Cloud SQL Products] Boot sync warning:', prodBootErr?.message || prodBootErr);
+          }
+
+          // 5b. Shop Products: PostgreSQL is also authoritative for e-commerce shop catalog
+          try {
+            const pgShopProducts = await getAllDbShopProducts({ includeInactive: true });
+            const shopInitFlag = await getPlatformSettingFromDb('shop_products_initialized_v1');
+            const isShopInitialized = Boolean(shopInitFlag && (shopInitFlag as any).initialized);
+
+            if (Array.isArray(pgShopProducts) && (pgShopProducts.length > 0 || isShopInitialized)) {
+              try { replaceAllShopProductsInSql(pgShopProducts); } catch {}
+              if (!isShopInitialized) {
+                await setPlatformSettingInDb('shop_products_initialized_v1', {
+                  initialized: true,
+                  updatedAt: new Date().toISOString(),
+                }).catch(() => {});
+              }
+              console.log(`[Cloud SQL] Synced ${pgShopProducts.length} authoritative shop products from PostgreSQL -> SQLite.`);
+            } else if (Array.isArray(pgShopProducts) && pgShopProducts.length === 0 && !isShopInitialized) {
+              const localShop = listShopProductsFromSql({ includeInactive: true });
+              for (const sp of localShop) {
+                await upsertDbShopProduct(sp);
+              }
+              await setPlatformSettingInDb('shop_products_initialized_v1', {
+                initialized: true,
+                seededCount: localShop.length,
+                updatedAt: new Date().toISOString(),
+              }).catch(() => {});
+              console.log(`[Cloud SQL] Initialized ${localShop.length} shop products into PostgreSQL.`);
+            }
+          } catch (shopBootErr: any) {
+            console.warn('[Cloud SQL Shop Products] Boot sync warning:', shopBootErr?.message || shopBootErr);
           }
 
           // 6. Platform Settings: Preserve live database settings; auto-upgrade legacy placeholder AdMob test IDs once to live credentials

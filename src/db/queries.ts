@@ -1126,36 +1126,54 @@ export async function setPlatformSettingInDb(key: string, value: any) {
 // -------------------------------------------------------------
 // Products in Cloud SQL (Add, Update, Fetch, Delete)
 // -------------------------------------------------------------
-export async function getAllDbProducts() {
-  if (!isSqlConfigured) return [];
+export async function getAllDbProducts(): Promise<any[] | null> {
+  if (!isSqlConfigured) return null;
   try {
-    const list = await db.select().from(products).orderBy(desc(products.createdAt));
-    return list.map((p) => {
-      const specsObj = p.specs && typeof p.specs === 'object' ? (p.specs as any) : {};
-      const calculatedDailyPercent =
-        p.price > 0 ? Number(((p.dailyEarnings / p.price) * 100).toFixed(1)) : 0;
-      return {
-        id: p.id,
-        name: p.name,
-        category: p.category || 'steady',
-        vipRequirement: p.minVip ?? 0,
-        price: p.price ?? 0,
-        dailyEarnings: p.dailyEarnings ?? 0,
-        dailyPercent: specsObj.dailyPercent ?? calculatedDailyPercent,
-        cycleDays: p.cycleDays ?? 30,
-        totalRevenue: p.totalRevenue ?? 0,
-        image: p.image || 'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&w=800&q=80',
-        accentColor: specsObj.accentColor || '#0f766e',
-        soldCount: p.soldCount ?? 0,
-        totalUnits: p.stock ?? 5000,
-        description: p.description || '',
-        highlightBadge: specsObj.highlightBadge || '',
-        ...specsObj,
-      };
-    });
+    const list = await db.select().from(products).orderBy(products.price, products.createdAt);
+    return list
+      .map((p) => {
+        const specsObj = p.specs && typeof p.specs === 'object' ? (p.specs as any) : {};
+        const priceNum = Number(p.price ?? 0);
+        const dailyNum = Number(p.dailyEarnings ?? 0);
+        const calculatedDailyPercent =
+          priceNum > 0 ? Number(((dailyNum / priceNum) * 100).toFixed(1)) : 0;
+        return {
+          ...specsObj,
+          id: p.id,
+          name: p.name,
+          category: p.category || 'steady',
+          vipRequirement: Number(p.minVip ?? specsObj.vipRequirement ?? 0),
+          price: priceNum,
+          dailyEarnings: dailyNum,
+          dailyPercent:
+            specsObj.dailyPercent !== undefined && specsObj.dailyPercent !== null
+              ? Number(specsObj.dailyPercent)
+              : calculatedDailyPercent,
+          cycleDays: Number(p.cycleDays ?? 30),
+          totalRevenue: Number(p.totalRevenue ?? 0),
+          image:
+            p.image ||
+            'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&w=800&q=80',
+          accentColor: specsObj.accentColor || '#0f766e',
+          soldCount: Number(p.soldCount ?? 0),
+          totalUnits: Number(p.stock ?? 5000),
+          description: p.description || '',
+          highlightBadge: specsObj.highlightBadge || '',
+          retailName: specsObj.retailName || p.name || '',
+          sku: specsObj.sku || `NEXA-${String(p.id).toUpperCase().slice(0, 8)}`,
+          mrp: specsObj.mrp !== undefined ? Number(specsObj.mrp) : undefined,
+          warranty: specsObj.warranty || '25 Years Performance Guarantee',
+          inStock: specsObj.inStock !== false,
+          maxPurchasePerUser: Math.max(0, Math.floor(Number(specsObj.maxPurchasePerUser ?? 0) || 0)),
+          isHot: Boolean(p.isHot),
+          isPopular: Boolean(p.isPopular),
+          updatedAt: Number(specsObj.updatedAt || (p.createdAt ? new Date(p.createdAt).getTime() : Date.now())),
+        };
+      })
+      .sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0) || String(a.id).localeCompare(String(b.id)));
   } catch (err) {
     console.warn('Error fetching products from Cloud SQL:', err);
-    return [];
+    return null;
   }
 }
 
@@ -1171,18 +1189,33 @@ export async function upsertDbProduct(prod: any) {
     const cleanId = String(prod.id || `prod_${Date.now()}`).trim();
     const cleanPrice = numOr(prod.price, 0);
     const cleanEarnings = numOr(prod.dailyEarnings, 0);
-    const cleanPercent = prod.dailyPercent ?? (cleanPrice > 0 ? Number(((cleanEarnings / cleanPrice) * 100).toFixed(1)) : 0);
+    const cleanCycleDays = numOr(prod.cycleDays, 30);
+    const cleanTotalRevenue = numOr(prod.totalRevenue, Number((cleanEarnings * cleanCycleDays).toFixed(2)));
+    const cleanPercent =
+      prod.dailyPercent !== undefined && prod.dailyPercent !== null && prod.dailyPercent !== ''
+        ? numOr(prod.dailyPercent, 0)
+        : cleanPrice > 0
+        ? Number(((cleanEarnings / cleanPrice) * 100).toFixed(1))
+        : 0;
+    const updatedAtMs = typeof prod.updatedAt === 'number' && Number.isFinite(prod.updatedAt) ? prod.updatedAt : Date.now();
 
+    const { specs: rawSpecs, ...restProd } = prod || {};
     const specsObj = {
-      ...(prod.specs && typeof prod.specs === 'object' ? prod.specs : {}),
+      ...(rawSpecs && typeof rawSpecs === 'object' ? rawSpecs : {}),
+      ...restProd,
+      id: cleanId,
       accentColor: prod.accentColor || '#0f766e',
       highlightBadge: prod.highlightBadge || '',
       dailyPercent: cleanPercent,
       retailName: prod.retailName || prod.name || '',
-      sku: prod.sku || '',
+      sku: prod.sku || `NEXA-${cleanId.toUpperCase().slice(0, 8)}`,
       mrp: prod.mrp ? Number(prod.mrp) : undefined,
       warranty: prod.warranty || '25 Years Performance Guarantee',
       inStock: prod.inStock !== false,
+      vipRequirement: numOr(prod.vipRequirement ?? prod.minVip, 0),
+      totalUnits: numOr(prod.totalUnits ?? prod.stock, 5000),
+      maxPurchasePerUser: Math.max(0, Math.floor(numOr(prod.maxPurchasePerUser, 0))),
+      updatedAt: updatedAtMs,
     };
 
     const payload = {
@@ -1191,8 +1224,8 @@ export async function upsertDbProduct(prod: any) {
       title: prod.title || prod.name || '',
       price: cleanPrice,
       dailyEarnings: cleanEarnings,
-      totalRevenue: numOr(prod.totalRevenue, 0),
-      cycleDays: numOr(prod.cycleDays, 30),
+      totalRevenue: cleanTotalRevenue,
+      cycleDays: cleanCycleDays,
       category: prod.category || 'steady',
       image: prod.image || 'https://images.unsplash.com/photo-1509391365360-2e959784a276?auto=format&fit=crop&w=800&q=80',
       minVip: numOr(prod.vipRequirement ?? prod.minVip, 0),
@@ -1212,7 +1245,7 @@ export async function upsertDbProduct(prod: any) {
         set: payload,
       })
       .returning();
-    return res[0];
+    return res[0] ? { ...specsObj, id: cleanId, name: payload.name, price: cleanPrice, dailyEarnings: cleanEarnings, totalRevenue: cleanTotalRevenue, cycleDays: cleanCycleDays, category: payload.category, image: payload.image, vipRequirement: payload.minVip, totalUnits: payload.stock, soldCount: payload.soldCount, description: payload.description, updatedAt: updatedAtMs } : null;
   } catch (err) {
     console.warn('Error upserting product in Cloud SQL:', err);
     return null;
@@ -1227,6 +1260,130 @@ export async function deleteDbProduct(productId: string) {
     return true;
   } catch (err) {
     console.warn('Error deleting product from Cloud SQL:', err);
+    return false;
+  }
+}
+
+// -------------------------------------------------------------
+// Shop Products in Cloud SQL (Persistent across App & Chrome)
+// -------------------------------------------------------------
+export async function getAllDbShopProducts(options?: { includeInactive?: boolean }): Promise<any[] | null> {
+  if (!isSqlConfigured) return null;
+  try {
+    const pool = createPool();
+    const queryText = options?.includeInactive
+      ? `SELECT * FROM shop_products ORDER BY created_at DESC`
+      : `SELECT * FROM shop_products WHERE is_active = TRUE ORDER BY created_at DESC`;
+    const result = await pool.query(queryText);
+    return (result.rows || []).map((r: any) => {
+      let images: string[] = [];
+      try {
+        const parsed = JSON.parse(String(r.images_json || '[]'));
+        if (Array.isArray(parsed)) images = parsed.map((u: any) => String(u || '').trim()).filter(Boolean);
+      } catch {}
+      const primaryImg = String(r.image_url || images[0] || '').trim();
+      if (images.length === 0 && primaryImg) images = [primaryImg];
+      return {
+        id: String(r.id),
+        name: String(r.name || ''),
+        description: String(r.description || ''),
+        category: String(r.category || 'General'),
+        priceInr: Number(r.price_inr) || 0,
+        priceUsd: Number(r.price_usd) || 0,
+        mrpInr: Number(r.mrp_inr) || 0,
+        imageUrl: primaryImg,
+        images,
+        stock: Number(r.stock) || 0,
+        isActive: Boolean(r.is_active),
+        codEnabled: Boolean(r.cod_enabled),
+        badge: String(r.badge || ''),
+        createdAt: Number(r.created_at) || Date.now(),
+        updatedAt: String(r.updated_at || new Date().toISOString()),
+      };
+    });
+  } catch (err) {
+    console.warn('Error fetching shop products from Cloud SQL:', err);
+    return null;
+  }
+}
+
+export async function upsertDbShopProduct(prod: any): Promise<any | null> {
+  if (!isSqlConfigured) return null;
+  try {
+    const pool = createPool();
+    const imagesArr = Array.isArray(prod.images)
+      ? prod.images.map((u: any) => String(u || '').trim()).filter(Boolean).slice(0, 8)
+      : prod.imageUrl
+      ? [String(prod.imageUrl).trim()]
+      : [];
+    const primaryImg = imagesArr[0] || String(prod.imageUrl || '').trim();
+    const priceInr = Math.max(1, Number(Number(prod.priceInr || 0).toFixed(2)));
+    const priceUsd = Number((priceInr / 100).toFixed(2));
+    const mrpInr = Math.max(0, Number(Number(prod.mrpInr || 0).toFixed(2)));
+    const createdAt = Number(prod.createdAt) || Date.now();
+    const updatedAt = String(prod.updatedAt || new Date().toISOString());
+
+    await pool.query(
+      `INSERT INTO shop_products (
+        id, name, description, category, price_inr, price_usd, mrp_inr,
+        image_url, images_json, stock, is_active, cod_enabled, badge, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        description = EXCLUDED.description,
+        category = EXCLUDED.category,
+        price_inr = EXCLUDED.price_inr,
+        price_usd = EXCLUDED.price_usd,
+        mrp_inr = EXCLUDED.mrp_inr,
+        image_url = EXCLUDED.image_url,
+        images_json = EXCLUDED.images_json,
+        stock = EXCLUDED.stock,
+        is_active = EXCLUDED.is_active,
+        cod_enabled = EXCLUDED.cod_enabled,
+        badge = EXCLUDED.badge,
+        updated_at = EXCLUDED.updated_at`,
+      [
+        String(prod.id).trim(),
+        String(prod.name || '').trim().slice(0, 140),
+        String(prod.description || '').trim().slice(0, 1200),
+        String(prod.category || 'General').trim().slice(0, 60),
+        priceInr,
+        priceUsd,
+        mrpInr,
+        primaryImg,
+        JSON.stringify(imagesArr),
+        Math.max(0, Math.floor(Number(prod.stock ?? 100))),
+        prod.isActive !== false,
+        prod.codEnabled !== false,
+        String(prod.badge || '').trim().slice(0, 40),
+        createdAt,
+        updatedAt,
+      ]
+    );
+    return {
+      ...prod,
+      priceInr,
+      priceUsd,
+      mrpInr,
+      imageUrl: primaryImg,
+      images: imagesArr,
+      createdAt,
+      updatedAt,
+    };
+  } catch (err) {
+    console.warn('Error upserting shop product in Cloud SQL:', err);
+    return null;
+  }
+}
+
+export async function deleteDbShopProduct(productId: string): Promise<boolean> {
+  if (!isSqlConfigured) return false;
+  try {
+    const pool = createPool();
+    await pool.query(`DELETE FROM shop_products WHERE id = $1`, [String(productId).trim()]);
+    return true;
+  } catch (err) {
+    console.warn('Error deleting shop product from Cloud SQL:', err);
     return false;
   }
 }

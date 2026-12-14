@@ -284,6 +284,8 @@ export interface InvestmentProduct {
   reviewCount?: number;
   inStock?: boolean;
   shippingWeight?: string;
+  /** Maximum number of times a single user can buy this product (0 or undefined = unlimited) */
+  maxPurchasePerUser?: number;
   updatedAt?: number | string;
 }
 

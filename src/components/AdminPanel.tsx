@@ -758,6 +758,7 @@ export const AdminPanel: React.FC = () => {
     image: 'https://images.unsplash.com/photo-1513836279014-a89f7a76ae86?auto=format&fit=crop&w=800&q=80',
     description: 'Clean energy high-capacity generation project unit.',
     highlightBadge: 'New',
+    maxPurchasePerUser: 0,
   });
 
   const handleProductImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1449,6 +1450,7 @@ export const AdminPanel: React.FC = () => {
       retailName: prodForm.retailName || prodForm.name.trim(),
       sku: prodForm.sku || `NEXA-${(editingProductId || 'PLAN').toUpperCase().slice(0, 8)}`,
       mrp: prodForm.mrp ? Number(prodForm.mrp) : Math.round(price * 1.25),
+      maxPurchasePerUser: Math.max(0, Math.floor(Number(prodForm.maxPurchasePerUser) || 0)),
       updatedAt: Date.now(),
     };
 
@@ -4848,6 +4850,7 @@ export const AdminPanel: React.FC = () => {
                     image: 'https://images.unsplash.com/photo-1513836279014-a89f7a76ae86?auto=format&fit=crop&w=800&q=80',
                     description: 'High capacity green hydrogen electrolysis production cell.',
                     highlightBadge: 'New',
+                    maxPurchasePerUser: 0,
                   });
                   setShowProductModal(true);
                 }}
@@ -4885,7 +4888,11 @@ export const AdminPanel: React.FC = () => {
                                 : p.price > 0
                                 ? Number(((p.dailyEarnings / p.price) * 100).toFixed(1))
                                 : 50;
-                            setProdForm({ ...p, dailyPercent: percent });
+                            setProdForm({
+                              ...p,
+                              dailyPercent: percent,
+                              maxPurchasePerUser: Math.max(0, Math.floor(Number(p.maxPurchasePerUser) || 0)),
+                            });
                             setShowProductModal(true);
                           }}
                           className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
@@ -4941,6 +4948,16 @@ export const AdminPanel: React.FC = () => {
                       <div className="flex justify-between border-t border-slate-700/50 pt-1">
                         <span className="text-slate-400 font-sans">Total Revenue:</span>
                         <span className="font-bold text-amber-400">${p.totalRevenue.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between border-t border-slate-700/50 pt-1">
+                        <span className="text-slate-400 font-sans">Buy Limit / User:</span>
+                        {Number(p.maxPurchasePerUser) > 0 ? (
+                          <span className="font-bold text-rose-300">
+                            Max {Math.floor(Number(p.maxPurchasePerUser))}x / User
+                          </span>
+                        ) : (
+                          <span className="font-bold text-emerald-300">Unlimited</span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -8607,6 +8624,73 @@ Contact & Grievance: ${domain}/?policy=contact`;
                   <span className="text-amber-300 font-bold">
                     Total: ${Number((Number(prodForm.dailyEarnings || 0) * Number(prodForm.cycleDays || 45)).toFixed(2))}
                   </span>
+                </div>
+              </div>
+
+              {/* 4b. Per-User Buy Limit Control */}
+              <div className="p-3.5 rounded-2xl bg-slate-800/60 border border-amber-500/30 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <label className="block font-bold text-amber-300">
+                      User Purchase Limit (1 User Max Kitni Baar Buy Kare)
+                    </label>
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      0 = Unlimited | 1 = 1 user sirf 1 baar buy kar sakega | 2 = max 2 baar
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                      Number(prodForm.maxPurchasePerUser) > 0
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    }`}
+                  >
+                    {Number(prodForm.maxPurchasePerUser) > 0
+                      ? `Max ${Math.floor(Number(prodForm.maxPurchasePerUser))}x / User`
+                      : 'Unlimited'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={prodForm.maxPurchasePerUser !== undefined ? prodForm.maxPurchasePerUser : 0}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const parsed = raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0));
+                      setProdForm({ ...prodForm, maxPurchasePerUser: parsed });
+                    }}
+                    placeholder="0 (Unlimited)"
+                    className="w-28 px-3 py-1.5 rounded-xl bg-slate-900 border border-amber-500/50 text-amber-300 font-mono font-bold focus:outline-none focus:border-amber-400"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { label: 'Unlimited', val: 0 },
+                      { label: '1x', val: 1 },
+                      { label: '2x', val: 2 },
+                      { label: '3x', val: 3 },
+                      { label: '5x', val: 5 },
+                      { label: '10x', val: 10 },
+                    ].map((preset) => {
+                      const isActive = Math.max(0, Math.floor(Number(prodForm.maxPurchasePerUser) || 0)) === preset.val;
+                      return (
+                        <button
+                          key={preset.val}
+                          type="button"
+                          onClick={() => setProdForm({ ...prodForm, maxPurchasePerUser: preset.val })}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

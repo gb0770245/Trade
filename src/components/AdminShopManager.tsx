@@ -111,10 +111,16 @@ export const AdminShopManager: React.FC<AdminShopManagerProps> = ({ adminPin, sh
     setIsLoading(true);
     try {
       const [prodRes, ordRes] = await Promise.all([
-        fetch('/api/shop/products?includeInactive=1', {
-          headers: { Accept: 'application/json', 'x-admin-pin': pinHeader },
+        fetch(`/api/shop/products?includeInactive=1&_ts=${Date.now()}`, {
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            'x-admin-pin': pinHeader,
+            'Cache-Control': 'no-cache',
+          },
         }),
-        fetch('/api/admin/shop/orders', {
+        fetch(`/api/admin/shop/orders?_ts=${Date.now()}`, {
+          cache: 'no-store',
           headers: { Accept: 'application/json', 'x-admin-pin': pinHeader },
         }),
       ]);

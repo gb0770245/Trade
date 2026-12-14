@@ -14,6 +14,7 @@ import { dbService } from '../services/dbService';
 export const ProductPurchaseModal: React.FC = () => {
   const {
     user,
+    orders,
     investInProduct,
     openModal,
     showToast,
@@ -65,6 +66,11 @@ export const ProductPurchaseModal: React.FC = () => {
     ? Math.max(liveVipOverride, Number(user?.vipLevel) || 0)
     : Number(user?.vipLevel) || 0;
   const requiredVip = Math.max(0, Number(selectedProduct.vipRequirement) || 0);
+  const maxPurchasePerUser = Math.max(0, Math.floor(Number(selectedProduct.maxPurchasePerUser) || 0));
+  const userBoughtCount = (orders || []).filter(
+    (o) => String(o.productId).trim() === String(selectedProduct.id).trim() && o.status !== 'cancelled'
+  ).length;
+  const isPurchaseLimitReached = maxPurchasePerUser > 0 && userBoughtCount >= maxPurchasePerUser;
 
   const isInvestmentPaused = platformSettings?.isInvestmentEnabled === false;
   const meetsVipRequirement = userVip >= requiredVip;
@@ -178,6 +184,21 @@ export const ProductPurchaseModal: React.FC = () => {
             </div>
           )}
 
+          {maxPurchasePerUser > 0 && (
+            <div className="flex justify-between items-center">
+              <span className="text-slate-500 dark:text-slate-400 font-medium">Purchase Limit / User:</span>
+              <span
+                className={`font-bold num-tabular ${
+                  isPurchaseLimitReached
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-teal-600 dark:text-teal-400'
+                }`}
+              >
+                {userBoughtCount} / {maxPurchasePerUser} Bought
+              </span>
+            </div>
+          )}
+
           <div className="flex justify-between items-center pt-2.5 border-t border-slate-200/80 dark:border-slate-700">
             <span className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
               <Wallet className="w-3.5 h-3.5 text-teal-600" />
@@ -214,8 +235,22 @@ export const ProductPurchaseModal: React.FC = () => {
           </div>
         )}
 
+        {/* Purchase Limit Reached Notice */}
+        {!isInvestmentPaused && isPurchaseLimitReached && (
+          <div className="flex items-start gap-2 text-[11px] text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/30 p-2.5 rounded-xl mt-3">
+            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+            <span>
+              Purchase limit reached! You have already bought this product{' '}
+              <strong>
+                {userBoughtCount}/{maxPurchasePerUser}
+              </strong>{' '}
+              time{maxPurchasePerUser > 1 ? 's' : ''}. Maximum allowed per user is {maxPurchasePerUser}.
+            </span>
+          </div>
+        )}
+
         {/* Insufficient balance notice if needed */}
-        {!isInvestmentPaused && meetsVipRequirement && !hasEnoughBalance && (
+        {!isInvestmentPaused && !isPurchaseLimitReached && meetsVipRequirement && !hasEnoughBalance && (
           <div className="flex items-start gap-2 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 p-2.5 rounded-xl mt-3">
             <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
             <div>
@@ -234,7 +269,18 @@ export const ProductPurchaseModal: React.FC = () => {
 
         {/* Action Buttons */}
         <div className="space-y-2 mt-4">
-          {!meetsVipRequirement && !isInvestmentPaused ? (
+          {isPurchaseLimitReached && !isInvestmentPaused ? (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedProduct(null)}
+                className="w-full py-3 rounded-xl font-bold text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/30 text-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <AlertCircle className="w-4 h-4" />
+                <span>Limit Reached ({userBoughtCount}/{maxPurchasePerUser}) — Close</span>
+              </button>
+            </div>
+          ) : !meetsVipRequirement && !isInvestmentPaused ? (
             <div className="flex gap-2">
               <button
                 type="button"
