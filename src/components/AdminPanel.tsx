@@ -2731,7 +2731,7 @@ export const AdminPanel: React.FC = () => {
               }`}
             >
               <MonitorSmartphone className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Real-Time Ads & AdMob</span>
+              <span>Google AdSense</span>
               <span
                 className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
                   platformSettings.isAdMobEnabled === false

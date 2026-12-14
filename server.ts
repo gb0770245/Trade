@@ -358,7 +358,7 @@ const DEFAULT_SERVER_PLATFORM_SETTINGS: Record<string, any> = {
   adMobTestMode: false,
   adMobAppId: 'ca-app-pub-6701253514262817~4453946322',
   adMobBannerUnitId: 'ca-app-pub-6701253514262817/2657487227',
-  adMobPublisherId: 'pub-6701253514262817',
+  adMobPublisherId: 'pub-1415688772193653',
   adSenseBannerSlot: '',
   adMobBannerSize: 'ADAPTIVE_BANNER',
   adMobPosition: 'inline',
@@ -375,35 +375,30 @@ const DEFAULT_SERVER_PLATFORM_SETTINGS: Record<string, any> = {
 
 const PERMANENT_LIVE_ADMOB_APP_ID = 'ca-app-pub-6701253514262817~4453946322';
 const PERMANENT_LIVE_ADMOB_BANNER_ID = 'ca-app-pub-6701253514262817/2657487227';
-const PERMANENT_LIVE_ADMOB_PUB_ID = 'pub-6701253514262817';
+const PERMANENT_LIVE_ADMOB_PUB_ID = 'pub-1415688772193653';
 const GOOGLE_TEST_ADMOB_APP_ID = 'ca-app-pub-3940256099942544~3347511713';
 const GOOGLE_TEST_ADMOB_BANNER_ID = 'ca-app-pub-3940256099942544/6300978111';
 const GOOGLE_TEST_ADMOB_PUB_ID = 'pub-3940256099942544';
+const LEGACY_ADMOB_ONLY_PUB_ID = 'pub-6701253514262817';
 
 function deriveAdMobPublisherIdServer(settings?: Record<string, any>): string {
-  const rawExplicit = String(settings?.adMobPublisherId || '').trim().replace(/^ca-/, '');
-  const normalizedExplicit = rawExplicit
-    ? rawExplicit.startsWith('pub-')
-      ? rawExplicit.toLowerCase()
-      : `pub-${rawExplicit.replace(/^pub-/i, '').toLowerCase()}`
-    : '';
-  const source = String(settings?.adMobAppId || settings?.adMobBannerUnitId || '').trim();
-  const match = source.match(/ca-app-(pub-\d+)/i) || source.match(/(pub-\d+)/i);
-  const derivedFromIds = match?.[1] ? match[1].toLowerCase() : '';
-
-  if (normalizedExplicit && normalizedExplicit !== GOOGLE_TEST_ADMOB_PUB_ID) {
-    return normalizedExplicit;
+  const rawExplicit = String(settings?.adMobPublisherId || '')
+    .trim()
+    .replace(/^ca-/i, '')
+    .toLowerCase();
+  if (rawExplicit) {
+    const normalized = rawExplicit.startsWith('pub-')
+      ? rawExplicit
+      : `pub-${rawExplicit.replace(/^pub-/i, '')}`;
+    if (
+      /^pub-\d{10,20}$/.test(normalized) &&
+      normalized !== GOOGLE_TEST_ADMOB_PUB_ID &&
+      normalized !== LEGACY_ADMOB_ONLY_PUB_ID
+    ) {
+      return normalized;
+    }
   }
-  if (derivedFromIds && derivedFromIds !== GOOGLE_TEST_ADMOB_PUB_ID) {
-    return derivedFromIds;
-  }
-  if (normalizedExplicit) {
-    return normalizedExplicit;
-  }
-  if (derivedFromIds) {
-    return derivedFromIds;
-  }
-  return GOOGLE_TEST_ADMOB_PUB_ID;
+  return PERMANENT_LIVE_ADMOB_PUB_ID;
 }
 
 function initSqlitePlatformSettings(): void {
@@ -13537,23 +13532,19 @@ app.get('/robots.txt', (req, res) => {
   res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${protocol}://${host}/sitemap.xml\n`);
 });
 
-// Dynamic Google AdMob / AdSense verification files (/app-ads.txt & /ads.txt)
+// Dynamic Google AdSense verification file (/ads.txt & /app-ads.txt)
 const VERIFIED_WEB_ADSENSE_PUB_ID = 'pub-1415688772193653';
 app.get(['/app-ads.txt', '/ads.txt'], async (_req, res) => {
   try {
     const settings = await getEffectivePlatformSettingsServer();
-    const publisherId = deriveAdMobPublisherIdServer(settings);
-    const lines = new Set<string>([
-      `google.com, ${VERIFIED_WEB_ADSENSE_PUB_ID}, DIRECT, f08c47fec0942fa0`,
-    ]);
-    if (publisherId) {
-      lines.add(`google.com, ${publisherId}, DIRECT, f08c47fec0942fa0`);
-    }
+    const publisherId = deriveAdMobPublisherIdServer(settings) || VERIFIED_WEB_ADSENSE_PUB_ID;
     res.setHeader('Cache-Control', 'public, max-age=300');
-    return res.type('text/plain').send(`${Array.from(lines).join('\n')}\n`);
+    return res.type('text/plain').send(
+      `google.com, ${publisherId}, DIRECT, f08c47fec0942fa0\n`
+    );
   } catch {
     return res.type('text/plain').send(
-      `google.com, ${VERIFIED_WEB_ADSENSE_PUB_ID}, DIRECT, f08c47fec0942fa0\ngoogle.com, ${PERMANENT_LIVE_ADMOB_PUB_ID}, DIRECT, f08c47fec0942fa0\n`
+      `google.com, ${VERIFIED_WEB_ADSENSE_PUB_ID}, DIRECT, f08c47fec0942fa0\n`
     );
   }
 });

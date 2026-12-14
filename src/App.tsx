@@ -260,6 +260,7 @@ const MainContent: React.FC = () => {
           className={`flex-1 w-full relative flex flex-col ${
             platformSettings?.isAdMobEnabled !== false &&
             platformSettings?.adMobPosition === 'bottom' &&
+            Boolean(platformSettings?.adSenseBannerSlot?.trim()) &&
             platformSettings?.adMobPlacements?.[activeTab as AdMobScreenPlacement] !== false
               ? 'pb-16'
               : ''

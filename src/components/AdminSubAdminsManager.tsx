@@ -34,7 +34,7 @@ const PERMISSION_META: { key: AdminTabKey; label: string; group: string }[] = [
   { key: 'products', label: 'Investment Plans & Flash Sales', group: 'Catalog' },
   { key: 'shop', label: 'E-Commerce Shop', group: 'Catalog' },
   { key: 'banners', label: 'Home Banners Slider', group: 'Marketing' },
-  { key: 'admob', label: 'Real-Time Ads & AdMob', group: 'Marketing' },
+  { key: 'admob', label: 'Google AdSense', group: 'Marketing' },
   { key: 'notices', label: 'Official Notices', group: 'Communications' },
   { key: 'notifications', label: 'Push Notification Center', group: 'Communications' },
   { key: 'promos', label: 'Gift Cards & Promos', group: 'Marketing' },
