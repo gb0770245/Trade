@@ -40,6 +40,15 @@ export function saveDeletedOrder(orderId: string): void {
 export function getSqliteDb(): DatabaseSync {
   if (!dbInstance) {
     dbInstance = new DatabaseSync(DB_PATH);
+    try {
+      dbInstance.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -16000;
+        PRAGMA busy_timeout = 5000;
+      `);
+    } catch {}
     initSqliteTables(dbInstance);
   }
   return dbInstance;

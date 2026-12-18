@@ -1,38 +1,9 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { NetworkBackground } from './components/NetworkBackground';
 import { Navigation } from './components/Navigation';
-import { HomeView } from './components/HomeView';
-import { InvestView } from './components/InvestView';
-import { NoticeView } from './components/NoticeView';
-import { BlogView } from './components/BlogView';
-import { AccountView } from './components/AccountView';
 import { AuthScreen } from './components/AuthScreen';
-import { AuthModal } from './components/AuthModal';
-import { RechargeModal } from './components/RechargeModal';
-import { WithdrawModal } from './components/WithdrawModal';
-import { P2PTransferModal } from './components/P2PTransferModal';
-import { SpinWheelModal } from './components/SpinWheelModal';
-import { CustomerSupportChat } from './components/CustomerSupportChat';
-import { OrdersModal } from './components/OrdersModal';
-import { TeamModal } from './components/TeamModal';
-import { VipModal } from './components/VipModal';
-import { BalanceLedgerModal } from './components/BalanceLedgerModal';
-import { RewardsModal } from './components/RewardsModal';
-import { AppDownloadModal } from './components/AppDownloadModal';
-import { EcommercePoliciesModal } from './components/EcommercePoliciesModal';
-import { EcommerceStorefront } from './components/EcommerceStorefront';
-import { EcommerceShopView } from './components/EcommerceShopView';
-import { KycModal } from './components/KycModal';
-import { BankAccountModal } from './components/BankAccountModal';
-import { ProfileModal } from './components/ProfileModal';
-import { ProductPurchaseModal } from './components/ProductPurchaseModal';
-import { PaymentFailedModal } from './components/PaymentFailedModal';
-import { OrderSuccessModal } from './components/OrderSuccessModal';
-import { AdminPanel } from './components/AdminPanel';
 import { AdMobBanner, AdMobScreenPlacement } from './components/AdMobBanner';
-import { LocationPermissionModal } from './components/LocationPermissionModal';
-import { InAppNotificationCenter } from './components/InAppNotificationCenter';
 import { CheckCircle2, AlertCircle, AlertTriangle, Info, BellRing, X } from 'lucide-react';
 import {
   subscribeToRingingNotice,
@@ -40,20 +11,90 @@ import {
   type RingingNoticeState,
 } from './utils/noticeNotifications';
 
+// Code-split heavy views and modals so initial page load downloads only what is needed
+const HomeView = lazy(() => import('./components/HomeView').then((m) => ({ default: m.HomeView })));
+const InvestView = lazy(() => import('./components/InvestView').then((m) => ({ default: m.InvestView })));
+const NoticeView = lazy(() => import('./components/NoticeView').then((m) => ({ default: m.NoticeView })));
+const BlogView = lazy(() => import('./components/BlogView').then((m) => ({ default: m.BlogView })));
+const AccountView = lazy(() => import('./components/AccountView').then((m) => ({ default: m.AccountView })));
+const AdminPanel = lazy(() => import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel })));
+const EcommerceStorefront = lazy(() =>
+  import('./components/EcommerceStorefront').then((m) => ({ default: m.EcommerceStorefront }))
+);
+const EcommerceShopView = lazy(() =>
+  import('./components/EcommerceShopView').then((m) => ({ default: m.EcommerceShopView }))
+);
+
+const AuthModal = lazy(() => import('./components/AuthModal').then((m) => ({ default: m.AuthModal })));
+const RechargeModal = lazy(() => import('./components/RechargeModal').then((m) => ({ default: m.RechargeModal })));
+const WithdrawModal = lazy(() => import('./components/WithdrawModal').then((m) => ({ default: m.WithdrawModal })));
+const P2PTransferModal = lazy(() =>
+  import('./components/P2PTransferModal').then((m) => ({ default: m.P2PTransferModal }))
+);
+const CustomerSupportChat = lazy(() =>
+  import('./components/CustomerSupportChat').then((m) => ({ default: m.CustomerSupportChat }))
+);
+const OrdersModal = lazy(() => import('./components/OrdersModal').then((m) => ({ default: m.OrdersModal })));
+const TeamModal = lazy(() => import('./components/TeamModal').then((m) => ({ default: m.TeamModal })));
+const VipModal = lazy(() => import('./components/VipModal').then((m) => ({ default: m.VipModal })));
+const BalanceLedgerModal = lazy(() =>
+  import('./components/BalanceLedgerModal').then((m) => ({ default: m.BalanceLedgerModal }))
+);
+const RewardsModal = lazy(() => import('./components/RewardsModal').then((m) => ({ default: m.RewardsModal })));
+const AppDownloadModal = lazy(() =>
+  import('./components/AppDownloadModal').then((m) => ({ default: m.AppDownloadModal }))
+);
+const EcommercePoliciesModal = lazy(() =>
+  import('./components/EcommercePoliciesModal').then((m) => ({ default: m.EcommercePoliciesModal }))
+);
+const KycModal = lazy(() => import('./components/KycModal').then((m) => ({ default: m.KycModal })));
+const BankAccountModal = lazy(() =>
+  import('./components/BankAccountModal').then((m) => ({ default: m.BankAccountModal }))
+);
+const ProfileModal = lazy(() => import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal })));
+const ProductPurchaseModal = lazy(() =>
+  import('./components/ProductPurchaseModal').then((m) => ({ default: m.ProductPurchaseModal }))
+);
+const PaymentFailedModal = lazy(() =>
+  import('./components/PaymentFailedModal').then((m) => ({ default: m.PaymentFailedModal }))
+);
+const OrderSuccessModal = lazy(() =>
+  import('./components/OrderSuccessModal').then((m) => ({ default: m.OrderSuccessModal }))
+);
+const LocationPermissionModal = lazy(() =>
+  import('./components/LocationPermissionModal').then((m) => ({ default: m.LocationPermissionModal }))
+);
+const InAppNotificationCenter = lazy(() =>
+  import('./components/InAppNotificationCenter').then((m) => ({ default: m.InAppNotificationCenter }))
+);
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="flex-1 flex items-center justify-center py-20">
+    <div className="w-7 h-7 rounded-full border-2 border-teal-500/30 border-t-teal-500 animate-spin" />
+  </div>
+);
+
+const AdminLoadingFallback: React.FC = () => (
+  <div className="min-h-screen bg-slate-950 text-slate-300 flex flex-col items-center justify-center gap-3">
+    <div className="w-8 h-8 rounded-full border-2 border-emerald-500/30 border-t-emerald-400 animate-spin" />
+    <span className="text-xs font-semibold tracking-wide text-slate-400">Loading Portal...</span>
+  </div>
+);
+
 const MainContent: React.FC = () => {
   const {
     isAuthenticated,
-    openModal,
     theme,
     activeTab,
     setActiveTab,
     activeModal,
     selectedProductForInvest,
     toast,
-    showToast,
     isAdminView,
     adminPortalMode,
     paymentFailedData,
+    orderSuccessData,
+    showLocationPrompt,
     platformSettings,
   } = useApp();
 
@@ -186,7 +227,9 @@ const MainContent: React.FC = () => {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100">
         {gmpQuotaBanner}
-        <AdminPanel portalMode={adminPortalMode === 'agent' ? 'agent' : 'admin'} />
+        <Suspense fallback={<AdminLoadingFallback />}>
+          <AdminPanel portalMode={adminPortalMode === 'agent' ? 'agent' : 'admin'} />
+        </Suspense>
         {toast && (
           <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-slate-900 text-white shadow-2xl border border-slate-700 text-xs font-semibold animate-in fade-in slide-in-from-top-2">
             {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
@@ -206,14 +249,14 @@ const MainContent: React.FC = () => {
     if (showPublicStore) {
       return (
         <div className="min-h-screen relative flex flex-col bg-slate-50 dark:bg-slate-950">
-          <EcommerceStorefront onOpenLogin={() => setShowPublicStore(false)} />
-
-          {/* Guest Modals */}
-          {activeModal === 'auth' && <AuthModal />}
-          {activeModal === 'support' && <CustomerSupportChat />}
-          {activeModal === 'policies' && <EcommercePoliciesModal />}
-          <PaymentFailedModal />
-          <OrderSuccessModal />
+          <Suspense fallback={<ViewLoadingFallback />}>
+            <EcommerceStorefront onOpenLogin={() => setShowPublicStore(false)} />
+            {activeModal === 'auth' && <AuthModal />}
+            {activeModal === 'support' && <CustomerSupportChat />}
+            {activeModal === 'policies' && <EcommercePoliciesModal />}
+            {paymentFailedData && <PaymentFailedModal />}
+            {orderSuccessData && <OrderSuccessModal />}
+          </Suspense>
         </div>
       );
     }
@@ -228,10 +271,12 @@ const MainContent: React.FC = () => {
         </div>
 
         {/* Essential Modals accessible for guests (Support Chat & Legal Policies) */}
-        {activeModal === 'support' && <CustomerSupportChat />}
-        {activeModal === 'policies' && <EcommercePoliciesModal />}
-        <PaymentFailedModal />
-        <OrderSuccessModal />
+        <Suspense fallback={null}>
+          {activeModal === 'support' && <CustomerSupportChat />}
+          {activeModal === 'policies' && <EcommercePoliciesModal />}
+          {paymentFailedData && <PaymentFailedModal />}
+          {orderSuccessData && <OrderSuccessModal />}
+        </Suspense>
 
         {/* Global Toast Feedback */}
         {toast && (
@@ -267,7 +312,7 @@ const MainContent: React.FC = () => {
               : ''
           }`}
         >
-          {renderActiveView()}
+          <Suspense fallback={<ViewLoadingFallback />}>{renderActiveView()}</Suspense>
         </main>
 
         {/* Docked Bottom AdMob Banner above Navigation Bar (when configured as Bottom) */}
@@ -277,28 +322,30 @@ const MainContent: React.FC = () => {
         <Navigation />
       </div>
 
-      {/* Dynamic Modals */}
-      {activeModal === 'auth' && <AuthModal />}
-      {activeModal === 'recharge' && <RechargeModal />}
-      {activeModal === 'withdraw' && <WithdrawModal />}
-      {activeModal === 'p2p' && <P2PTransferModal />}
-      {activeModal === 'support' && <CustomerSupportChat />}
-      {activeModal === 'orders' && <OrdersModal />}
-      {activeModal === 'team' && <TeamModal />}
-      {activeModal === 'vip' && <VipModal />}
-      {activeModal === 'balance' && <BalanceLedgerModal />}
-      {activeModal === 'rewards' && <RewardsModal />}
-      {activeModal === 'download' && <AppDownloadModal />}
-      {activeModal === 'policies' && <EcommercePoliciesModal />}
-      {activeModal === 'shop' && <EcommerceShopView mode="overlay" />}
-      {activeModal === 'kyc' && <KycModal />}
-      {activeModal === 'bank' && <BankAccountModal />}
-      {activeModal === 'profile' && <ProfileModal />}
-      <ProductPurchaseModal />
-      <PaymentFailedModal />
-      <OrderSuccessModal />
-      <LocationPermissionModal />
-      <InAppNotificationCenter />
+      {/* Dynamic Lazy Modals */}
+      <Suspense fallback={null}>
+        {activeModal === 'auth' && <AuthModal />}
+        {activeModal === 'recharge' && <RechargeModal />}
+        {activeModal === 'withdraw' && <WithdrawModal />}
+        {activeModal === 'p2p' && <P2PTransferModal />}
+        {activeModal === 'support' && <CustomerSupportChat />}
+        {activeModal === 'orders' && <OrdersModal />}
+        {activeModal === 'team' && <TeamModal />}
+        {activeModal === 'vip' && <VipModal />}
+        {activeModal === 'balance' && <BalanceLedgerModal />}
+        {activeModal === 'rewards' && <RewardsModal />}
+        {activeModal === 'download' && <AppDownloadModal />}
+        {activeModal === 'policies' && <EcommercePoliciesModal />}
+        {activeModal === 'shop' && <EcommerceShopView mode="overlay" />}
+        {activeModal === 'kyc' && <KycModal />}
+        {activeModal === 'bank' && <BankAccountModal />}
+        {activeModal === 'profile' && <ProfileModal />}
+        {selectedProductForInvest && <ProductPurchaseModal />}
+        {paymentFailedData && <PaymentFailedModal />}
+        {orderSuccessData && <OrderSuccessModal />}
+        {showLocationPrompt && <LocationPermissionModal />}
+        <InAppNotificationCenter />
+      </Suspense>
 
       {/* Ringing Official Admin Notice Alert (Rings 10+ seconds ONLY when Admin posts a new notice) */}
       {ringingNotice && (

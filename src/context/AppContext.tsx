@@ -901,7 +901,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     adMobTestMode: false,
     adMobAppId: 'ca-app-pub-6701253514262817~4453946322',
     adMobBannerUnitId: 'ca-app-pub-6701253514262817/2657487227',
-    adMobPublisherId: 'pub-6701253514262817',
+    adMobPublisherId: 'pub-1415688772193653',
     adSenseBannerSlot: '',
     adMobBannerSize: 'ADAPTIVE_BANNER',
     adMobPosition: 'inline',
@@ -950,18 +950,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             delete parsed.payuMerchantName;
             delete parsed.payuLogoUrl;
             delete parsed.payuThemeColor;
-            // Auto-upgrade legacy sample AdMob test IDs once to live publisher credentials
+            // Auto-upgrade legacy sample/AdMob-only publisher IDs to verified AdSense publisher ID
             if (
-              !parsed.adMobLiveMigratedV1 &&
-              (!parsed.adMobAppId ||
-                parsed.adMobAppId === 'ca-app-pub-3940256099942544~3347511713' ||
-                parsed.adMobPublisherId === 'pub-3940256099942544')
+              !parsed.adMobLiveMigratedV1 ||
+              !parsed.adMobPublisherId ||
+              parsed.adMobPublisherId === 'pub-3940256099942544' ||
+              parsed.adMobPublisherId === 'pub-6701253514262817'
             ) {
               parsed.isAdMobEnabled = true;
               parsed.adMobTestMode = false;
               parsed.adMobAppId = 'ca-app-pub-6701253514262817~4453946322';
               parsed.adMobBannerUnitId = 'ca-app-pub-6701253514262817/2657487227';
-              parsed.adMobPublisherId = 'pub-6701253514262817';
+              parsed.adMobPublisherId = 'pub-1415688772193653';
               parsed.adMobLiveMigratedV1 = true;
             }
             const nextInit = sanitizeLegacyCorporateContact({ ...DEFAULT_PLATFORM_SETTINGS, ...parsed });
@@ -1482,6 +1482,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let active = true;
     const pollNotices = async () => {
       if (!active || isAdminView) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (getNotificationPermissionState() !== 'granted' || !isNoticeAlertsEnabled()) return;
       try {
         const latestNotices = await dbService.getAllNotices();
@@ -1490,7 +1491,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
     };
-    const timer = window.setInterval(pollNotices, 10000);
+    const timer = window.setInterval(pollNotices, 20000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -1995,7 +1996,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           try {
             localStorage.removeItem(STORAGE_KEY_USER);
           } catch {}
-          loadAdminUsers();
+          if (adminPortalMode !== 'none') loadAdminUsers();
           return;
         }
 
@@ -2011,8 +2012,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const targetId = user?.id || user?.phone || savedId;
         if (!targetId) {
-          // No user session active; do NOT auto-login as admin!
-          loadAdminUsers();
+          // No user session active; do NOT auto-login as admin or load full admin directory on public/user routes!
+          if (adminPortalMode !== 'none') loadAdminUsers();
           return;
         }
 
@@ -2074,8 +2075,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             console.warn('Silent data load error:', loadErr);
           }
         }
-        // Always pre-populate admin users from Cloud SQL on mount so admin console has live users immediately
-        loadAdminUsers();
+        // Only pre-populate admin directory when user is actually on /admin or /agent portal
+        if (adminPortalMode !== 'none') {
+          loadAdminUsers();
+        }
       } catch (err) {
         console.warn('Permanent profile sync error:', err);
       }
@@ -2157,7 +2160,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch {}
     };
 
-    const interval = setInterval(syncUserWallet, 8000);
+    const interval = setInterval(syncUserWallet, 15000);
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) syncUserWallet();
     };
@@ -4485,9 +4488,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 1000);
   };
 
-  // Real-time subscription for Admin Console users & transactions
+  const [isAdminConsoleAuthed, setIsAdminConsoleAuthed] = useState(false);
+
   useEffect(() => {
-    if (!isAdminView) return;
+    if (!isAdminView) {
+      setIsAdminConsoleAuthed(false);
+      return;
+    }
+    const handleAuthEvent = (evt: Event) => {
+      const customEvt = evt as CustomEvent<{ authenticated?: boolean }>;
+      setIsAdminConsoleAuthed(Boolean(customEvt?.detail?.authenticated));
+    };
+    window.addEventListener('nexa:admin-auth-state', handleAuthEvent);
+    return () => window.removeEventListener('nexa:admin-auth-state', handleAuthEvent);
+  }, [isAdminView]);
+
+  // Real-time subscription for Admin Console users & transactions (only after Admin/Agent authenticates)
+  useEffect(() => {
+    if (!isAdminView || !isAdminConsoleAuthed) return;
     let isMounted = true;
     const unsubUsers = dbService.subscribeToAllUsers((liveUsers) => {
       if (isMounted && liveUsers.length > 0) {
@@ -4504,7 +4522,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubUsers();
       unsubTxs();
     };
-  }, [isAdminView]);
+  }, [isAdminView, isAdminConsoleAuthed]);
 
   // Admin actions implementation
   const loadAdminUsers = async () => {

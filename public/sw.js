@@ -1,5 +1,5 @@
-// Service Worker for Nexa AI PWA + Background Web Push Notifications
-const CACHE_NAME = 'nexa-ai-v4';
+// Service Worker for Nexa AI PWA + Fast Static Asset Cache + Background Web Push Notifications
+const CACHE_NAME = 'nexa-ai-v5';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -36,8 +36,29 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const reqUrl = new URL(event.request.url);
+  if (reqUrl.origin !== self.location.origin) return;
   // Never intercept or cache live API routes
   if (reqUrl.pathname.startsWith('/api/')) return;
+
+  // Cache-first for Vite content-hashed production bundles and static icons
+  if (
+    reqUrl.pathname.startsWith('/assets/') ||
+    reqUrl.pathname === '/logo.png' ||
+    reqUrl.pathname === '/favicon.png'
+  ) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(event.request);
+        if (cached) return cached;
+        const networkResponse = await fetch(event.request);
+        if (networkResponse && networkResponse.ok) {
+          cache.put(event.request, networkResponse.clone()).catch(() => {});
+        }
+        return networkResponse;
+      })
+    );
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)
@@ -103,7 +124,6 @@ self.addEventListener('push', (event) => {
         payload.title || 'Nexa AI New Notification',
         notifOptions
       );
-
       // Notify any currently open tabs so in-app voice announcement ("Nexa AI new notification") plays immediately
       const windowClients = await self.clients.matchAll({
         type: 'window',
@@ -131,14 +151,12 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
   const targetUrl = data.url || '/?tab=notice';
-
   event.waitUntil(
     (async () => {
       const allClients = await self.clients.matchAll({
         type: 'window',
         includeUncontrolled: true,
       });
-
       for (const client of allClients) {
         if ('focus' in client) {
           await client.focus();
@@ -151,7 +169,6 @@ self.addEventListener('notificationclick', (event) => {
           return;
         }
       }
-
       if (self.clients.openWindow) {
         await self.clients.openWindow(targetUrl);
       }
@@ -167,18 +184,15 @@ self.addEventListener('pushsubscriptionchange', (event) => {
         const res = await fetch('/api/push/public-key');
         const json = await res.json();
         if (!json || !json.publicKey) return;
-
         const base64 = json.publicKey.replace(/-/g, '+').replace(/_/g, '/');
         const pad = '='.repeat((4 - (base64.length % 4)) % 4);
         const raw = atob(base64 + pad);
         const keyBytes = new Uint8Array(raw.length);
         for (let i = 0; i < raw.length; i++) keyBytes[i] = raw.charCodeAt(i);
-
         const newSub = await self.registration.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: keyBytes,
         });
-
         await fetch('/api/push/subscribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -253,6 +254,26 @@ process.on('uncaughtException', (err: any) => {
 
 const app = express();
 app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      // Never buffer/compress real-time Server-Sent Events (SSE) streams
+      if (req.path.includes('/stream') || String(req.headers.accept || '').includes('text/event-stream')) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
+app.use(
+  '/assets',
+  express.static(path.resolve(process.cwd(), 'public/assets'), {
+    maxAge: '7d',
+    etag: true,
+    lastModified: true,
+  })
+);
+app.use(
   express.json({
     limit: '50mb',
     verify: (req: any, _res, buf) => {
@@ -440,6 +461,7 @@ const stripLegacyPayUKeys = (obj: Record<string, any>) => {
   if (String(cleaned.gstNumber || '') === '07AABCH8821K1Z3') {
     cleaned.gstNumber = 'EIN-88-4192047';
   }
+  cleaned.adMobPublisherId = deriveAdMobPublisherIdServer(cleaned);
   return cleaned;
 };
 
@@ -2008,11 +2030,21 @@ function isUserRuntimeMutated(u: any): boolean {
 }
 
 let bootCloudSyncPromise: Promise<void> | null = null;
+let bootAuthSyncPromise: Promise<void> | null = null;
 async function waitForBootCloudSync(timeoutMs: number = 3500): Promise<void> {
   if (!bootCloudSyncPromise) return;
   try {
     await Promise.race([
       bootCloudSyncPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {}
+}
+async function waitForBootAuthSync(timeoutMs: number = 300): Promise<void> {
+  if (!bootAuthSyncPromise) return;
+  try {
+    await Promise.race([
+      bootAuthSyncPromise,
       new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
     ]);
   } catch {}
@@ -11739,7 +11771,7 @@ async function isValidAdminShopPin(req: express.Request, requiredPerm?: AdminTab
 // Master Admin Auth Setup Status (returns only boolean status flags; never exposes credentials)
 app.get('/api/admin/auth/status', async (_req, res) => {
   try {
-    await waitForBootCloudSync();
+    await waitForBootAuthSync(300);
     initSubAdminAndNotificationTables();
     const status = getMasterAdminAuthStatus();
     return res.json({
@@ -11756,7 +11788,7 @@ app.get('/api/admin/auth/status', async (_req, res) => {
 // One-Time Master Admin First-Run Setup (atomically hashes username + password & locks itself)
 app.post('/api/admin/auth/setup', async (req, res) => {
   try {
-    await waitForBootCloudSync();
+    await waitForBootAuthSync(300);
     initSubAdminAndNotificationTables();
     const username = String(req.body?.username || '').trim();
     const password = String(req.body?.password || '').trim();
@@ -11793,7 +11825,7 @@ app.post('/api/admin/auth/setup', async (req, res) => {
 // - portal === 'agent' (/agent): ONLY Role-Based Sub-Admin username + password
 app.post('/api/admin/auth/login', async (req, res) => {
   try {
-    await waitForBootCloudSync();
+    await waitForBootAuthSync(300);
     initSubAdminAndNotificationTables();
 
     const portal = req.body?.portal === 'agent' ? 'agent' : 'admin';
@@ -11856,8 +11888,9 @@ app.post('/api/admin/auth/login', async (req, res) => {
 // Restore Portal-Isolated Session on Page Refresh (uses HttpOnly cookie; enforces 5-minute idle expiration)
 app.get('/api/admin/auth/session', async (req, res) => {
   try {
-    await waitForBootCloudSync();
+    await waitForBootAuthSync(300);
     initSubAdminAndNotificationTables();
+    const authStatus = getMasterAdminAuthStatus();
 
     const portal = String(req.query?.portal || '').toLowerCase() === 'agent' ? 'agent' : 'admin';
     const wantMaster = portal === 'admin';
@@ -11868,7 +11901,14 @@ app.get('/api/admin/auth/session', async (req, res) => {
     const candidateToken = bearerToken || cookieToken || '';
 
     if (!candidateToken) {
-      return res.status(401).json({ success: false, authenticated: false, idleExpired: false });
+      return res.status(401).json({
+        success: false,
+        authenticated: false,
+        idleExpired: false,
+        initialized: authStatus.initialized,
+        envManaged: authStatus.envManaged,
+        idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+      });
     }
 
     const verified = verifyAdminSessionToken(candidateToken);
@@ -11878,6 +11918,9 @@ app.get('/api/admin/auth/session', async (req, res) => {
         success: false,
         authenticated: false,
         idleExpired: true,
+        initialized: authStatus.initialized,
+        envManaged: authStatus.envManaged,
+        idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
         error: 'Session expired due to 5 minutes of inactivity. Please sign in again.',
       });
     }
@@ -11885,7 +11928,14 @@ app.get('/api/admin/auth/session', async (req, res) => {
     const session = buildAdminSessionInfoFromPayload(verified);
     if (!session) {
       clearAdminSessionCookie(res, wantMaster);
-      return res.status(401).json({ success: false, authenticated: false, idleExpired: false });
+      return res.status(401).json({
+        success: false,
+        authenticated: false,
+        idleExpired: false,
+        initialized: authStatus.initialized,
+        envManaged: authStatus.envManaged,
+        idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+      });
     }
 
     // Slide the 5-minute rolling session window on valid refresh
@@ -11902,6 +11952,8 @@ app.get('/api/admin/auth/session', async (req, res) => {
       authenticated: true,
       token: freshToken,
       session,
+      initialized: authStatus.initialized,
+      envManaged: authStatus.envManaged,
       idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
     });
   } catch (err: any) {
@@ -15655,9 +15707,29 @@ async function startServer() {
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     const indexPath = path.join(distPath, 'index.html');
-    app.use(express.static(distPath));
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+        etag: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexPath);
       } else {
         res.status(503).send(`
@@ -15691,7 +15763,23 @@ async function startServer() {
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${port}`);
 
-    // Immediately assign bootCloudSyncPromise so incoming requests during boot await authoritative Cloud SQL sync first
+    // Fast isolated auth bootstrap (SQLite immediate + Postgres auth tables only) so /admin & /agent never stall on cold boot
+    bootAuthSyncPromise = (async () => {
+      try {
+        initSubAdminAndNotificationTables();
+        if (isSqlConfigured) {
+          await initPostgresSchema();
+          await Promise.allSettled([
+            syncMasterAdminAuthWithPostgres(),
+            syncSubAdminsWithPostgres(),
+          ]);
+        }
+      } catch (authBootErr: any) {
+        console.warn('[Boot Auth Sync] Warning:', authBootErr?.message || authBootErr);
+      }
+    })();
+
+    // Immediately assign bootCloudSyncPromise so incoming data requests during boot await authoritative Cloud SQL sync
     bootCloudSyncPromise = (async () => {
       try {
         // 1. Initialize SQLite users safely without clobbering existing positive balances

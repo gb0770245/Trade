@@ -1020,6 +1020,7 @@ export const dbService = {
       let active = true;
       const poll = async () => {
         if (!active || !userId) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const u = await this.getUser(userId);
           if (u && active) {
@@ -1028,7 +1029,7 @@ export const dbService = {
         } catch {}
       };
       poll();
-      const interval = setInterval(poll, 10000);
+      const interval = setInterval(poll, 15000);
       return () => {
         active = false;
         clearInterval(interval);
@@ -1126,23 +1127,28 @@ export const dbService = {
     const fsUsersList: User[] = [];
     if (!isProductionHost()) {
       try {
-        const querySnapshot = await getDocs(collection(db, 'users'));
-        querySnapshot.forEach((d) => {
-          const data = d.data() as User;
-          const uId = String(data.id || d.id || '').trim();
-          const uPhone = data.phone ? String(data.phone).replace(/\D/g, '').slice(-10) : '';
+        const querySnapshot = await Promise.race([
+          getDocs(collection(db, 'users')),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+        ]);
+        if (querySnapshot) {
+          querySnapshot.forEach((d) => {
+            const data = d.data() as User;
+            const uId = String(data.id || d.id || '').trim();
+            const uPhone = data.phone ? String(data.phone).replace(/\D/g, '').slice(-10) : '';
 
-          if (deletedBlacklist.has(uId) || (uPhone && deletedBlacklist.has(uPhone))) {
-            deleteDoc(d.ref).catch(() => {});
-            return;
-          }
+            if (deletedBlacklist.has(uId) || (uPhone && deletedBlacklist.has(uPhone))) {
+              deleteDoc(d.ref).catch(() => {});
+              return;
+            }
 
-          fsUsersList.push(data);
-          addOrMerge(data);
-          if (!backupIdSet.has(uId) && (!uPhone || !backupIdSet.has(uPhone))) {
-            missingFromBackup.push(data);
-          }
-        });
+            fsUsersList.push(data);
+            addOrMerge(data);
+            if (!backupIdSet.has(uId) && (!uPhone || !backupIdSet.has(uPhone))) {
+              missingFromBackup.push(data);
+            }
+          });
+        }
       } catch (error) {
         console.warn('Firestore read throttled/quota-exceeded, using persistent backup:', error);
       }
@@ -1324,6 +1330,7 @@ export const dbService = {
       let active = true;
       const poll = async () => {
         if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const list = await this.getAllUsers();
           if (list && list.length > 0 && active) {
@@ -1332,7 +1339,7 @@ export const dbService = {
         } catch {}
       };
       poll();
-      const interval = setInterval(poll, 12000);
+      const interval = setInterval(poll, 20000);
       return () => {
         active = false;
         clearInterval(interval);
@@ -1757,16 +1764,21 @@ export const dbService = {
       return mergeTxListsSafe([apiList]);
     }
 
-    // 2. Fetch from Firestore (Dev sandbox only)
+    // 2. Fetch from Firestore (Dev sandbox only, capped at 1200ms so SQL backend isn't stalled)
     const path = 'transactions';
     let firestoreList: Transaction[] = [];
     try {
-      const querySnapshot = await getDocs(collection(db, 'transactions'));
-      querySnapshot.forEach((d) => {
-        const data = d.data() as Transaction;
-        const resolvedId = data.id && !isNumericOnlyId(data.id) ? String(data.id) : d.id || String(data.id);
-        firestoreList.push({ ...data, id: resolvedId });
-      });
+      const querySnapshot = await Promise.race([
+        getDocs(collection(db, 'transactions')),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+      ]);
+      if (querySnapshot) {
+        querySnapshot.forEach((d) => {
+          const data = d.data() as Transaction;
+          const resolvedId = data.id && !isNumericOnlyId(data.id) ? String(data.id) : d.id || String(data.id);
+          firestoreList.push({ ...data, id: resolvedId });
+        });
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
@@ -1830,6 +1842,7 @@ export const dbService = {
       let active = true;
       const poll = async () => {
         if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const list = await this.getAllTransactions();
           if (list && active) {
@@ -1838,7 +1851,7 @@ export const dbService = {
         } catch {}
       };
       poll();
-      const interval = setInterval(poll, 12000);
+      const interval = setInterval(poll, 20000);
       return () => {
         active = false;
         clearInterval(interval);
@@ -2296,23 +2309,28 @@ export const dbService = {
       });
     }
 
-    // 2. Fallback & Cloud sync: Firestore (Dev sandbox only)
+    // 2. Fallback & Cloud sync: Firestore (Dev sandbox only, capped at 1200ms so SQL backend isn't stalled)
     const path = 'orders';
     try {
-      const querySnapshot = await getDocs(collection(db, 'orders'));
-      querySnapshot.forEach((d) => {
-        const o = d.data() as InvestmentOrder;
-        const strId = String(o?.id || d.id || '').trim().toLowerCase();
-        if (deletedBlacklist.has(strId)) {
-          deleteDoc(d.ref).catch(() => {});
-          return;
-        }
-        if (o && o.id) {
-          if (!map.has(String(o.id))) {
-            map.set(String(o.id), o);
+      const querySnapshot = await Promise.race([
+        getDocs(collection(db, 'orders')),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+      ]);
+      if (querySnapshot) {
+        querySnapshot.forEach((d) => {
+          const o = d.data() as InvestmentOrder;
+          const strId = String(o?.id || d.id || '').trim().toLowerCase();
+          if (deletedBlacklist.has(strId)) {
+            deleteDoc(d.ref).catch(() => {});
+            return;
           }
-        }
-      });
+          if (o && o.id) {
+            if (!map.has(String(o.id))) {
+              map.set(String(o.id), o);
+            }
+          }
+        });
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
@@ -2595,6 +2613,7 @@ export const dbService = {
       let active = true;
       const poll = async () => {
         if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const s = await this.getPlatformSettings();
           if (s && active) {
@@ -2603,7 +2622,7 @@ export const dbService = {
         } catch {}
       };
       poll();
-      const interval = setInterval(poll, 15000);
+      const interval = setInterval(poll, 30000);
       return () => {
         active = false;
         clearInterval(interval);
@@ -2700,7 +2719,7 @@ export const dbService = {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         poll();
       }
-    }, 12000);
+    }, 20000);
 
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleFocus);
@@ -3205,6 +3224,7 @@ export const dbService = {
       let active = true;
       const poll = async () => {
         if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const list = await this.getAllPromoCodes();
           if (list && active) {
@@ -3213,7 +3233,7 @@ export const dbService = {
         } catch {}
       };
       poll();
-      const interval = setInterval(poll, 20000);
+      const interval = setInterval(poll, 30000);
       return () => {
         active = false;
         clearInterval(interval);

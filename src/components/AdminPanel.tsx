@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import {
   Users,
   ArrowDownToLine,
@@ -141,15 +141,40 @@ import { User, Transaction, InvestmentProduct, InvestmentOrder, NoticeItem, Noti
 import { getOrderClaimStatus, formatCountdown, formatCountdownHuman } from '../utils/dividendUtils';
 import { evaluateFlashSaleStatus } from '../utils/productPurchaseRules';
 import { formatRealTimeNoticeDate, formatLiveClock, getNoticeMediaList } from '../utils/noticeTime';
-import { AdminBannerManager } from './AdminBannerManager';
-import { AdminAdMobManager } from './AdminAdMobManager';
-import { AdminJaduPeManager } from './AdminJaduPeManager';
-import { AdminShopManager } from './AdminShopManager';
-import { AdminKycManager } from './AdminKycManager';
-import { AdminHelpDeskManager } from './AdminHelpDeskManager';
-import { AdminFraudDetector } from './AdminFraudDetector';
-import { AdminSubAdminsManager } from './AdminSubAdminsManager';
-import { AdminNotificationCenter } from './AdminNotificationCenter';
+const AdminBannerManager = lazy(() =>
+  import('./AdminBannerManager').then((m) => ({ default: m.AdminBannerManager }))
+);
+const AdminAdMobManager = lazy(() =>
+  import('./AdminAdMobManager').then((m) => ({ default: m.AdminAdMobManager }))
+);
+const AdminJaduPeManager = lazy(() =>
+  import('./AdminJaduPeManager').then((m) => ({ default: m.AdminJaduPeManager }))
+);
+const AdminShopManager = lazy(() =>
+  import('./AdminShopManager').then((m) => ({ default: m.AdminShopManager }))
+);
+const AdminKycManager = lazy(() =>
+  import('./AdminKycManager').then((m) => ({ default: m.AdminKycManager }))
+);
+const AdminHelpDeskManager = lazy(() =>
+  import('./AdminHelpDeskManager').then((m) => ({ default: m.AdminHelpDeskManager }))
+);
+const AdminFraudDetector = lazy(() =>
+  import('./AdminFraudDetector').then((m) => ({ default: m.AdminFraudDetector }))
+);
+const AdminSubAdminsManager = lazy(() =>
+  import('./AdminSubAdminsManager').then((m) => ({ default: m.AdminSubAdminsManager }))
+);
+const AdminNotificationCenter = lazy(() =>
+  import('./AdminNotificationCenter').then((m) => ({ default: m.AdminNotificationCenter }))
+);
+
+const AdminSubTabFallback: React.FC = () => (
+  <div className="p-8 rounded-2xl bg-slate-900/70 border border-slate-800 flex items-center justify-center gap-2.5 text-xs text-slate-400">
+    <div className="w-4 h-4 rounded-full border-2 border-emerald-500/30 border-t-emerald-400 animate-spin" />
+    <span>Loading module...</span>
+  </div>
+);
 
 function toDateTimeLocalValue(ms?: number | null): string {
   if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
@@ -260,15 +285,20 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
     daysElapsed: 0,
     status: 'active',
   });
-  const [orderLiveNow, setOrderLiveNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setOrderLiveNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // Mandatory Portal-Isolated Auth State (Token held in React memory; HttpOnly cookie persists session across refresh with 5-min idle timeout)
   const ADMIN_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [orderLiveNow, setOrderLiveNow] = useState(Date.now());
+  useEffect(() => {
+    if (!isAdminAuthenticated || activeTab !== 'orders') return;
+    setOrderLiveNow(Date.now());
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setOrderLiveNow(Date.now());
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isAdminAuthenticated, activeTab]);
   const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
   const [adminAuthToken, setAdminAuthToken] = useState<string | null>(null);
   const [adminSession, setAdminSession] = useState<AdminSessionInfo | null>(null);
@@ -361,6 +391,18 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
       .then(async (res) => {
         const data = await res.json().catch(() => null);
         if (cancelled) return;
+        if (isAgentPortal) {
+          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+        } else if (data && typeof data.initialized === 'boolean') {
+          setMasterAuthStatus({
+            loaded: true,
+            initialized: Boolean(data.initialized),
+            envManaged: Boolean(data.envManaged),
+          });
+        } else {
+          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+        }
+
         if (res.ok && data?.success && data?.token && data?.session) {
           const sessionObj = data.session as AdminSessionInfo;
           const now = Date.now();
@@ -377,15 +419,14 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
             const firstAllowed = sessionObj.permissions[0];
             if (firstAllowed) setActiveTab(firstAllowed);
           }
-          loadAdminUsers();
-          loadAdminTransactions();
-          loadAdminOrders();
         } else if (data?.idleExpired) {
           setAdminAuthError('5 minutes tak koi activity nahi hui, isliye aapka session expire ho gaya hai. Dobara login karein.');
         }
       })
       .catch(() => {
-        // Ignore network errors; user can log in normally
+        if (!cancelled) {
+          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
+        }
       })
       .finally(() => {
         if (!cancelled) setIsCheckingSession(false);
@@ -492,36 +533,7 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
     };
   }, [isAdminAuthenticated, isAgentPortal, performAdminLogout]);
 
-  // Check whether Master Admin credentials have been claimed yet (only for /admin)
-  useEffect(() => {
-    if (isAgentPortal) {
-      setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
-      return;
-    }
-    let cancelled = false;
-    fetch(`/api/admin/auth/status?t=${Date.now()}`, { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((data) => {
-        if (cancelled) return;
-        if (data && data.success) {
-          setMasterAuthStatus({
-            loaded: true,
-            initialized: Boolean(data.initialized),
-            envManaged: Boolean(data.envManaged),
-          });
-        } else {
-          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setMasterAuthStatus({ loaded: true, initialized: true, envManaged: false });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isAgentPortal]);
+  // masterAuthStatus is hydrated directly from the single /api/admin/auth/session call above
 
   // Keep Settings username field prefilled with current Master Admin username
   useEffect(() => {
@@ -589,9 +601,6 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
       setAdminConfirmPassInput('');
       setAdminAuthError('');
       showToast(`Master Admin "${sessionObj.username}" created & signed in!`, 'success');
-      loadAdminUsers();
-      loadAdminTransactions();
-      loadAdminOrders();
     } catch (err: any) {
       const msg = err?.message || 'Unable to reach server for Master Admin setup.';
       setAdminAuthError(msg);
@@ -666,9 +675,6 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
           : `Signed in as ${sessionObj.displayName} (${sessionObj.roleName})`,
         'success'
       );
-      loadAdminUsers();
-      loadAdminTransactions();
-      loadAdminOrders();
     } catch (err: any) {
       const msg = err?.message || 'Unable to verify credentials with server.';
       setAdminAuthError(msg);
@@ -1497,20 +1503,29 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
     }
   };
 
-  // Load initial data and keep polling so live website updates show in real-time
+  // Load initial data ONCE when authenticated and notify AppContext live listeners
   useEffect(() => {
-    loadAdminUsers();
-    loadAdminTransactions();
-    loadAdminOrders();
-    loadAdminP2PHistory();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('nexa:admin-auth-state', { detail: { authenticated: isAdminAuthenticated } })
+      );
+    }
+    if (!isAdminAuthenticated) return;
 
-    const interval = setInterval(() => {
-      loadAdminUsers();
-      loadAdminTransactions();
-      loadAdminOrders();
-    }, 12000);
+    let cancelled = false;
+    const refreshAdminData = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void Promise.all([loadAdminUsers(), loadAdminTransactions(), loadAdminOrders()]);
+    };
 
-    return () => clearInterval(interval);
+    refreshAdminData();
+    const interval = setInterval(refreshAdminData, 25000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [isAdminAuthenticated]);
 
   // Compute platform statistics
@@ -5718,10 +5733,12 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
         {/* ========================================================= */}
         {activeTab === 'shop' && (
           <div className="animate-in fade-in duration-200">
-            <AdminShopManager
-              adminPin={adminAuthToken || ''}
-              showToast={showToast}
-            />
+            <Suspense fallback={<AdminSubTabFallback />}>
+              <AdminShopManager
+                adminPin={adminAuthToken || ''}
+                showToast={showToast}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -5730,10 +5747,12 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
         {/* ========================================================= */}
         {activeTab === 'kyc' && (
           <div className="animate-in fade-in duration-200">
-            <AdminKycManager
-              adminPin={adminAuthToken || ''}
-              showToast={showToast}
-            />
+            <Suspense fallback={<AdminSubTabFallback />}>
+              <AdminKycManager
+                adminPin={adminAuthToken || ''}
+                showToast={showToast}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -5742,12 +5761,14 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
         {/* ========================================================= */}
         {activeTab === 'antifraud' && (
           <div className="animate-in fade-in duration-200">
-            <AdminFraudDetector
-              adminPin={adminAuthToken || ''}
-              showToast={showToast}
-              onUsersMutated={loadAdminUsers}
-              initialTrackUserId={trackUserIdForMap}
-            />
+            <Suspense fallback={<AdminSubTabFallback />}>
+              <AdminFraudDetector
+                adminPin={adminAuthToken || ''}
+                showToast={showToast}
+                onUsersMutated={loadAdminUsers}
+                initialTrackUserId={trackUserIdForMap}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -5756,10 +5777,12 @@ export const AdminPanel: React.FC<{ portalMode?: 'admin' | 'agent' }> = ({ porta
         {/* ========================================================= */}
         {activeTab === 'helpcenter' && (
           <div className="space-y-6 animate-in fade-in duration-200">
-            <AdminHelpDeskManager
-              adminPin={adminAuthToken || ''}
-              showToast={showToast}
-            />
+            <Suspense fallback={<AdminSubTabFallback />}>
+              <AdminHelpDeskManager
+                adminPin={adminAuthToken || ''}
+                showToast={showToast}
+              />
+            </Suspense>
             {renderHelpCenterManagerCard()}
           </div>
         )}
@@ -6134,12 +6157,14 @@ Contact & Grievance: ${domain}/?policy=contact`;
             </div>
 
             {/* JaduPe Instant UPI Payment Gateway Configuration */}
-            <AdminJaduPeManager
-              localSettings={localSettings}
-              setLocalSettings={setLocalSettings}
-              updatePlatformSettings={updatePlatformSettings}
-              showToast={showToast}
-            />
+            <Suspense fallback={<AdminSubTabFallback />}>
+              <AdminJaduPeManager
+                localSettings={localSettings}
+                setLocalSettings={setLocalSettings}
+                updatePlatformSettings={updatePlatformSettings}
+                showToast={showToast}
+              />
+            </Suspense>
 
             {/* Admin Access PIN & Financial Limits */}
             <div className="p-5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-5 shadow-xl">
@@ -7296,34 +7321,46 @@ Contact & Grievance: ${domain}/?policy=contact`;
         {/* ========================================================= */}
         {/* TAB: HOME BANNERS & PHOTO CAROUSEL MANAGER */}
         {/* ========================================================= */}
-        {activeTab === 'banners' && <AdminBannerManager />}
+        {activeTab === 'banners' && (
+          <Suspense fallback={<AdminSubTabFallback />}>
+            <AdminBannerManager />
+          </Suspense>
+        )}
 
         {/* ========================================================= */}
         {/* TAB: GOOGLE ADMOB BANNER ADS MANAGER */}
         {/* ========================================================= */}
-        {activeTab === 'admob' && canAccessTab('admob') && <AdminAdMobManager />}
+        {activeTab === 'admob' && canAccessTab('admob') && (
+          <Suspense fallback={<AdminSubTabFallback />}>
+            <AdminAdMobManager />
+          </Suspense>
+        )}
 
         {/* ========================================================= */}
         {/* TAB: INSTANT IN-APP PUSH NOTIFICATION CENTER */}
         {/* ========================================================= */}
         {activeTab === 'notifications' && canAccessTab('notifications') && (
-          <AdminNotificationCenter
-            authToken={adminAuthToken}
-            adminPin={adminAuthToken || ''}
-            adminUsers={adminUsers}
-            showToast={showToast}
-          />
+          <Suspense fallback={<AdminSubTabFallback />}>
+            <AdminNotificationCenter
+              authToken={adminAuthToken}
+              adminPin={adminAuthToken || ''}
+              adminUsers={adminUsers}
+              showToast={showToast}
+            />
+          </Suspense>
         )}
 
         {/* ========================================================= */}
         {/* TAB: ROLE-BASED SUB-ADMINS (MASTER ADMIN ONLY) */}
         {/* ========================================================= */}
         {activeTab === 'subadmins' && canAccessTab('subadmins') && (
-          <AdminSubAdminsManager
-            authToken={adminAuthToken}
-            adminPin={adminAuthToken || ''}
-            showToast={showToast}
-          />
+          <Suspense fallback={<AdminSubTabFallback />}>
+            <AdminSubAdminsManager
+              authToken={adminAuthToken}
+              adminPin={adminAuthToken || ''}
+              showToast={showToast}
+            />
+          </Suspense>
         )}
 
         {/* ========================================================= */}

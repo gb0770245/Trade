@@ -1,13 +1,62 @@
 [
   {
+    "id": "tx-1796736077887",
+    "userId": "usr-smoke-gift-1",
+    "type": "bonus",
+    "amount": 3,
+    "title": "Redeemed Gift Card: SMKGIFT2",
+    "timestamp": "08 Dec 2026, 06:51:17 PM IST",
+    "createdAt": 1796736077887,
+    "status": "completed",
+    "referenceNo": "GIFT1796736077887",
+    "balanceAfter": 5,
+    "rechargeBalanceAfter": 0,
+    "withdrawalBalanceAfter": 5,
+    "updatedAt": "2026-12-08T13:21:17.889Z"
+  },
+  {
+    "id": "tx-1796736077861",
+    "userId": "usr-smoke-gift-1",
+    "type": "bonus",
+    "amount": 2,
+    "title": "Redeemed Gift Card: SMKGIFT1",
+    "timestamp": "08 Dec 2026, 06:51:17 PM IST",
+    "createdAt": 1796736077861,
+    "status": "completed",
+    "referenceNo": "GIFT1796736077861",
+    "balanceAfter": 2,
+    "rechargeBalanceAfter": 0,
+    "withdrawalBalanceAfter": 2,
+    "updatedAt": "2026-12-08T13:21:17.864Z"
+  },
+  {
+    "id": "tx-shop-1796446445964-212a",
+    "userId": "833863",
+    "type": "withdraw",
+    "amount": 1.99,
+    "amountInr": 199,
+    "title": "Shop Order #SHPMX9XTX1H4C2F: atch (1 item) — Nexa AI Balance",
+    "timestamp": "05 Dec 2026, 10:24:05 AM IST",
+    "createdAt": 1796446445964,
+    "status": "completed",
+    "referenceNo": "SHPMX9XTX1H4C2F",
+    "paymentMethod": "Nexa AI Balance",
+    "balanceAfter": 1987.01,
+    "rechargeBalanceAfter": 0,
+    "withdrawalBalanceAfter": 1987.01,
+    "updatedAt": "2026-12-05T04:54:05.960Z"
+  },
+  {
     "id": "tx-adj-1794136997441",
     "userId": "833863",
     "type": "bonus",
     "amount": 50,
     "title": "Admin Credit: Bonus test",
-    "timestamp": "11/8/2026, 11:23:17 AM",
+    "timestamp": "18 Nov 2026, 04:53:31 PM IST",
     "status": "completed",
-    "referenceNo": "ADM136316"
+    "referenceNo": "ADM136316",
+    "createdAt": 1795001011875,
+    "updatedAt": "2026-11-18T11:23:31.875Z"
   },
   {
     "id": "tx-ref-1794136053778",
@@ -16,10 +65,11 @@
     "type": "bonus",
     "amount": 0,
     "title": "New Team Member Joined: New User (+1 Direct Member, +1 Lucky Spin)",
-    "timestamp": "11/8/2026, 11:07:33 AM",
+    "timestamp": "08 Nov 2026, 04:37:33 PM IST",
     "createdAt": 1794136053787,
     "status": "completed",
     "referenceNo": "REF-test",
-    "paymentMethod": "Referral Team System"
+    "paymentMethod": "Referral Team System",
+    "updatedAt": "2026-11-18T11:23:31.876Z"
   }
 ]

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, Suspense, lazy } from 'react';
 import {
   ShieldAlert,
   RefreshCw,
@@ -26,7 +26,9 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { formatISTDateTime } from '../services/dbService';
-import { AdminLiveLocationMap } from './AdminLiveLocationMap';
+const AdminLiveLocationMap = lazy(() =>
+  import('./AdminLiveLocationMap').then((m) => ({ default: m.AdminLiveLocationMap }))
+);
 
 interface BriefUser {
   id: string;
@@ -919,12 +921,20 @@ export const AdminFraudDetector: React.FC<AdminFraudDetectorProps> = ({
 
           {/* Interactive Live User GPS Map */}
           <div ref={mapContainerRef}>
-            <AdminLiveLocationMap
-              users={liveSnapshot?.liveUsers || []}
-              focusedUserId={focusedMapUserId}
-              onSelectUser={setFocusedMapUserId}
-              onRefreshAddress={handleRefreshUserAddress}
-            />
+            <Suspense
+              fallback={
+                <div className="h-64 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xs text-slate-400">
+                  Loading live GPS map...
+                </div>
+              }
+            >
+              <AdminLiveLocationMap
+                users={liveSnapshot?.liveUsers || []}
+                focusedUserId={focusedMapUserId}
+                onSelectUser={setFocusedMapUserId}
+                onRefreshAddress={handleRefreshUserAddress}
+              />
+            </Suspense>
           </div>
 
           {/* Instant Real-Time IP / Subnet Checker */}
